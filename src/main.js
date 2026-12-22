@@ -1,0 +1,1055 @@
+'use strict';
+const { app, BrowserWindow, ipcMain, protocol, dialog, shell, net, session } = require('electron');
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const fsp = require('fs/promises');
+const crypto = require('crypto');
+const { Readable } = require('stream');
+const { spawn } = require('child_process');
+const { loopbackAuth, postForm } = require('./oauth');
+const { resolveLyrics, searchGeniusCandidates, resolveLyricsByGenius } = require('./lyrics');
+
+const ROOT = path.join(__dirname, '..');
+const USER = app.getPath('userData');
+const BIN_DIR = path.join(USER, 'bin');
+const YTDLP = path.join(BIN_DIR, 'yt-dlp.exe');
+const CACHE_DIR = path.join(USER, 'cache');
+const COVERS_DIR = path.join(USER, 'covers');
+const STORE_FILE = path.join(USER, 'bliss-store.json');
+const YTDLP_URL = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe';
+
+for (const d of [BIN_DIR, CACHE_DIR, COVERS_DIR]) fs.mkdirSync(d, { recursive: true });
+
+protocol.registerSchemesAsPrivileged([
+  { scheme: 'bliss', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true } }
+]);
+
+let win = null;
+
+/* ------------------------------------------------------------------ store */
+const DEFAULT_STORE = {
+  installed: false,
+  likes: [],
+  history: [],
+  playlists: [],
+  localFiles: [],
+  settings: { volume: 0.8, eq: { enabled: false, preset: 'flat', gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }, sources: { yt: true, sc: true }, lyricsOpen: true, autoWave: true, ytWebview: true, pulseMode: 0 },
+  // Аккаунты: токены хранятся только здесь, рендерер их не видит (см. publicStore)
+  account: { seen: false, via: '' },   // вход в приложение: 'discord' | 'guest'
+  discord: null,                       // { access, refresh, expires, user }
+  google: null,
+  soundcloud: null,
+  remote: {},                          // { yt: { playlists: [...] }, sc: { playlists: [...] } }
+  pinned: [],                          // id закреплённых плейлистов
+  trendingCache: null                  // { ts, tracks } — «Для тебя» без повторных запросов
+};
+let store = loadStore();
+let saveTimer = null;
+function loadStore() {
+  try { return Object.assign(structuredClone(DEFAULT_STORE), JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'))); }
+  catch { return structuredClone(DEFAULT_STORE); }
+}
+function saveStore() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => fsp.writeFile(STORE_FILE, JSON.stringify(store)).catch(() => {}), 300);
+}
+
+/* ----------------------------------------------------------- yt-dlp utils */
+function findNodeBinary() {
+  const candidates = [
+    'C:\\Program Files\\nodejs\\node.exe',
+    'C:\\Program Files (x86)\\nodejs\\node.exe',
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'node', 'node.exe')
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return 'node';
+}
+
+/* yt-dlp с node-js-challenge жрёт CPU: пачка одновременных запусков добивает
+   друг друга (30с в одиночку превращаются в 60–75с и таймаут). Держим
+   не больше двух процессов, остальные ждут слот. */
+const YTDLP_SLOTS = 2;
+let ytdlpActive = 0;
+const ytdlpQueue = [];
+function acquireYtdlpSlot() {
+  if (ytdlpActive < YTDLP_SLOTS) { ytdlpActive++; return Promise.resolve(); }
+  return new Promise(res => ytdlpQueue.push(res));
+}
+function releaseYtdlpSlot() {
+  const next = ytdlpQueue.shift();
+  if (next) next();            // слот переходит следующему, счётчик не трогаем
+  else ytdlpActive--;
+}
+
+const YTDLP_DEBUG = !!process.env.BLISS_DEBUG_YTDLP;
+function ytdlpDbg(msg) {
+  if (!YTDLP_DEBUG) return;
+  try { fs.appendFileSync(path.join(os.tmpdir(), 'bliss_ytdlp_debug.log'), `[${new Date().toISOString()}] ${msg}\n`); } catch {}
+}
+
+function runYtdlp(args, { timeout = 120000 } = {}) {
+  if (!fs.existsSync(YTDLP)) return Promise.reject(new Error('yt-dlp не установлен'));
+  return acquireYtdlpSlot().then(() => new Promise((resolve, reject) => {
+    const nodeBin = findNodeBinary();
+    const fullArgs = [...args, '--js-runtimes', `node:${nodeBin}`, '--no-warnings', '--encoding', 'utf-8'];
+    const t0 = Date.now();
+    ytdlpDbg('SPAWN argv0=' + args[0] + ' timeout=' + timeout);
+    const p = spawn(YTDLP, fullArgs, { windowsHide: true });
+    let out = '', err = '', settled = false;
+    const done = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(t);
+      releaseYtdlpSlot();
+      fn(val);
+    };
+    p.stdout.setEncoding('utf8'); p.stderr.setEncoding('utf8');
+    p.stdout.on('data', d => (out += d));
+    p.stderr.on('data', d => (err += d));
+    const t = setTimeout(() => {
+      // Процесс часто успел выдать результат целиком — не выбрасываем его
+      if (out.trim()) {
+        ytdlpDbg(`TIMEOUT_SALVAGE after ${Date.now() - t0}ms outLen=${out.length}`);
+        try { p.kill(); } catch {}
+        done(resolve, out);
+      } else {
+        ytdlpDbg(`TIMEOUT after ${Date.now() - t0}ms`);
+        try { p.kill(); } catch {}
+        done(reject, new Error('timeout'));
+      }
+    }, timeout);
+    p.on('error', e => { ytdlpDbg('SPAWN_ERR ' + e.message); done(reject, e); });
+    p.on('close', code => {
+      ytdlpDbg(`CLOSE code=${code} ms=${Date.now() - t0} outLen=${out.length} err=${err.trim().slice(-300)}`);
+      if (code === 0) done(resolve, out);
+      else if (out.trim()) done(resolve, out); // не ноль, но данные есть — валидация на вызывающей стороне
+      else done(reject, new Error(err.trim().split('\n').pop() || 'yt-dlp error ' + code));
+    });
+  }));
+}
+
+const JUNK = /\s*[\(\[](official|офиц|lyric|текст|audio|video|клип|music video|mood video|visuali[sz]er|hd|hq|4k|премьера|prod\.?[^)\]]*)[^)\]]*[\)\]]/gi;
+function cleanTitle(s) { return (s || '').replace(JUNK, '').replace(/\s{2,}/g, ' ').trim(); }
+
+/* ---------------------------------------------------- «та же песня» ключ
+   «Розовое вино (Slowed + Reverb)», «Розовое Вино(pink wine) ( Slowed )»,
+   «Розовое вино ft. Элджей», «Элджей, Feduk - Розовое Вино» — это ОДНА песня
+   в разных обработках. Складывать их в подборку нельзя: история из одного
+   прослушивания размножается в десяток строк. */
+const VERSION_RE = /(?<![\p{L}\p{N}])(slowed|nightcore|sped|speed|up|bassboosted|bassboost|bass|boosted|boost|instrumental|remix|remixed|remaster|remastered|reverb|radio|edit|version|extended|club|mix|mixes|live|cover|covers|acoustic|piano|karaoke|snippet|snippets|loop|original|official|audio|video|lyrics|full|album|hd|hq|8d|tiktok|фит|куплет|припев|минус|минусовка|караоке|кавер|ремикс|инструментал|замедленный|замедленная|ускоренный|ускоренная|расширенный|официальный|аудио|видео|текст|версия|концертный|нарезка|для\s+телефона)(?![\p{L}\p{N}])|(?<![\p{L}\p{N}])(?:20\d\d|\d+(?:[.,]\d+)?x|4k)(?![\p{L}\p{N}])/giu;
+const FEAT_RE = /(?<![\p{L}\p{N}])(ft|feat|featuring|vs|prod|produced|by)(?![\p{L}\p{N}])/giu;
+const MEDIA_EXT_RE = /\.(mp3|m4a|flac|wav|ogg|opus|webm|aac)\b/gi;
+
+function songKey(title, artists = []) {
+  let s = String(title || '').toLowerCase();
+  if (!s) return '';
+  s = s.replace(/\([^)]*\)|\[[^\]]*\]|\{[^}]*\}/g, ' '); // в скобках почти всегда версия/ремикс/тег
+  s = s.replace(MEDIA_EXT_RE, ' ');
+  for (const a of artists) {                               // вырезаем известных исполнителей
+    const n = String(a || '').trim().toLowerCase();
+    if (n.length >= 3) s = s.split(n).join(' ');
+  }
+  const clean = v => v.replace(/[^\p{L}\p{N}]+/gu, ' ').replace(/\s+/g, ' ').trim();
+  const full = clean(s.replace(FEAT_RE, ' ').replace(VERSION_RE, ' '));
+  if (full) return full;            // «Элджей & Feduk - Розовое Вино (Slowed)» → «розовое вино»
+  const noVer = clean(s);           // если вырезали всё подряд («Снег - speed up») — берём исходник
+  if (noVer) return noVer;
+  return clean(String(title || '')); // в названии не осталось букв/цифр — ключа нет
+}
+
+function keyTokens(key) { return key ? key.split(' ').filter(w => w.length > 1) : []; }
+
+function pickThumb(thumbs, prefer) {
+  if (!thumbs || !thumbs.length) return '';
+  if (prefer) { const t = thumbs.find(x => x.id === prefer); if (t) return t.url; }
+  const sq = thumbs.filter(t => t.width && t.width <= 520).sort((a, b) => b.width - a.width)[0];
+  return (sq || thumbs[thumbs.length - 1]).url;
+}
+
+function mapYt(e) {
+  if (!e || !e.id || e.id.length !== 11) return null;
+  let title = cleanTitle(e.title), artist = (e.channel || e.uploader || '').replace(/ - Topic$/, '');
+  const m = title.match(/^(.+?)\s+[-–—]\s+(.+)$/);
+  if (m) { artist = m[1].trim(); title = m[2].trim(); }
+
+  // Фоллбэк: если в названии нет явного «Артист - Название», а канал — это просто название песни,
+  // пробуем вычленить артиста из структуры YouTube Music или做一次 поиск по MusicBrainz/iTunes.
+  // Пока что оставим artist как есть, но почистим «Topic» и доверяем parsed-title.
+
+  if (e.duration && e.duration > 900) return null; // скорее всего не трек, а сборник
+  // Thumbnail: пытаемся взять maxresdefault (1280×720), а если нет — hqdefault (480×360)
+  const hasMax = e.thumbnails && e.thumbnails.some(t => /maxresdefault/.test(t.url));
+  const thumbUrl = hasMax
+    ? e.thumbnails.find(t => /maxresdefault/.test(t.url)).url
+    : (e.thumbnails && e.thumbnails.find(t => /hqdefault/.test(t.url))?.url || '');
+  // fallback: sddefault (medium, 480×360) если ничего Else нет
+  if (!thumbUrl && e.thumbnails) {
+    const sd = e.thumbnails.find(t => /sddefault/.test(t.url));
+    thumbUrl = sd ? sd.url : '';
+  }
+  return {
+    id: 'yt:' + e.id, source: 'yt', title, artist,
+    duration: e.duration || 0,
+    cover: thumbUrl || `https://i.ytimg.com/vi/${e.id}/hqdefault.jpg`,
+    url: `https://www.youtube.com/watch?v=${e.id}`
+  };
+}
+function mapSc(e) {
+  if (!e || !e.id) return null;
+  const url = e.webpage_url || e.url;
+  if (!url || !/soundcloud\.com\/[^/]+\/[^/]+/.test(url)) return null;
+  return {
+    id: 'sc:' + e.id, source: 'sc',
+    title: cleanTitle(e.title), artist: e.uploader || (e.artists && e.artists[0]) || 'SoundCloud',
+    duration: Math.round(e.duration || 0),
+    cover: pickThumb(e.thumbnails, 't300x300'),
+    url
+  };
+}
+
+async function flat(target, limit) {
+  const out = await runYtdlp([target, '--flat-playlist', '-J', '--playlist-end', String(limit)]);
+  return JSON.parse(out).entries || [];
+}
+
+/* ------------------------------------- SoundCloud: быстрый поиск без yt-dlp
+   Поиск через yt-dlp стоит ~30с (добыча client_id + запросы), а SoundCloud
+   отдаёт те же данные через публичный api-v2 за 1–2с. client_id публичный
+   (лежит в JS-бандлах сайта) и кэшируется в памяти. */
+const SC_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
+let scClientId = null;
+let scClientIdAt = 0;
+
+async function scApiClientId() {
+  if (scClientId && Date.now() - scClientIdAt < 15 * 60 * 1000) return scClientId;
+  const html = await fetch('https://soundcloud.com/', {
+    headers: { 'user-agent': SC_UA, 'accept-language': 'en-US,en;q=0.9' }
+  }).then(r => r.text());
+  let cid = (html.match(/client_id["']?\s*[:=]\s*["']([0-9a-zA-Z]{16,64})["']/) || [])[1] || null;
+  if (!cid) {
+    const scripts = [...html.matchAll(/<script[^>]+src="(https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js)"/g)].map(m => m[1]);
+    for (const url of scripts) {
+      const js = await fetch(url, { headers: { 'user-agent': SC_UA } }).then(r => r.text()).catch(() => '');
+      cid = (js.match(/client_id["']?\s*[:=]\s*["']([0-9a-zA-Z]{16,64})["']/) || [])[1] || null;
+      if (cid) break;
+    }
+  }
+  if (cid) { scClientId = cid; scClientIdAt = Date.now(); }
+  return cid;
+}
+
+function scMapApi(t) {
+  if (!t || !t.id || !t.permalink_url) return null;
+  if (!/soundcloud\.com\/[^/]+\/[^/]+/.test(t.permalink_url)) return null;
+  return {
+    id: 'sc:' + t.id, source: 'sc',
+    title: cleanTitle(t.title),
+    artist: (t.user && (t.user.username || t.user.uri)) || 'SoundCloud',
+    duration: Math.round((t.duration || 0) / 1000),
+    cover: (t.artwork_url || '').replace('-large', '-t300x300'),
+    url: t.permalink_url
+  };
+}
+
+async function scApiGet(pathname, params) {
+  const cid = await scApiClientId();
+  if (!cid) throw new Error('SoundCloud: нет client_id');
+  const u = new URL('https://api-v2.soundcloud.com' + pathname);
+  u.searchParams.set('client_id', cid);
+  u.searchParams.set('app_version', '1766000000');
+  u.searchParams.set('app_locale', 'en');
+  for (const [k, v] of Object.entries(params || {})) u.searchParams.set(k, String(v));
+  const res = await fetch(u, { headers: { 'user-agent': SC_UA, accept: 'application/json' } });
+  if (!res.ok) throw new Error('SoundCloud API ' + res.status);
+  return res.json();
+}
+
+async function scSearchApi(query, limit) {
+  const j = await scApiGet('/search/tracks', { q: query, limit });
+  return (j.collection || []).map(scMapApi).filter(Boolean);
+}
+
+async function scRelatedApi(track) {
+  const vid = String(track.id).replace(/^sc:/, '');
+  const j = await scApiGet(`/tracks/${vid}/related`, { limit: 25 });
+  const arr = Array.isArray(j) ? j : (j.collection || []);
+  return arr.map(scMapApi).filter(Boolean).filter(t => t.id !== track.id);
+}
+
+async function search(query, source = 'all', limit = 20) {
+  const jobs = [];
+  if (source === 'all' || source === 'yt') jobs.push(flat(`ytmusicsearch${limit}:${query}`, limit).then(es => es.map(mapYt)).catch(() => []));
+  else jobs.push(Promise.resolve([]));
+  if (source === 'all' || source === 'sc') {
+    // Сначала быстрый API, при любой ошибке — запасной yt-dlp
+    jobs.push(scSearchApi(query, limit)
+      .catch(() => flat(`scsearch${limit}:${query}`, limit).then(es => es.map(mapSc)))
+      .catch(() => []));
+  } else jobs.push(Promise.resolve([]));
+  const [yt, sc] = (await Promise.all(jobs)).map(a => a.filter(Boolean));
+  if (source !== 'all') return yt.concat(sc).sort((a, b) => (a.source === 'sc' && a.duration > 0 && a.duration <= 31 ? 1 : 0) - (b.source === 'sc' && b.duration > 0 && b.duration <= 31 ? 1 : 0));
+  const res = [];
+  for (let i = 0; i < Math.max(yt.length, sc.length); i++) { if (yt[i]) res.push(yt[i]); if (sc[i]) res.push(sc[i]); }
+  return res.sort((a, b) => (a.source === 'sc' && a.duration > 0 && a.duration <= 31 ? 1 : 0) - (b.source === 'sc' && b.duration > 0 && b.duration <= 31 ? 1 : 0));
+}
+
+async function related(track) {
+  try {
+    if (track.source === 'sc') {
+      try { return await scRelatedApi(track); } catch { /* fallback ниже */ }
+      return (await flat(track.url.replace(/\/$/, '') + '/recommended', 25)).map(mapSc).filter(Boolean);
+    }
+    if (track.source === 'yt') {
+      const vid = track.id.slice(3);
+      return (await flat(`https://www.youtube.com/watch?v=${vid}&list=RD${vid}`, 25)).map(mapYt).filter(Boolean).filter(t => t.id !== track.id);
+    }
+  } catch (e) { /* fallthrough */ }
+  return search(track.artist || track.title, 'sc', 15);
+}
+
+/* --------------------------------------------------------------- caching */
+const pending = new Map();
+function cachedFile(track) {
+  const prefix = track.id.replace(':', '_') + '.';
+  const f = fs.readdirSync(CACHE_DIR).find(n => n.startsWith(prefix));
+  return f ? path.join(CACHE_DIR, f) : null;
+}
+function mediaUrl(file) { return 'bliss://app/media?p=' + encodeURIComponent(file); }
+
+async function resolveTrack(track) {
+  if (track.source === 'local') return { src: mediaUrl(track.path) };
+  const hit = cachedFile(track);
+  if (hit) return { src: mediaUrl(hit), cached: true };
+  if (pending.has(track.id)) return pending.get(track.id);
+  const job = (async () => {
+    const tpl = path.join(CACHE_DIR, track.id.replace(':', '_') + '.%(ext)s');
+    const out = await runYtdlp([track.url, '-f', 'bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio[acodec=opus]/bestaudio/best',
+      '-o', tpl, '--no-part', '--no-playlist', '--no-mtime', '--print', 'after_move:filepath'], { timeout: 180000 });
+    const file = out.trim().split(/\r?\n/).pop();
+    if (!file || !fs.existsSync(file)) throw new Error('Не удалось загрузить трек');
+    return { src: mediaUrl(file) };
+  })();
+  pending.set(track.id, job);
+  try { return await job; } finally { pending.delete(track.id); }
+}
+
+/* ---------------------------------------------------------------- lyrics */
+async function lyrics(track) {
+  return resolveLyrics(track);
+}
+
+/* ------------------------------------------------------------ local files */
+const AUDIO_EXT = new Set(['.mp3', '.m4a', '.flac', '.wav', '.ogg', '.opus', '.aac', '.webm']);
+async function walk(dir, acc = []) {
+  for (const ent of await fsp.readdir(dir, { withFileTypes: true })) {
+    const p = path.join(dir, ent.name);
+    if (ent.isDirectory()) await walk(p, acc);
+    else if (AUDIO_EXT.has(path.extname(ent.name).toLowerCase())) acc.push(p);
+  }
+  return acc;
+}
+async function readLocal(file) {
+  const mm = await import('music-metadata');
+  const id = 'local:' + crypto.createHash('md5').update(file).digest('hex').slice(0, 16);
+  const base = path.basename(file, path.extname(file));
+  let title = base, artist = 'Неизвестный артист', duration = 0, cover = '';
+  try {
+    const meta = await mm.parseFile(file, { duration: true });
+    title = meta.common.title || base;
+    artist = meta.common.artist || artist;
+    duration = Math.round(meta.format.duration || 0);
+    const pic = meta.common.picture && meta.common.picture[0];
+    if (pic) {
+      const fmt = (pic.format || '').toLowerCase();
+      const ext = fmt.includes('png') ? '.png' : fmt.includes('webp') ? '.webp' : '.jpg';
+      const cf = path.join(COVERS_DIR, id.slice(6) + ext);
+      if (!fs.existsSync(cf)) await fsp.writeFile(cf, pic.data);
+      cover = mediaUrl(cf);
+    }
+  } catch { /* без тегов */ }
+  if (title === base) { const m = base.match(/^(.+?)\s+-\s+(.+)$/); if (m) { artist = m[1]; title = m[2]; } }
+  return { id, source: 'local', title, artist, duration, cover, path: file };
+}
+
+/* ------------------------------------------------------------- protocol */
+const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.woff2': 'font/woff2', '.woff': 'font/woff', '.m4a': 'audio/mp4', '.mp4': 'audio/mp4', '.mp3': 'audio/mpeg', '.flac': 'audio/flac', '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.opus': 'audio/ogg', '.webm': 'audio/webm', '.aac': 'audio/aac' };
+
+async function serveFile(file, request) {
+  const stat = await fsp.stat(file);
+  const type = MIME[path.extname(file).toLowerCase()] || 'application/octet-stream';
+  const range = request.headers.get('range');
+  if (range) {
+    const m = range.match(/bytes=(\d*)-(\d*)/);
+    if (m) {
+      let start, end;
+      if (!m[1] && m[2]) {
+        const suffix = parseInt(m[2], 10);
+        start = Math.max(0, stat.size - suffix);
+        end = stat.size - 1;
+      } else {
+        start = m[1] ? parseInt(m[1], 10) : 0;
+        end = m[2] ? parseInt(m[2], 10) : stat.size - 1;
+      }
+      if (start >= stat.size || start > end) return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${stat.size}` } });
+      end = Math.min(end, stat.size - 1);
+      return new Response(Readable.toWeb(fs.createReadStream(file, { start, end })), {
+        status: 206,
+        headers: { 'Content-Type': type, 'Content-Length': String(end - start + 1), 'Content-Range': `bytes ${start}-${end}/${stat.size}`, 'Accept-Ranges': 'bytes' }
+      });
+    }
+  }
+  return new Response(Readable.toWeb(fs.createReadStream(file)), { status: 200, headers: { 'Content-Type': type, 'Content-Length': String(stat.size), 'Accept-Ranges': 'bytes' } });
+}
+
+function setupProtocol() {
+  protocol.handle('bliss', async request => {
+    try {
+      const u = new URL(request.url);
+      if (u.pathname === '/media') {
+        const file = u.searchParams.get('p');
+        if (!file) return new Response('forbidden', { status: 403 });
+        const ext = path.extname(file).toLowerCase();
+        if (!(AUDIO_EXT.has(ext) || ['.jpg', '.png', '.jpeg', '.webp'].includes(ext))) return new Response('forbidden', { status: 403 });
+        return await serveFile(file, request);
+      }
+      const rel = decodeURIComponent(u.pathname).replace(/^\/+/, '') || 'renderer/index.html';
+      const file = path.normalize(path.join(ROOT, rel));
+      const relCheck = path.relative(ROOT, file);
+      if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) return new Response('forbidden', { status: 403 });
+      return await serveFile(file, request);
+    } catch (e) {
+      return new Response('not found', { status: 404 });
+    }
+  });
+}
+
+/* ----------------------------------------------------------------- setup */
+async function installYtdlp(send) {
+  send({ stage: 'download', progress: 0 });
+  const res = await net.fetch(YTDLP_URL);
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const total = +res.headers.get('content-length') || 18e6;
+  const tmp = YTDLP + '.download';
+  const fh = await fsp.open(tmp, 'w');
+  let got = 0;
+  const reader = res.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    await fh.write(value);
+    got += value.length;
+    send({ stage: 'download', progress: Math.min(0.97, got / total) });
+  }
+  await fh.close();
+  await fsp.rename(tmp, YTDLP);
+  send({ stage: 'verify', progress: 0.98 });
+  const ver = (await runYtdlp(['--version'])).trim();
+  store.installed = true; saveStore();
+  send({ stage: 'done', progress: 1, version: ver });
+  return ver;
+}
+
+/* ------------------------------------------------------------------- ipc */
+/* --------------------------------------------------------------- accounts
+   Вход в Bliss через Discord + подключение YouTube (Google) и SoundCloud.
+   Ключи приложений зашиты в сборку закодированными (src/internal/registry.js,
+   читаются только в главном процессе); непустые строки в .env (корень проекта
+   или userData) их перекрывают — для локальной отладки.
+   Токены живут только в сторе главного процесса: рендерер их
+   не получает (см. publicStore). */
+
+function loadEnvFile(p) {
+  try {
+    const out = {};
+    for (const line of fs.readFileSync(p, 'utf8').split(/\r?\n/)) {
+      if (line.trim().startsWith('#')) continue;
+      const m = line.match(/^\s*([A-Za-z0-9_]+)\s*=\s*(.*)\s*$/);
+      if (m) out[m[1]] = m[2].replace(/^["']|["']$/g, '');
+    }
+    return out;
+  } catch { return {}; }
+}
+const ENV = Object.assign({}, loadEnvFile(path.join(ROOT, '.env')), loadEnvFile(path.join(USER, '.env')));
+const EMBEDDED = require('./internal/registry');
+const cfg = k => (process.env[k] || ENV[k] || EMBEDDED[k] || '').trim() || null;
+
+const REDIRECT = {
+  discord: 'http://localhost:4820/callback',
+  google: 'http://localhost:4821/callback',
+  soundcloud: 'http://localhost:4822/callback'
+};
+const AUTH_PORT = { discord: 4820, google: 4821, soundcloud: 4822 };
+const TOKEN_URL = {
+  discord: 'https://discord.com/api/oauth2/token',
+  google: 'https://oauth2.googleapis.com/token',
+  soundcloud: 'https://api-auth.soundcloud.com/oauth2/token'
+};
+const authKeys = svc => ({
+  id: cfg(({ discord: 'DISCORD_CLIENT_ID', google: 'GOOGLE_CLIENT_ID', soundcloud: 'SOUNDCLOUD_CLIENT_ID' })[svc]),
+  secret: cfg(({ discord: 'DISCORD_CLIENT_SECRET', google: 'GOOGLE_CLIENT_SECRET', soundcloud: 'SOUNDCLOUD_CLIENT_SECRET' })[svc])
+});
+const hasKeys = svc => { const k = authKeys(svc); return !!(k.id && k.secret); };
+const noKeysMsg = svc => ({
+  discord: 'Ключи Discord не внедрены в сборку',
+  google: 'Ключи Google не внедрены в сборку',
+  soundcloud: 'Ключи SoundCloud не внедрены в сборку'
+})[svc];
+
+const pubSession = s => (s ? { user: s.user || null, expires: s.expires || 0 } : null);
+function publicStore() {
+  const { discord, google, soundcloud, ...rest } = store;
+  return Object.assign(rest, {
+    accounts: { discord: pubSession(discord), google: pubSession(google), soundcloud: pubSession(soundcloud) },
+    hasKeys: { discord: hasKeys('discord'), google: hasKeys('google'), soundcloud: hasKeys('soundcloud') }
+  });
+}
+
+function discordAvatar(u) {
+  if (u.avatar) return `https://cdn.discordapp.com/avatars/${u.id}/${u.avatar}.png?size=128`;
+  try { return `https://cdn.discordapp.com/embed/avatars/${Number(BigInt(u.id) >> 22n) % 6}.png`; } catch { return ''; }
+}
+
+function buildAuthorize(svc, id, st) {
+  if (svc === 'discord') {
+    return 'https://discord.com/api/oauth2/authorize?' + new URLSearchParams({
+      client_id: id, response_type: 'code', scope: 'identify',
+      redirect_uri: REDIRECT.discord, state: st, prompt: 'consent'
+    });
+  }
+  if (svc === 'google') {
+    return 'https://accounts.google.com/o/oauth2/v2/auth?' + new URLSearchParams({
+      client_id: id, response_type: 'code', redirect_uri: REDIRECT.google, state: st,
+      scope: 'https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/userinfo.profile',
+      access_type: 'offline', prompt: 'consent'
+    });
+  }
+  return 'https://soundcloud.com/connect?' + new URLSearchParams({
+    client_id: id, response_type: 'code', redirect_uri: REDIRECT.soundcloud, state: st
+  });
+}
+
+let authBusy = false;
+async function loginService(svc) {
+  if (authBusy) throw new Error('Окно авторизации уже открыто');
+  const k = authKeys(svc);
+  if (!k.id || !k.secret) throw new Error(noKeysMsg(svc));
+  authBusy = true;
+  try {
+    const st = crypto.randomBytes(16).toString('hex');
+    const { code, state: got } = await loopbackAuth({
+      authorizeUrl: buildAuthorize(svc, k.id, st),
+      port: AUTH_PORT[svc],
+      parent: win
+    });
+    if (got !== st) throw new Error('Защитный код не совпал — попробуй ещё раз');
+
+    const tok = await postForm(TOKEN_URL[svc], {
+      client_id: k.id, client_secret: k.secret,
+      grant_type: 'authorization_code', code, redirect_uri: REDIRECT[svc]
+    });
+    const access = tok.access_token;
+    const session = {
+      access,
+      refresh: tok.refresh_token || null,
+      expires: Date.now() + (Number(tok.expires_in) || 3600) * 1000
+    };
+
+    if (svc === 'discord') {
+      const r = await fetch('https://discord.com/api/users/@me', { headers: { Authorization: `Bearer ${access}` } });
+      if (!r.ok) throw new Error(`Discord не отдал профиль (HTTP ${r.status})`);
+      const u = await r.json();
+      session.user = { id: u.id, name: u.global_name || u.username || 'User', login: u.username || '', avatar: discordAvatar(u) };
+    } else if (svc === 'google') {
+      const r = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', { headers: { Authorization: `Bearer ${access}` } });
+      const u = r.ok ? await r.json() : {};
+      session.user = { id: u.sub || '', name: u.name || u.email || 'Google', login: u.email || '', avatar: u.picture || '' };
+    } else {
+      const r = await fetch('https://api.soundcloud.com/me', { headers: { Authorization: `OAuth ${access}` } });
+      if (!r.ok) throw new Error(`SoundCloud не отдал профиль (HTTP ${r.status})`);
+      const u = await r.json();
+      session.user = { id: String(u.id || ''), name: u.username || 'SoundCloud', login: u.username || '', avatar: u.avatar_url || (u.avatar_url_template || '').replace('{size}', '200') || '' };
+    }
+
+    store[svc] = session;
+    if (svc === 'discord') store.account = { seen: true, via: 'discord' }; // вход в приложение
+    saveStore();
+    return { user: session.user };
+  } finally {
+    authBusy = false;
+  }
+}
+
+async function accessToken(svc) {
+  const s = store[svc];
+  if (!s) throw new Error('Аккаунт не подключён');
+  if (Date.now() < (s.expires || 0) - 60000) return s.access;
+  if (!s.refresh) throw new Error('Сессия истекла — подключи аккаунт заново');
+  const k = authKeys(svc);
+  if (!k.id || !k.secret) throw new Error(noKeysMsg(svc));
+  const params = { client_id: k.id, client_secret: k.secret, grant_type: 'refresh_token', refresh_token: s.refresh };
+  if (svc !== 'google') params.redirect_uri = REDIRECT[svc];
+  try {
+    const tok = await postForm(TOKEN_URL[svc], params);
+    s.access = tok.access_token;
+    if (tok.refresh_token) s.refresh = tok.refresh_token;
+    s.expires = Date.now() + (Number(tok.expires_in) || 3600) * 1000;
+    saveStore();
+    return s.access;
+  } catch {
+    throw new Error('Сессия истекла — подключи аккаунт заново');
+  }
+}
+
+function logoutService(svc) {
+  store[svc] = null;
+  const remoteKey = svc === 'google' ? 'yt' : svc === 'soundcloud' ? 'sc' : null;
+  if (remoteKey && store.remote) {
+    const ids = new Set((store.remote[remoteKey]?.playlists || []).map(p => p.id));
+    store.pinned = (store.pinned || []).filter(id => !ids.has(id));
+    delete store.remote[remoteKey];
+  }
+  if (svc === 'discord') store.account = { seen: false, via: '' }; // снова экран входа
+  saveStore();
+  return true;
+}
+
+/* ---------------------------------------------------- YouTube Data API v3 */
+function isoToSec(iso) {
+  const m = String(iso || '').match(/PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/);
+  if (!m) return 0;
+  return Number(m[1] || 0) * 3600 + Number(m[2] || 0) * 60 + Number(m[3] || 0);
+}
+
+async function gApi(pathname, params) {
+  const token = await accessToken('google');
+  const u = new URL('https://www.googleapis.com' + pathname);
+  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && v !== '') u.searchParams.set(k, v);
+  const key = cfg('GOOGLE_API_KEY');
+  if (key) u.searchParams.set('key', key);
+  const r = await fetch(u, { headers: { Authorization: `Bearer ${token}` } });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error?.message || `YouTube API HTTP ${r.status}`);
+  return data;
+}
+
+async function ytTracksByIds(ids) {
+  const out = [];
+  for (let i = 0; i < ids.length; i += 50) {
+    const data = await gApi('/youtube/v3/videos', { part: 'snippet,contentDetails', id: ids.slice(i, i + 50).join(',') });
+    for (const v of data.items || []) {
+      const t = mapYt({ id: v.id, title: v.snippet?.title, channel: v.snippet?.channelTitle, duration: isoToSec(v.contentDetails?.duration) });
+      if (t) out.push(t);
+    }
+  }
+  return out;
+}
+
+async function ytPlaylistItems(playlistId, max = 120) {
+  const ids = [];
+  let pageToken = '';
+  do {
+    const data = await gApi('/youtube/v3/playlistItems', { part: 'contentDetails', playlistId, maxResults: '50', ...(pageToken ? { pageToken } : {}) });
+    for (const it of data.items || []) { const vid = it.contentDetails?.videoId; if (vid) ids.push(vid); }
+    pageToken = data.nextPageToken || '';
+  } while (pageToken && ids.length < max);
+  return ytTracksByIds(ids.slice(0, max));
+}
+
+function mergeLikes(tracks) {
+  const seen = new Set(store.likes.map(t => t.id));
+  let added = 0;
+  for (const t of tracks) {
+    if (!t || !t.id || seen.has(t.id)) continue;
+    seen.add(t.id);
+    store.likes.unshift(t);
+    added++;
+  }
+  if (store.likes.length > 400) store.likes.length = 400;
+  return added;
+}
+
+async function syncGoogle() {
+  const list = [];
+  let pageToken = '';
+  do {
+    const data = await gApi('/youtube/v3/playlists', { part: 'snippet,contentDetails', mine: 'true', maxResults: '50', ...(pageToken ? { pageToken } : {}) });
+    list.push(...(data.items || []));
+    pageToken = data.nextPageToken || '';
+  } while (pageToken && list.length < 50);
+
+  const playlists = [];
+  for (const p of list.slice(0, 15)) {
+    const tracks = await ytPlaylistItems(p.id, 120);
+    playlists.push({
+      id: 'yt:' + p.id, svc: 'yt', remoteId: p.id,
+      title: p.snippet?.title || 'Плейлист',
+      cover: p.snippet?.thumbnails?.medium?.url || p.snippet?.thumbnails?.default?.url || '',
+      count: p.contentDetails?.itemCount || tracks.length,
+      tracks, at: Date.now()
+    });
+  }
+  const likeTracks = await ytPlaylistItems('LL', 120);
+  const added = mergeLikes(likeTracks);
+  store.remote = store.remote || {};
+  store.remote.yt = { playlists, at: Date.now() };
+  saveStore();
+  return { playlists: playlists.length, tracks: playlists.reduce((s, p) => s + p.tracks.length, 0), likes: added };
+}
+
+/* ------------------------------------------------------------ SoundCloud */
+async function scApi(pathname, params = {}) {
+  const token = await accessToken('soundcloud');
+  const u = new URL('https://api.soundcloud.com' + pathname);
+  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && v !== '') u.searchParams.set(k, v);
+  const r = await fetch(u, { headers: { Authorization: `OAuth ${token}` } });
+  const data = await r.json().catch(() => null);
+  if (!r.ok) {
+    throw new Error((data && (data.message || data.errors?.[0]?.error_message)) || `SoundCloud API HTTP ${r.status}`);
+  }
+  return data;
+}
+
+function scTrack(t) {
+  if (!t || !t.id) return null;
+  const url = t.permalink_url || t.uri || '';
+  if (!/soundcloud\.com\/[^/]+\/[^/]+/.test(url)) return null;
+  return {
+    id: 'sc:' + t.id, source: 'sc',
+    title: cleanTitle(t.title),
+    artist: (t.user && t.user.username) || 'SoundCloud',
+    duration: Math.round((t.duration || 0) / 1000),
+    cover: t.artwork_url || (t.artwork_url_template || '').replace('{size}', 't500x500') || (t.user && t.user.avatar_url) || '',
+    url
+  };
+}
+
+async function syncSoundCloud() {
+  const rawList = await scApi('/me/playlists', { limit: 60 });
+  const raw = Array.isArray(rawList) ? rawList : (rawList?.collection || []);
+  const playlists = [];
+  for (const p of raw.slice(0, 15)) {
+    let tracks = (Array.isArray(p.tracks) ? p.tracks : []).map(scTrack).filter(Boolean);
+    if (!tracks.length && p.track_count) {
+      try {
+        const more = await scApi(`/playlists/${p.id}/tracks`, { limit: 100 });
+        tracks = (Array.isArray(more) ? more : more?.collection || []).map(scTrack).filter(Boolean);
+      } catch {}
+    }
+    playlists.push({
+      id: 'sc:' + p.id, svc: 'sc', remoteId: String(p.id),
+      title: p.title || 'Плейлист',
+      cover: p.artwork_url || (p.user && p.user.avatar_url) || '',
+      count: p.track_count || tracks.length,
+      tracks, at: Date.now()
+    });
+  }
+  const likesRaw = await scApi('/me/track_likes', { limit: 200 });
+  const likeTracks = (Array.isArray(likesRaw) ? likesRaw : likesRaw?.collection || [])
+    .map(x => scTrack(x && (x.track || x))).filter(Boolean);
+  const added = mergeLikes(likeTracks);
+  store.remote = store.remote || {};
+  store.remote.sc = { playlists, at: Date.now() };
+  saveStore();
+  return { playlists: playlists.length, tracks: playlists.reduce((s, p) => s + p.tracks.length, 0), likes: added };
+}
+
+function setupIpc() {
+  ipcMain.on('win', (e, act) => {
+    if (!win) return;
+    if (act === 'min') win.minimize();
+    else if (act === 'max') win.isMaximized() ? win.unmaximize() : win.maximize();
+    else if (act === 'close') win.close();
+  });
+  ipcMain.handle('store:get', () => publicStore());
+  ipcMain.handle('store:set', (e, key, value) => { store[key] = value; saveStore(); return true; });
+  ipcMain.handle('auth:login', (e, svc) => {
+    if (!['discord', 'google', 'soundcloud'].includes(svc)) throw new Error('Неизвестный сервис');
+    return loginService(svc);
+  });
+  ipcMain.handle('auth:logout', (e, svc) => {
+    if (!['discord', 'google', 'soundcloud'].includes(svc)) throw new Error('Неизвестный сервис');
+    return logoutService(svc);
+  });
+  ipcMain.handle('auth:sync', async (e, svc) => {
+    if (svc === 'google') return syncGoogle();
+    if (svc === 'soundcloud') return syncSoundCloud();
+    throw new Error('Синхронизация доступна для YouTube и SoundCloud');
+  });
+  ipcMain.handle('auth:pin', (e, id, on) => {
+    if (!id || typeof id !== 'string') return store.pinned || [];
+    const pinned = new Set(Array.isArray(store.pinned) ? store.pinned : []);
+    if (on) pinned.add(id);
+    else pinned.delete(id);
+    store.pinned = [...pinned];
+    saveStore();
+    return store.pinned;
+  });
+  ipcMain.handle('setup:status', () => ({ installed: store.installed && fs.existsSync(YTDLP), hasBinary: fs.existsSync(YTDLP) }));
+  ipcMain.handle('setup:install', async e => {
+    const send = p => e.sender.send('setup:progress', p);
+    if (fs.existsSync(YTDLP)) {
+      for (let i = 0; i <= 20; i++) { send({ stage: 'download', progress: i / 21 }); await new Promise(r => setTimeout(r, 45)); }
+      store.installed = true; saveStore(); send({ stage: 'done', progress: 1 }); return true;
+    }
+    await installYtdlp(send); return true;
+  });
+  ipcMain.handle('search', (e, q, src) => search(q, src));
+  ipcMain.handle('related', (e, t) => related(t));
+  ipcMain.handle('resolve', (e, t) => resolveTrack(t));
+  ipcMain.handle('lyrics', (e, t) => lyrics(t));
+  ipcMain.handle('lyrics:search', (e, q) => searchGeniusCandidates(q));
+  ipcMain.handle('lyrics:pick', (e, choice, t) => resolveLyricsByGenius(choice, t));
+  ipcMain.handle('trending', async (e, force) => {
+    // Кэш на 45 минут: повторные запуски и рестарты не гоняют yt-dlp заново
+    const TTL = 45 * 60 * 1000;
+    const cached = store.trendingCache;
+    if (!force && cached && Array.isArray(cached.tracks) && cached.tracks.length && Date.now() - (cached.ts || 0) < TTL) {
+      return cached.tracks;
+    }
+    // Формируем персональный блок «Для тебя» на основе истории, лайков и времени суток
+    const hour = new Date().getHours();
+    const isNight = hour >= 23 || hour < 7;
+    const isEvening = hour >= 18 && hour < 23;
+    const isMorning = hour >= 7 && hour < 12;
+
+    const history = Array.isArray(store.history) ? store.history : [];
+    const likes = Array.isArray(store.likes) ? store.likes : [];
+    const locals = Array.isArray(store.localFiles) ? store.localFiles : [];
+    const userPool = [...likes, ...history, ...locals];
+
+    // Имена исполнителей — вырезаем их из названий, чтобы ловить ту же песню
+    const artistNames = [...new Set(userPool
+      .map(t => String(t.artist || '').trim())
+      .filter(a => a && a !== 'Неизвестный артист' && a.length >= 3))];
+
+    // Честная статистика по авторам: прослушивания, лайки и РАЗНЫЕ песни.
+    // Версии одной песни (slowed / nightcore / speed up) считаются одной,
+    // а одно единственное прослушивание не делает автора любимым.
+    const artistStats = new Map();
+    const statFor = name => {
+      const k = String(name || '').trim();
+      if (!k || k === 'Неизвестный артист') return null;
+      let s = artistStats.get(k);
+      if (!s) { s = { plays: 0, likes: 0, songs: new Set() }; artistStats.set(k, s); }
+      return s;
+    };
+    const addSong = (t, s) => { const k = songKey(t.title, artistNames); if (k) s.songs.add(k); };
+    for (const t of history) { const s = statFor(t.artist); if (s) { s.plays++; addSong(t, s); } }
+    for (const t of likes)   { const s = statFor(t.artist); if (s) { s.likes++;  addSong(t, s); } }
+    for (const t of locals)  { const s = statFor(t.artist); if (s) addSong(t, s); }
+
+    const rank = s => s.likes * 4 + Math.min(s.plays, 8) + s.songs.size * 2;
+    const topArtists = [...artistStats.entries()]
+      .filter(([, s]) => s.likes >= 1 || s.plays >= 2 || s.songs.size >= 2)
+      .sort((a, b) => rank(b[1]) - rank(a[1]))
+      .slice(0, 5)
+      .map(([name]) => name);
+
+    // Темы поисковых запросов в зависимости от времени суток и предпочтений
+    const timeVibes = isNight
+      ? ['chillout acoustic', 'ambient lofi', 'slowed relaxation', 'night drive synthwave', 'calm indie']
+      : isEvening
+      ? ['melodic house', 'rnb hits', 'deep electro', 'pop rap', 'indie rock']
+      : isMorning
+      ? ['morning coffee jazz', 'acoustic pop', 'chill hip hop', 'upbeat indie', 'light house']
+      : ['energetic phonk', 'pop dance hits', 'electronic vibe', 'hip hop 2026', 'house mix'];
+
+    const searchQueries = [];
+    // До двух авторов вместо одного — иначе вся подборка схлопывается в одно имя
+    const shuffledArtists = [...topArtists].sort(() => Math.random() - 0.5);
+    searchQueries.push(...shuffledArtists.slice(0, 2));
+    searchQueries.push(timeVibes[Math.floor(Math.random() * timeVibes.length)]);
+    searchQueries.push(timeVibes[(Math.floor(Math.random() * timeVibes.length) + 1) % timeVibes.length]);
+
+    const SPAM_REGEX = /(сборник|микс|mix|compilation|топ\b|top\b|хиты|hits|лучшее|best of|full album|альбом|дискография|дискотека|20\d\d|100%|\uD83C[\uDF00-\uDFFF]|\uD83D[\uDC00-\uDDFF]|\uD83E[\uDD00-\uDDFF])/i;
+
+    const results = [];
+    const seen = new Set();
+    const songSeen = [];   // [{ key, tokens }] — одна песня, одна версия
+    const quota = new Map(); // «Артист - Песня» / исполнитель → сколько уже взято
+    const MAX_PER_ARTIST = 3;
+
+    const songAlready = key => {
+      if (!key) return false;
+      if (songSeen.some(s => s.key === key)) return true;
+      const tok = keyTokens(key);
+      if (!tok.length) return false;
+      const set = new Set(tok);
+      // «розовое вино» ⊂ «элджей федук розовое вино» — та же песня,
+      // просто у кого-то в названии остался автор или теги перезалива
+      return songSeen.some(s => {
+        if (!s.tokens.length) return false;
+        const min = Math.min(s.tokens.length, tok.length);
+        let hit = 0;
+        for (const w of s.tokens) if (set.has(w)) hit++;
+        if (min === 1) {
+          // Одиночное слово сравниваем только если оно весомое (≥4 букв),
+          // иначе «pop» склеило бы разные песни.
+          const single = s.tokens.length === 1 ? s.tokens[0] : tok[0];
+          return hit === 1 && single.length >= 4;
+        }
+        return hit / min >= 0.8;
+      });
+    };
+
+    const quotaKeys = t => {
+      const ks = [];
+      const a = String(t.artist || '').trim().toLowerCase();
+      if (a && a !== 'неизвестный артист') ks.push('a:' + a);
+      const m = String(t.title || '').split(/\s+[-–—]\s+/)[0].trim().toLowerCase();
+      if (m && m.length >= 3 && m.length <= 60 && /\p{L}{3,}/u.test(m)) ks.push('t:' + m);
+      return ks;
+    };
+
+    const accept = t => {
+      if (!t || !t.id || seen.has(t.id)) return false;
+      if (t.duration && (t.duration < 45 || t.duration > 600)) return false; // не короче 45с и не длиннее 10 мин
+      if (SPAM_REGEX.test(`${t.title} ${t.artist}`)) return false;           // сборники и спам-заголовки
+      const key = songKey(t.title, artistNames);
+      if (!key) return false;                                      // в названии нет букв — мусор
+      if (songAlready(key)) return false;                          // версии одной песни не плодим
+      const ks = quotaKeys(t);
+      if (ks.some(k => (quota.get(k) || 0) >= MAX_PER_ARTIST)) return false; // одного автора не забиваем
+      seen.add(t.id);
+      if (key) songSeen.push({ key, tokens: keyTokens(key) });
+      for (const k of ks) quota.set(k, (quota.get(k) || 0) + 1);
+      results.push(t);
+      return true;
+    };
+
+    for (const q of searchQueries) {
+      if (results.length >= 16) break;
+      try {
+        const items = await search(q, 'sc', 25);
+        for (const t of items) accept(t);
+      } catch {}
+    }
+
+    // Если мало результатов из SoundCloud, добираем из YouTube с той же строгой фильтрацией
+    if (results.length < 10) {
+      for (const q of searchQueries) {
+        if (results.length >= 14) break;
+        try {
+          const items = await search(q, 'yt', 20);
+          for (const t of items) accept(t);
+        } catch {}
+      }
+    }
+
+    // Перемешиваем, чтобы порядок не зависел от того, чей запрос пришёл первым
+    for (let i = results.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [results[i], results[j]] = [results[j], results[i]];
+    }
+    const out = results.slice(0, 12);
+    if (out.length) { store.trendingCache = { ts: Date.now(), tracks: out }; saveStore(); }
+    return out;
+  });
+  ipcMain.handle('files:import', async (e, mode) => {
+    const r = await dialog.showOpenDialog(win, mode === 'folder'
+      ? { properties: ['openDirectory'] }
+      : { properties: ['openFile', 'multiSelections'], filters: [{ name: 'Аудио', extensions: [...AUDIO_EXT].map(x => x.slice(1)) }] });
+    if (r.canceled) return [];
+    let files = [];
+    for (const p of r.filePaths) { const st = await fsp.stat(p); files = files.concat(st.isDirectory() ? await walk(p) : [p]); }
+    const tracks = [];
+    for (const f of files.slice(0, 2000)) tracks.push(await readLocal(f));
+    return tracks;
+  });
+  ipcMain.handle('cache:info', async () => {
+    let size = 0, count = 0;
+    for (const f of await fsp.readdir(CACHE_DIR)) { try { size += (await fsp.stat(path.join(CACHE_DIR, f))).size; count++; } catch {} }
+    return { size, count, dir: CACHE_DIR };
+  });
+  ipcMain.handle('cache:list', async () => (await fsp.readdir(CACHE_DIR)).map(f => f.replace(/\.[^.]+$/, '').replace('_', ':')));
+  ipcMain.handle('cache:lookup', (e, track) => {
+    if (!track || !track.id) return null;
+    if (track.source === 'local') {
+      return track.path && fs.existsSync(track.path) ? { src: mediaUrl(track.path), cached: true } : null;
+    }
+    const hit = cachedFile(track);
+    return hit ? { src: mediaUrl(hit), cached: true } : null;
+  });
+  ipcMain.handle('cache:clear', async () => { for (const f of await fsp.readdir(CACHE_DIR)) await fsp.rm(path.join(CACHE_DIR, f), { force: true }); return true; });
+  ipcMain.handle('ytdlp:update', async () => { try { return (await runYtdlp(['-U'], { timeout: 120000 })).trim().split('\n').pop(); } catch (e) { return e.message; } });
+  ipcMain.handle('ytdlp:version', async () => { try { return (await runYtdlp(['--version'])).trim(); } catch { return null; } });
+  ipcMain.handle('open:external', (e, url) => { if (/^https?:\/\//.test(url)) shell.openExternal(url); });
+  ipcMain.handle('open:folder', (e, dir) => shell.openPath(dir));
+}
+
+/* ---------------------------------------------------------------- window */
+function setupYoutubeWebviewSession() {
+  const ytSes = session.fromPartition('persist:bliss-yt');
+  const cleanUA = (ytSes.getUserAgent() || '')
+    .replace(/\s*Electron\/\S+/gi, '')
+    .replace(/\s*Bliss\/\S+/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  if (cleanUA) ytSes.setUserAgent(cleanUA);
+  ytSes.cookies.set({
+    url: 'https://www.youtube.com',
+    name: 'SOCS',
+    value: 'CAESEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg',
+    domain: '.youtube.com',
+    path: '/',
+    secure: true,
+    sameSite: 'lax',
+    expirationDate: Math.floor(Date.now() / 1000) + 365 * 86400
+  }).catch(() => {});
+}
+
+function createWindow() {
+  win = new BrowserWindow({
+    width: 1320, height: 840, minWidth: 380, minHeight: 620,
+    frame: false, backgroundColor: '#000000', show: false,
+    title: 'Bliss', icon: path.join(ROOT, 'assets', 'icon.png'),
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      webviewTag: true,
+      backgroundThrottling: false,
+      autoplayPolicy: 'no-user-gesture-required'
+    }
+  });
+  win.webContents.on('will-attach-webview', (event, webPreferences, params) => {
+    webPreferences.preload = path.join(__dirname, 'yt-preload.js');
+    webPreferences.nodeIntegration = false;
+    webPreferences.contextIsolation = true;
+    webPreferences.sandbox = false;
+    webPreferences.autoplayPolicy = 'no-user-gesture-required';
+    webPreferences.backgroundThrottling = false;
+    if (params.src && params.src !== 'about:blank' && !/^https:\/\/([a-z0-9-]+\.)?(youtube\.com|google\.com)\//i.test(params.src)) {
+      params.src = 'about:blank';
+    }
+  });
+  win.once('ready-to-show', () => win.show());
+  win.on('maximize', () => win.webContents.send('win:state', 'max'));
+  win.on('unmaximize', () => win.webContents.send('win:state', 'normal'));
+  win.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:/.test(url)) shell.openExternal(url); return { action: 'deny' }; });
+  win.loadURL('bliss://app/renderer/index.html');
+}
+
+app.on('web-contents-created', (event, contents) => {
+  if (contents.getType() === 'webview') {
+    contents.setBackgroundThrottling(false);
+    contents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    contents.on('will-navigate', (e, url) => {
+      if (url !== 'about:blank' && !/^https:\/\/([a-z0-9-]+\.)?(youtube\.com|google\.com|googlevideo\.com)\//i.test(url)) {
+        e.preventDefault();
+      }
+    });
+  }
+});
+
+app.setAppUserModelId('app.bliss.player');
+app.whenReady().then(() => {
+  setupProtocol();
+  setupYoutubeWebviewSession();
+  setupIpc();
+  createWindow();
+});
+app.on('window-all-closed', () => app.quit());

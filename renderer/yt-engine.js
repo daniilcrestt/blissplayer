@@ -1,0 +1,283 @@
+// Фоновый движок YouTube WebView: мгновенное воспроизведение и управление
+// плеером YouTube на фоне, пока yt-dlp параллельно кэширует трек для оффлайна.
+
+export function createYtEngine(webview, handlers = {}) {
+  let domReady = false;
+  let active = false;
+  let currentVid = '';
+  let seq = 0;
+
+  let baseTime = 0;
+  let lastStateAt = 0;
+  let duration = 0;
+  let paused = true;
+  let buffering = false;
+  let desiredPlaying = false;
+  let startOffset = 0;
+  let seekGuardUntil = 0;
+
+  let volume = 0.8;
+  let muted = false;
+  let eq = { enabled: false, gains: Array(10).fill(0) };
+
+  const freqData = new Uint8Array(256);
+  const waveData = new Uint8Array(512).fill(128);
+  let level = 0;
+  let lastRealSpectrumAt = 0;
+
+  function send(channel, payload) {
+    if (!webview || !domReady) return false;
+    try {
+      webview.send(channel, payload);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function hydrateGuest() {
+    if (!domReady) return;
+    send('yt:volume', { volume, muted });
+    send('yt:eq', eq);
+    if (active && currentVid) {
+      send('yt:load', {
+        vid: currentVid,
+        seq,
+        startAt: startOffset,
+        autoplay: desiredPlaying
+      });
+      startOffset = 0;
+    } else {
+      send('yt:stop');
+    }
+  }
+
+  if (webview) {
+    webview.addEventListener('dom-ready', () => {
+      domReady = true;
+      try { webview.setAudioMuted(false); } catch {}
+      hydrateGuest();
+    });
+
+    webview.addEventListener('did-start-loading', () => {
+      // If navigating to a new full document, wait for dom-ready before sending IPC
+    });
+
+    webview.addEventListener('did-fail-load', e => {
+      if (!active || e.isMainFrame === false || e.errorCode === -3) return; // -3 = ERR_ABORTED on fast switch
+      handlers.onError?.('Не удалось открыть YouTube WebView');
+    });
+
+    webview.addEventListener('ipc-message', e => {
+      const { channel, args } = e;
+      const msg = args?.[0] || {};
+      if (!active) return;
+
+      if (channel === 'yt:state') {
+        if (msg.vid !== currentVid || msg.seq !== seq) return;
+        const now = performance.now();
+        if (msg.dur > 0) duration = msg.dur;
+        if (now >= seekGuardUntil) {
+          baseTime = msg.cur || 0;
+          lastStateAt = now;
+        }
+        const prevPaused = paused;
+        const prevBuffering = buffering;
+        paused = !!msg.paused;
+        buffering = !!msg.buffering;
+
+        if (buffering && !prevBuffering) handlers.onWaiting?.();
+        if (!buffering && !paused && (prevBuffering || prevPaused)) handlers.onPlaying?.();
+        if (!paused && prevPaused) handlers.onPlay?.();
+        if (paused && !prevPaused && !buffering) handlers.onPause?.();
+        handlers.onTimeUpdate?.();
+      } else if (channel === 'yt:spectrum') {
+        const f = msg.freq;
+        let peak = 0;
+        if (Array.isArray(f)) {
+          const lim = Math.min(f.length, freqData.length);
+          for (let i = 0; i < lim; i++) {
+            freqData[i] = f[i];
+            if (f[i] > peak) peak = f[i];
+          }
+        }
+        const w = msg.wave;
+        if (Array.isArray(w)) {
+          const step = w.length / waveData.length;
+          for (let i = 0; i < waveData.length; i++) {
+            waveData[i] = w[Math.min(w.length - 1, Math.floor(i * step))];
+          }
+        }
+        if (peak > 1) {
+          level = typeof msg.level === 'number' ? msg.level : level;
+          lastRealSpectrumAt = performance.now();
+        }
+      } else if (channel === 'yt:ended') {
+        if (msg.vid !== currentVid || msg.seq !== seq) return;
+        paused = true;
+        buffering = false;
+        desiredPlaying = false;
+        handlers.onEnded?.();
+      } else if (channel === 'yt:error') {
+        if (msg.vid !== currentVid || msg.seq !== seq) return;
+        handlers.onError?.(msg.reason || 'Ошибка воспроизведения YouTube');
+      }
+    });
+  }
+
+  function getCurrentTime() {
+    if (!active) return 0;
+    if (paused || buffering || !lastStateAt) return baseTime;
+    const dt = Math.min(0.6, Math.max(0, (performance.now() - lastStateAt) / 1000));
+    const est = baseTime + dt;
+    return duration > 0 ? Math.min(duration, est) : est;
+  }
+
+  // Fallback organic spectrum if EME/MSE hasn't attached WebAudio yet while audio is playing
+  function synthesizeFallbackSpectrum() {
+    const t = performance.now() / 1000;
+    const beat = Math.pow(0.5 + 0.5 * Math.sin(t * 7.2), 3);
+    for (let i = 0; i < 160; i++) {
+      const p = i / 160;
+      const bass = Math.exp(-p * 5.5) * (0.45 + 0.45 * beat);
+      const mid = Math.exp(-Math.pow((p - 0.28) / 0.18, 2)) * (0.3 + 0.25 * Math.sin(t * 3.7 + i * 0.14));
+      const hi = (1 - p * 0.4) * 0.16 * (0.5 + 0.5 * Math.sin(t * 9.3 + i * 0.5));
+      const target = Math.max(0, Math.min(255, (bass + mid + hi) * 215));
+      freqData[i] = Math.round(freqData[i] * 0.72 + target * 0.28);
+    }
+    for (let i = 0; i < waveData.length; i++) {
+      const u = i / waveData.length;
+      const w = Math.sin(u * Math.PI * 6 + t * 11) * 0.32 + Math.sin(u * Math.PI * 14 - t * 7) * 0.16;
+      waveData[i] = Math.round(128 + w * (40 + beat * 35));
+    }
+    level += ((0.32 + beat * 0.38) - level) * 0.2;
+  }
+
+  setInterval(() => {
+    if (active && !paused && !buffering) handlers.onTimeUpdate?.();
+  }, 180);
+
+  return {
+    get active() { return active; },
+    get vid() { return currentVid; },
+    get currentTime() { return getCurrentTime(); },
+    get duration() { return duration; },
+    get paused() { return !active || paused; },
+    get buffering() { return active && buffering; },
+
+    load(vid, { startAt = 0, autoplay = true } = {}) {
+      if (!webview || !vid) return;
+      active = true;
+      currentVid = vid;
+      seq++;
+      baseTime = startAt || 0;
+      lastStateAt = performance.now();
+      duration = 0;
+      paused = !autoplay;
+      buffering = true;
+      desiredPlaying = !!autoplay;
+      startOffset = startAt || 0;
+      handlers.onWaiting?.();
+
+      let curUrl = '';
+      if (domReady) {
+        try { curUrl = webview.getURL() || ''; } catch {}
+      }
+      const onYtWatch = /^https:\/\/www\.youtube\.com\/watch/i.test(curUrl);
+
+      if (domReady && onYtWatch) {
+        send('yt:volume', { volume, muted });
+        send('yt:eq', eq);
+        send('yt:load', { vid, seq, startAt: startOffset, autoplay: desiredPlaying });
+        startOffset = 0;
+      } else {
+        const wasReady = domReady;
+        domReady = false;
+        const url = `https://www.youtube.com/watch?v=${encodeURIComponent(vid)}`;
+        if (wasReady) {
+          try { webview.loadURL(url); return; } catch {}
+        }
+        webview.src = url;
+      }
+    },
+
+    play() {
+      if (!active) return;
+      desiredPlaying = true;
+      paused = false;
+      lastStateAt = performance.now();
+      send('yt:play');
+      handlers.onPlay?.();
+    },
+
+    pause() {
+      if (!active) return;
+      desiredPlaying = false;
+      baseTime = getCurrentTime();
+      lastStateAt = performance.now();
+      paused = true;
+      buffering = false;
+      send('yt:pause');
+      handlers.onPause?.();
+    },
+
+    stop() {
+      if (!active && !currentVid) return;
+      active = false;
+      currentVid = '';
+      desiredPlaying = false;
+      paused = true;
+      buffering = false;
+      baseTime = 0;
+      duration = 0;
+      level = 0;
+      freqData.fill(0);
+      waveData.fill(128);
+      send('yt:stop');
+    },
+
+    seek(sec) {
+      if (!active) return;
+      const target = Math.max(0, duration > 0 ? Math.min(duration, sec) : sec);
+      baseTime = target;
+      lastStateAt = performance.now();
+      seekGuardUntil = lastStateAt + 550;
+      send('yt:seek', target);
+      handlers.onTimeUpdate?.();
+    },
+
+    setVolume(vol, isMuted) {
+      if (typeof vol === 'number') volume = Math.max(0, Math.min(1, vol));
+      if (typeof isMuted === 'boolean') muted = isMuted;
+      send('yt:volume', { volume, muted });
+    },
+
+    setEq(nextEq) {
+      if (!nextEq) return;
+      eq = {
+        enabled: !!nextEq.enabled,
+        gains: Array.isArray(nextEq.gains) ? nextEq.gains.slice(0, 10) : Array(10).fill(0)
+      };
+      send('yt:eq', eq);
+    },
+
+    getFreq() {
+      if (!active || paused || buffering) {
+        level *= 0.9;
+        for (let i = 0; i < freqData.length; i++) freqData[i] = Math.floor(freqData[i] * 0.88);
+        return { data: freqData, level };
+      }
+      if (performance.now() - lastRealSpectrumAt > 260) {
+        synthesizeFallbackSpectrum();
+      }
+      return { data: freqData, level };
+    },
+
+    getWave() {
+      if (!active || paused || buffering) {
+        return waveData;
+      }
+      return waveData;
+    }
+  };
+}

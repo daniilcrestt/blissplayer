@@ -1,0 +1,43 @@
+{
+  "name": "bliss",
+  "productName": "Bliss",
+  "version": "1.0.0",
+  "description": "Bliss — музыкальный плеер: YouTube, SoundCloud и твои файлы в одном окне",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --win nsis"
+  },
+  "keywords": [],
+  "author": "Bliss",
+  "license": "ISC",
+  "type": "commonjs",
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  },
+  "dependencies": {
+    "@fontsource/manrope": "^5.3.2",
+    "@fontsource/unbounded": "^5.3.1",
+    "music-metadata": "^13.6.2",
+    "three": "^0.187.0"
+  },
+  "build": {
+    "appId": "app.bliss.player",
+    "productName": "Bliss",
+    "files": [
+      "src/**/*",
+      "renderer/**/*",
+      "assets/**/*",
+      "node_modules/**/*"
+    ],
+    "win": {
+      "target": "nsis"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "shortcutName": "Bliss"
+    }
+  }
+}
