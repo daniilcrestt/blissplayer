@@ -1,7 +1,7 @@
 // Визуальные эффекты Bliss: радиальное «солнце» вокруг обложки и полноэкранный «Пульс».
 const TAU = Math.PI * 2;
 
-export const PULSE_MODES = ['Хребты', 'Кольца', 'Сфера', 'Туннель', 'Шёлк', 'Ландшафт'];
+export const PULSE_MODES = ['Сфера', 'Шёлк', 'Галактика', 'Тор'];
 
 /* ------------------------------------------------------------- helpers */
 function fitCanvas(canvas) {
@@ -49,21 +49,11 @@ function makeBeat() {
 
 const avgRange = (d, a, b) => { let s = 0; for (let i = a; i <= b; i++) s += d[i] || 0; return s / (b - a + 1) / 255; };
 const nz = x => Math.sin(x) * 0.5 + Math.sin(x * 2.13 + 1.7) * 0.3 + Math.sin(x * 4.37 + 0.3) * 0.2;
-const smoothstep = (a, b, x) => { const t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 
 function smoothPath(ctx, p) {
   ctx.moveTo(p[0], p[1]);
   for (let i = 2; i < p.length - 2; i += 2) ctx.quadraticCurveTo(p[i], p[i + 1], (p[i] + p[i + 2]) / 2, (p[i + 1] + p[i + 3]) / 2);
   ctx.lineTo(p[p.length - 2], p[p.length - 1]);
-}
-function smoothClosed(ctx, p) {
-  const n = p.length;
-  ctx.moveTo((p[n - 2] + p[0]) / 2, (p[n - 1] + p[1]) / 2);
-  for (let i = 0; i < n; i += 2) {
-    const j = (i + 2) % n;
-    ctx.quadraticCurveTo(p[i], p[i + 1], (p[i] + p[j]) / 2, (p[i + 1] + p[j + 1]) / 2);
-  }
-  ctx.closePath();
 }
 function resetCtx(ctx) {
   ctx.globalCompositeOperation = 'source-over';
@@ -135,130 +125,7 @@ export function createCoverRing(canvas, getFreq) {
 
 /* ------------------------------------------------------ режимы «Пульса» */
 
-// 0 · Хребты — «Unknown Pleasures»: бегущая история спектра с перекрытием
-function modeRidges() {
-  const LINES = 46, PTS = 120;
-  let hist = [], acc = 0;
-  return {
-    reset() { hist = []; acc = 0; },
-    draw(ctx, w, h, dpr, A) {
-      clear(ctx, w, h);
-      acc += A.dt * 60;
-      if (acc >= 1.6 || !hist.length) {
-        acc = 0;
-        const snap = new Float32Array(PTS);
-        for (let i = 0; i < PTS; i++) {
-          const u = Math.abs(i / (PTS - 1) - 0.5) * 2; // 0 — центр (бас), 1 — края
-          snap[i] = A.S[Math.min(A.S.length - 1, Math.floor(u * 0.8 * A.S.length))];
-        }
-        hist.unshift(snap);
-        if (hist.length > LINES) hist.pop();
-      }
-      const span = Math.min(w * 0.62, h * 0.95);
-      const left = (w - span) / 2, right = left + span;
-      const top = h * 0.2, bottom = h * 0.74;
-      const step = (bottom - top) / LINES;
-      ctx.lineWidth = 1.35 * dpr;
-      const pts = new Array(PTS * 2);
-      for (let r = hist.length - 1; r >= 0; r--) {
-        const row = hist[r];
-        const y0 = bottom - r * step;
-        for (let i = 0; i < PTS; i++) {
-          const x = i / (PTS - 1);
-          const env = Math.exp(-Math.pow((x - 0.5) / 0.15, 2)) * 0.9 + 0.1 * Math.exp(-Math.pow((x - 0.5) / 0.36, 2));
-          const n = nz(i * 0.55 + r * 1.9 + A.t * 1.2) * 0.5 + 0.5;
-          const amp = (row[i] * row[i] * 1.1 + n * 0.16 * (0.35 + row[i])) * env;
-          pts[i * 2] = left + span * x;
-          pts[i * 2 + 1] = y0 - amp * step * 8.5;
-        }
-        ctx.beginPath();
-        smoothPath(ctx, pts);
-        ctx.lineTo(right, h); ctx.lineTo(left, h); ctx.closePath();
-        ctx.fillStyle = '#000';
-        ctx.fill();
-        ctx.beginPath();
-        smoothPath(ctx, pts);
-        const depth = 1 - r / LINES;
-        ctx.strokeStyle = `rgba(255,255,255,${0.22 + 0.78 * depth})`;
-        ctx.stroke();
-      }
-    }
-  };
-}
 
-// 1 · Кольца — концентрические контуры спектра, гало и искры на бит
-function modeRings() {
-  let sparks = [];
-  return {
-    reset() { sparks = []; },
-    draw(ctx, w, h, dpr, A) {
-      clear(ctx, w, h);
-      const cx = w / 2, cy = h * 0.44, m = Math.min(w, h);
-      const base = m * 0.15 * (1 + A.bass * 0.14 + A.beat * 0.06);
-      const S = A.S, N = S.length;
-      glow(ctx, cx, cy, base * 2.4, 0.05 + A.bass * 0.12 + A.beat * 0.06);
-      ctx.globalCompositeOperation = 'lighter';
-      const RINGS = 8, M = 150, pts = new Array(M * 2);
-      for (let k = 0; k < RINGS; k++) {
-        const p = k / (RINGS - 1);
-        const R = base * (1.05 + p * 1.25);
-        const amp = base * (0.75 - p * 0.35);
-        const rot = A.t * (0.1 + p * 0.06) * (k % 2 ? -1 : 1) + k * 0.6;
-        for (let j = 0; j < M; j++) {
-          const a = j / M * TAU;
-          const mm = 0.5 - 0.5 * Math.cos(a);
-          const v = S[Math.min(N - 1, Math.floor((mm * 0.72 + p * 0.28) * (N - 1)))];
-          const r = R * (1 + nz(a * 3 + A.t * 1.4 + k * 2.1) * 0.035) + v * v * amp * 1.5;
-          pts[j * 2] = cx + Math.cos(a + rot) * r;
-          pts[j * 2 + 1] = cy + Math.sin(a + rot) * r;
-        }
-        ctx.beginPath();
-        smoothClosed(ctx, pts);
-        ctx.strokeStyle = `rgba(255,255,255,${0.62 - p * 0.44})`;
-        ctx.lineWidth = (1.7 - p * 0.8) * dpr;
-        ctx.stroke();
-      }
-      // ореол из точек — реагирует на верха
-      ctx.fillStyle = 'rgba(255,255,255,.55)';
-      ctx.beginPath();
-      const D = 140;
-      for (let j = 0; j < D; j++) {
-        const a = j / D * TAU - A.t * 0.07;
-        const v = S[Math.floor(N * 0.45 + (0.5 - 0.5 * Math.cos(a)) * N * 0.5) % N];
-        const r = base * 3.05 + v * base * 0.55;
-        const s = (0.7 + v * 2.2) * dpr;
-        const x = cx + Math.cos(a) * r, y = cy + Math.sin(a) * r;
-        ctx.moveTo(x + s, y); ctx.arc(x, y, s, 0, TAU);
-      }
-      ctx.fill();
-      // искры на сильную долю
-      if (A.beat > 0.97) {
-        for (let i = 0; i < 26; i++) {
-          const a = Math.random() * TAU, sp = (0.35 + Math.random() * 0.8) * m;
-          sparks.push({ x: cx + Math.cos(a) * base * 1.3, y: cy + Math.sin(a) * base * 1.3, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: 1 });
-        }
-        if (sparks.length > 300) sparks.splice(0, sparks.length - 300);
-      }
-      ctx.lineWidth = 1.2 * dpr;
-      for (const s of sparks) {
-        const nx = s.x + s.vx * A.dt, ny = s.y + s.vy * A.dt;
-        ctx.strokeStyle = `rgba(255,255,255,${s.life * 0.8})`;
-        ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(nx, ny); ctx.stroke();
-        s.x = nx; s.y = ny; s.vx *= 0.97; s.vy *= 0.97; s.life -= A.dt * 1.3;
-      }
-      sparks = sparks.filter(s => s.life > 0);
-      // ядро
-      ctx.globalCompositeOperation = 'source-over';
-      ctx.fillStyle = '#000';
-      ctx.beginPath(); ctx.arc(cx, cy, base * 0.86, 0, TAU); ctx.fill();
-      ctx.strokeStyle = 'rgba(255,255,255,.25)';
-      ctx.lineWidth = dpr;
-      ctx.stroke();
-      ctx.fillStyle = '#fff';
-      ctx.beginPath(); ctx.arc(cx, cy, (3 + A.bass * 6 + A.beat * 4) * dpr, 0, TAU); ctx.fill();
-    }
-  };
-}
 
 // 2 · Сфера — 3D-облако точек с перспективой и орбитами
 function modeSphere() {
@@ -317,64 +184,6 @@ function modeSphere() {
   };
 }
 
-// 3 · Туннель — полёт сквозь кольца спектра и звёздный ветер
-function modeTunnel() {
-  const STARS = 560;
-  const st = new Float32Array(STARS * 3);
-  const seed = i => { st[i * 3] = Math.random() * 2 - 1; st[i * 3 + 1] = Math.random() * 2 - 1; st[i * 3 + 2] = Math.random(); };
-  for (let i = 0; i < STARS; i++) seed(i);
-  let phase = 0;
-  return {
-    reset() { phase = 0; },
-    draw(ctx, w, h, dpr, A) {
-      clear(ctx, w, h, 0.34);
-      const cx = w / 2, cy = h * 0.45, F = Math.min(w, h) * 0.5;
-      const speed = (0.1 + A.level * 0.75 + A.beat * 0.5) * A.dt;
-      const RINGS = 18, S = A.S, SN = S.length;
-      phase = (phase + speed * RINGS * 0.9) % 1;
-      const M = 90, pts = new Array(M * 2);
-      ctx.lineWidth = 1.2 * dpr;
-      for (let k = RINGS - 1; k >= 0; k--) {
-        const z = (k + 1 - phase) / RINGS;
-        if (z < 0.03) continue;
-        const rad = F * 0.22 / z;
-        const sway = (1 - z) * F * 0.08;
-        const ox = Math.sin(A.t * 0.6 + z * 5) * sway, oy = Math.cos(A.t * 0.45 + z * 4) * sway * 0.6;
-        for (let j = 0; j < M; j++) {
-          const a = j / M * TAU;
-          const v = S[Math.floor((0.5 - 0.5 * Math.cos(a)) * (SN - 1) * 0.8)];
-          const r = rad * (1 + v * v * 0.35 * Math.min(1, 1.3 - z));
-          pts[j * 2] = cx + ox + Math.cos(a + z * 2) * r;
-          pts[j * 2 + 1] = cy + oy + Math.sin(a + z * 2) * r;
-        }
-        ctx.beginPath();
-        smoothClosed(ctx, pts);
-        ctx.strokeStyle = `rgba(255,255,255,${Math.pow(1 - z, 1.6) * 0.75})`;
-        ctx.stroke();
-      }
-      // звёзды-штрихи
-      const paths = [new Path2D(), new Path2D(), new Path2D()];
-      for (let i = 0; i < STARS; i++) {
-        let z = st[i * 3 + 2] - speed * 1.4;
-        if (z <= 0.02) { seed(i); st[i * 3 + 2] = 1; continue; }
-        st[i * 3 + 2] = z;
-        const x = st[i * 3], y = st[i * 3 + 1];
-        const sx = cx + x / z * F * 0.6, sy = cy + y / z * F * 0.6;
-        if (sx < -50 || sx > w + 50 || sy < -50 || sy > h + 50) { seed(i); st[i * 3 + 2] = 1; continue; }
-        const pz = z + speed * 5 + 0.004;
-        const b = z > 0.66 ? 0 : z > 0.33 ? 1 : 2;
-        paths[b].moveTo(cx + x / pz * F * 0.6, cy + y / pz * F * 0.6);
-        paths[b].lineTo(sx, sy);
-      }
-      for (let b = 0; b < 3; b++) {
-        ctx.strokeStyle = `rgba(255,255,255,${0.2 + b * 0.35})`;
-        ctx.lineWidth = (0.8 + b * 0.5) * dpr;
-        ctx.stroke(paths[b]);
-      }
-      glow(ctx, cx, cy, F * 0.35, 0.05 + A.bass * 0.14 + A.beat * 0.08);
-    }
-  };
-}
 
 // 4 · Шёлк — переплетённые ленты, амплитуда от середины и баса
 function modeSilk() {
@@ -440,109 +249,116 @@ function modeSilk() {
   };
 }
 
-// 5 · Ландшафт — перспективная сетка гор, солнце с прорезями
-function modeLandscape() {
-  const COLS = 70, ROWS = 36, zNear = 0.55, dz = 0.34;
-  let hist = [], phase = 0, rowId = 0;
-  const stars = Array.from({ length: 140 }, () => [Math.random(), Math.random() * 0.5, Math.random() * TAU]);
-  function snapshot(S) {
-    const row = new Float32Array(COLS), SN = S.length;
-    rowId++;
-    for (let c = 0; c < COLS; c++) {
-      const X = c / (COLS - 1) * 2 - 1, u = Math.abs(X);
-      const env = smoothstep(0.14, 0.6, u);
-      const ter = (nz(c * 0.31 + rowId * 0.21) * 0.5 + 0.5) * 0.45 + (nz(c * 0.9 - rowId * 0.47) * 0.5 + 0.5) * 0.15;
-      const v = S[Math.min(SN - 1, Math.floor((u - 0.14) / 0.86 * SN * 0.85))] || 0;
-      row[c] = env * (ter + v * v * 1.25);
-    }
-    return row;
+
+// 6 · Галактика — наклонная спираль из точек, рукава светятся от спектра
+function modeGalaxy() {
+  const N = 1400, ARMS = 2;
+  const rad = new Float32Array(N), ang0 = new Float32Array(N), szr = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    const r = Math.pow(Math.random(), 1.35); // гуще к центру
+    const spread = (1 - r) * 0.6 + 0.04;
+    const jitter = ((Math.random() + Math.random() + Math.random()) / 1.5 - 1) * spread;
+    rad[i] = r;
+    ang0[i] = (i % ARMS) * (TAU / ARMS) + r * 4.4 + jitter;
+    szr[i] = 0.6 + Math.random() * 1.15;
   }
+  const stars = Array.from({ length: 130 }, () => [Math.random(), Math.random(), Math.random() * TAU]);
+  let rot = 0;
   return {
-    reset() { hist = []; phase = 0; },
+    reset() { rot = 0; },
     draw(ctx, w, h, dpr, A) {
       clear(ctx, w, h);
-      const horizon = h * 0.5, cx = w / 2, k = h * 0.33;
-      // звёзды
+      rot += A.dt * (0.06 + A.level * 0.4);
+      const cx = w / 2, cy = h * 0.44, m = Math.min(w, h);
+      const R = m * 0.36 * (1 + A.bass * 0.05 + A.beat * 0.03);
+      const tilt = -0.32, ct = Math.cos(tilt), st = Math.sin(tilt), SQUASH = 0.45;
+      ctx.fillStyle = '#fff';
       for (const s of stars) {
-        const tw = 0.25 + 0.5 * (0.5 + 0.5 * Math.sin(A.now * 1.5 + s[2])) * (0.5 + A.high);
-        ctx.fillStyle = `rgba(255,255,255,${tw * 0.6})`;
-        ctx.fillRect(s[0] * w, s[1] * horizon * 1.6, 1.2 * dpr, 1.2 * dpr);
+        const tw = 0.15 + 0.5 * (0.5 + 0.5 * Math.sin(A.now * 1.3 + s[2])) * (0.4 + A.high);
+        ctx.globalAlpha = tw * 0.5;
+        ctx.fillRect(s[0] * w, s[1] * h * 0.85, 1.1 * dpr, 1.1 * dpr);
       }
-      // солнце
-      const sunR = Math.min(w, h) * 0.17 * (1 + A.bass * 0.07 + A.beat * 0.03);
-      const sunY = horizon - sunR * 0.28;
-      ctx.save();
-      ctx.beginPath(); ctx.rect(0, 0, w, horizon); ctx.clip();
-      glow(ctx, cx, sunY, sunR * 2.2, 0.08 + A.bass * 0.1);
-      const sg = ctx.createLinearGradient(0, sunY - sunR, 0, sunY + sunR);
-      sg.addColorStop(0, 'rgba(255,255,255,.95)');
-      sg.addColorStop(1, 'rgba(255,255,255,.12)');
-      ctx.fillStyle = sg;
-      ctx.beginPath(); ctx.arc(cx, sunY, sunR, 0, TAU); ctx.fill();
-      ctx.fillStyle = '#000';
-      const shift = (A.t * 0.25) % 1;
-      for (let i = 0; i < 9; i++) {
-        const p = (i + shift) / 9;
-        const y = sunY - sunR * 0.05 + p * sunR * 1.1;
-        ctx.fillRect(cx - sunR - 2, y, sunR * 2 + 4, Math.max(1, p * p * sunR * 0.14));
+      ctx.globalAlpha = 1;
+      glow(ctx, cx, cy, R * 0.9, 0.05 + A.bass * 0.13 + A.beat * 0.05);
+      const paths = [new Path2D(), new Path2D(), new Path2D(), new Path2D()];
+      const S = A.S, SN = S.length;
+      for (let i = 0; i < N; i++) {
+        const r = rad[i];
+        const a = ang0[i] + rot * (1.7 - r * 1.15); // дифференциальное вращение
+        const v = S[Math.min(SN - 1, Math.floor(r * SN * 0.85))];
+        const rr = r * R * (1 + v * v * 0.2 + nz(i * 0.41 + A.t * 1.6) * 0.012);
+        const x0 = Math.cos(a) * rr, y0 = Math.sin(a) * rr;
+        const px = cx + (x0 * ct - y0 * st), py = cy + (x0 * st + y0 * ct) * SQUASH;
+        const s = szr[i] * (0.65 + v * 1.5) * dpr * (0.7 + r * 0.5);
+        const b = Math.min(3, Math.floor(r * 4));
+        paths[b].moveTo(px + s, py);
+        paths[b].arc(px, py, s, 0, TAU);
       }
-      ctx.restore();
-      // рельеф
-      phase += A.dt * (2.2 + A.level * 4);
-      while (phase >= 1 || hist.length < ROWS) {
-        if (hist.length >= ROWS) { hist.shift(); phase -= 1; }
-        hist.push(snapshot(A.S));
+      const alphas = [0.9, 0.62, 0.42, 0.24];
+      for (let b = 0; b < 4; b++) {
+        ctx.fillStyle = `rgba(255,255,255,${alphas[b]})`;
+        ctx.fill(paths[b]);
       }
-      const W = 3.4, HS = 0.9;
-      let prev = null;
-      const pts = new Array(COLS * 2);
-      for (let r = hist.length - 1; r >= 0; r--) {
-        const z = zNear + (r - phase) * dz;
-        if (z <= 0.08) continue;
-        const row = hist[r];
-        const fade = Math.max(0, 1 - z / (zNear + ROWS * dz));
-        for (let c = 0; c < COLS; c++) {
-          const X = (c / (COLS - 1) * 2 - 1) * W;
-          pts[c * 2] = cx + X / z * k;
-          pts[c * 2 + 1] = horizon + (1 - row[c] * HS) / z * k;
-        }
-        if (prev) {
-          ctx.strokeStyle = `rgba(255,255,255,${fade * 0.35})`;
-          ctx.lineWidth = dpr;
-          ctx.beginPath();
-          for (let c = 0; c < COLS; c += 3) { ctx.moveTo(prev[c * 2], prev[c * 2 + 1]); ctx.lineTo(pts[c * 2], pts[c * 2 + 1]); }
-          ctx.stroke();
-        }
-        ctx.beginPath();
-        ctx.moveTo(pts[0], pts[1]);
-        for (let c = 1; c < COLS; c++) ctx.lineTo(pts[c * 2], pts[c * 2 + 1]);
-        ctx.lineTo(pts[(COLS - 1) * 2], h + 10); ctx.lineTo(pts[0], h + 10); ctx.closePath();
-        ctx.fillStyle = '#000';
-        ctx.fill();
-        ctx.beginPath();
-        ctx.moveTo(pts[0], pts[1]);
-        for (let c = 1; c < COLS; c++) ctx.lineTo(pts[c * 2], pts[c * 2 + 1]);
-        ctx.strokeStyle = `rgba(255,255,255,${0.1 + fade * 0.85})`;
-        ctx.lineWidth = (0.7 + fade * 0.9) * dpr;
-        ctx.stroke();
-        prev = pts.slice();
-      }
-      // дымка у горизонта
-      const hz = ctx.createLinearGradient(0, horizon - 4, 0, horizon + h * 0.08);
-      hz.addColorStop(0, 'rgba(0,0,0,.9)');
-      hz.addColorStop(1, 'rgba(0,0,0,0)');
-      ctx.fillStyle = hz;
-      ctx.fillRect(0, horizon - 4, w, h * 0.08 + 4);
+      glow(ctx, cx, cy, R * 0.16, 0.25 + A.bass * 0.3);
+      ctx.fillStyle = '#fff';
+      ctx.beginPath(); ctx.arc(cx, cy, (2.5 + A.bass * 5 + A.beat * 3) * dpr, 0, TAU); ctx.fill();
     }
   };
 }
+
+
+// 8 · Тор — точечная каркасная сетка тора, деформация от спектра
+function modeTorus() {
+  const NU = 44, NV = 15;
+  let ry = 0;
+  return {
+    reset() { ry = 0; },
+    draw(ctx, w, h, dpr, A) {
+      clear(ctx, w, h);
+      ry += A.dt * (0.35 + A.level * 1.2);
+      const rx = 0.95 + Math.sin(A.t * 0.35) * 0.14;
+      const cx = w / 2, cy = h * 0.44, m = Math.min(w, h);
+      const R = m * 0.235 * (1 + A.bass * 0.04 + A.beat * 0.02), tube = m * 0.082;
+      glow(ctx, cx, cy, R * 1.7, 0.04 + A.bass * 0.09 + A.beat * 0.04);
+      const crx = Math.cos(rx), srx = Math.sin(rx);
+      const paths = [new Path2D(), new Path2D(), new Path2D(), new Path2D(), new Path2D()];
+      const S = A.S, SN = S.length;
+      for (let i = 0; i < NU; i++) {
+        const th = i / NU * TAU + ry;
+        const v = S[Math.min(SN - 1, Math.floor(i / NU * SN * 0.85))];
+        for (let j = 0; j < NV; j++) {
+          const ph = j / NV * TAU + A.t * 0.25;
+          const rr = tube * (1 + v * v * 0.55 + nz((i + j) * 0.5 + A.t * 1.8) * 0.03);
+          const ring = R + rr * Math.cos(ph);
+          const X = ring * Math.cos(th), Y = ring * Math.sin(th), Z = rr * Math.sin(ph);
+          const y1 = Y * crx - Z * srx, z1 = Y * srx + Z * crx;
+          const zn = Math.max(-1, Math.min(1, z1 / (R + tube)));
+          const persp = 1 / (1 + zn * 0.32);
+          const px = cx + X * persp, py = cy + y1 * persp;
+          const b = Math.min(4, Math.floor((zn + 1) / 2 * 5));
+          const s = (0.7 + v * 1.6) * dpr * persp;
+          paths[b].moveTo(px + s, py);
+          paths[b].arc(px, py, s, 0, TAU);
+        }
+      }
+      const alphas = [0.9, 0.68, 0.48, 0.3, 0.18];
+      for (let b = 0; b < 5; b++) {
+        ctx.fillStyle = `rgba(255,255,255,${alphas[b]})`;
+        ctx.fill(paths[b]);
+      }
+      ctx.fillStyle = '#fff';
+      ctx.beginPath(); ctx.arc(cx, cy, (2.5 + A.bass * 5 + A.beat * 3) * dpr, 0, TAU); ctx.fill();
+    }
+  };
+}
+
 
 /* ------------------------------------------------------------ «Пульс» */
 export function createPulse(canvas, getFreq, getWave) {
   const ctx = canvas.getContext('2d');
   const spec = makeSpectrum(96);
   const beat = makeBeat();
-  const modes = [modeRidges(), modeRings(), modeSphere(), modeTunnel(), modeSilk(), modeLandscape()];
+  const modes = [modeSphere(), modeSilk(), modeGalaxy(), modeTorus()];
   const A = { bass: 0, mid: 0, high: 0, level: 0, beat: 0, S: spec.out, t: 0, dt: 0, now: 0 };
   let raf = 0, mode = 0, last = performance.now();
 

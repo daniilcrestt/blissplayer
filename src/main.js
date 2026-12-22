@@ -415,12 +415,18 @@ function setupProtocol() {
         if (!(AUDIO_EXT.has(ext) || ['.jpg', '.png', '.jpeg', '.webp'].includes(ext))) return new Response('forbidden', { status: 403 });
         return await serveFile(file, request);
       }
-      const rel = decodeURIComponent(u.pathname).replace(/^\/+/, '') || 'renderer/index.html';
+      // Chromium normalises bliss:///renderer/index.html -> bliss://renderer/index.html
+      // (first segment becomes the host), while bliss://app/renderer/index.html keeps
+      // 'app' as host. Accept both: drop the synthetic 'app' host, otherwise prepend host.
+      let rel = decodeURIComponent(u.pathname).replace(/^\/+/, '');
+      if (u.host && u.host !== 'app') rel = `${u.host}/${rel}`;
+      rel = rel || 'renderer/index.html';
       const file = path.normalize(path.join(ROOT, rel));
       const relCheck = path.relative(ROOT, file);
       if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) return new Response('forbidden', { status: 403 });
       return await serveFile(file, request);
     } catch (e) {
+      console.error('[bliss-proto] FAILED:', request.url, e);
       return new Response('not found', { status: 404 });
     }
   });
@@ -798,7 +804,15 @@ function setupIpc() {
   });
   ipcMain.handle('search', (e, q, src) => search(q, src));
   ipcMain.handle('related', (e, t) => related(t));
-  ipcMain.handle('resolve', (e, t) => resolveTrack(t));
+  ipcMain.handle('resolve', async (e, t) => {
+    try { return await resolveTrack(t); }
+    catch (err) {
+      const raw = String(err?.message || err);
+      const unavailable = /video unavailable|this video is not available|private video|has been removed|removed by|account.*terminated/i.test(raw);
+      console.warn('[resolve] failed for', t?.id, '-', raw);
+      return { src: null, error: unavailable ? 'Видео недоступно на YouTube' : raw, unavailable };
+    }
+  });
   ipcMain.handle('lyrics', (e, t) => lyrics(t));
   ipcMain.handle('lyrics:search', (e, q) => searchGeniusCandidates(q));
   ipcMain.handle('lyrics:pick', (e, choice, t) => resolveLyricsByGenius(choice, t));
@@ -1031,6 +1045,9 @@ function createWindow() {
   win.on('unmaximize', () => win.webContents.send('win:state', 'normal'));
   win.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:/.test(url)) shell.openExternal(url); return { action: 'deny' }; });
   win.loadURL('bliss://app/renderer/index.html');
+  win.webContents.on('did-fail-load', (event, errorCode, errorDescription, validatedURL) => {
+    console.error('Bliss: page load failed', errorCode, errorDescription, validatedURL);
+  });
 }
 
 app.on('web-contents-created', (event, contents) => {

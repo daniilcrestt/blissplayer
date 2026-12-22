@@ -126,7 +126,7 @@ const state = {
     history: [],
     playlists: [],
     localFiles: [],
-    settings: { volume: 0.8, eq: { enabled: false, preset: 'flat', gains: Array(10).fill(0) }, sources: { yt: true, sc: true }, lyricsOpen: true, autoWave: true, ytWebview: true, pulseMode: 0 }
+    settings: { volume: 0.8, eq: { enabled: false, preset: 'flat', gains: Array(10).fill(0) }, sources: { yt: true, sc: true }, lyricsOpen: true, autoWave: true, ytWebview: true, pulseMode: 0, offsets: {}, lyricEdits: {} }
   },
   backend: 'audio', // 'audio' | 'yt'
   route: 'home',
@@ -563,7 +563,7 @@ async function loadAndPlay(track) {
     const res = await bliss.resolve(track);
     state.downloadingIds.delete(track.id);
     if (token !== state.loadToken) return;
-    if (!res || !res.src) throw new Error('Не удалось получить поток');
+    if (!res || !res.src) throw new Error(res?.error || 'Не удалось получить поток');
     if (track.source !== 'local') state.cachedIds.add(track.id);
     audio.src = res.src;
     await audio.play();
@@ -587,7 +587,7 @@ function prefetchNext() {
   const next = state.queue[state.index + 1];
   if (!next || next.source === 'local' || isCached(next.id) || state.lastPrefetchId === next.id) return;
   state.lastPrefetchId = next.id;
-  bliss.resolve(next).then(() => { state.cachedIds.add(next.id); highlightCurrentRows(); }).catch(() => {});
+  bliss.resolve(next).then(res => { if (res?.src) { state.cachedIds.add(next.id); highlightCurrentRows(); } }).catch(() => {});
 }
 
 async function togglePlay() {
@@ -940,6 +940,8 @@ function formatGeniusPlain(plain) {
 
 function lyricsHeaderMarkup(d) {
   const label = [d.canonicalArtist, d.canonicalTitle].filter(Boolean).join(' — ');
+  const trackId = state.current?.id;
+  const curOffset = Number((state.store.settings.offsets || {})[trackId] || 0).toFixed(1);
   return `<div class="ly-head">
     <div class="ly-src" ${d.url ? `data-ext-url="${esc(d.url)}" title="Открыть на Genius"` : ''}>
       <span class="badge">${esc(d.source || 'Genius')}</span>
@@ -947,6 +949,12 @@ function lyricsHeaderMarkup(d) {
     </div>
     <div class="ly-head-acts">
       <button class="icon-btn sm" data-action="lyrics-search" title="Уточнить песню на Genius">${icon('search')}</button>
+      <div class="ly-offset">
+        <button class="icon-btn sm xsmall" data-action="offset-minus" title="Сдвинуть текст на -0.5s">-0.5s</button>
+        <span class="ly-offset-val" data-offset-val>${curOffset}s</span>
+        <button class="icon-btn sm xsmall" data-action="offset-plus" title="Сдвинуть текст на +0.5s">+0.5s</button>
+        <button class="icon-btn sm xsmall" data-action="offset-edit" title="Редактировать тайминги строк">${icon('edit')}</button>
+      </div>
     </div>
   </div>`;
 }
@@ -1127,6 +1135,58 @@ function openGeniusSearchModal() {
   if (st.q.trim()) runQuery();
 }
 
+function openLyricEditorModal() {
+  const d = state.lyricsData;
+  if (!d || !d.synced?.length) return;
+  const trackId = state.current?.id;
+  const edits = (state.store.settings.lyricEdits || {})[trackId] || [];
+  const m = $('#modal');
+  const rows = d.synced.map((l, i) => {
+    const curT = (edits[i] !== undefined) ? edits[i] : l.t;
+    return `<div class="ly-edit-row" style="display:flex;align-items:center;gap:10px;padding:6px 8px;border-bottom:1px solid var(--line);font-size:13px;">
+      <span style="width:24px;color:var(--dimmer);">${i + 1}</span>
+      <div style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text);">${esc(l.text || '')}</div>
+      <input type="text" class="ly-edit-t" data-idx="${i}" value="${Number(curT || 0).toFixed(1)}" style="width:70px;padding:4px 6px;background:var(--surface-2);border:1px solid var(--line);border-radius:6px;color:var(--text);font-size:12px;">
+      <span class="ly-edit-sec" style="color:var(--dimmer);font-size:11px;">с</span>
+    </div>`;
+  }).join('');
+  m.innerHTML = `<div class="modal-box">
+    <div class="picker-head">
+      <h3>Редактор таймингов текста</h3>
+      <button class="icon-btn sm" id="ly-edit-close" title="Закрыть">${icon('x')}</button>
+    </div>
+    <div style="padding:12px;color:var(--dim);font-size:12px;">Правильте время старта каждой строки (в секундах). Изменения применяются мгновенно.</div>
+    <div class="ly-edit-list" style="max-height:40vh;overflow-y:auto;border:1px solid var(--line);border-radius:10px;margin:10px 12px;">${rows}</div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;padding:10px 12px;">
+      <button class="btn btn-ghost sm" id="ly-edit-cancel">Отмена</button>
+      <button class="btn btn-white sm" id="ly-edit-save">Сохранить</button>
+    </div>
+  </div>`;
+  m.hidden = false;
+  $('#ly-edit-close').onclick = closeModal;
+  $('#ly-edit-cancel').onclick = closeModal;
+  $('#ly-edit-save').onclick = () => {
+    const inputs = $$('.ly-edit-t', m);
+    const newEdits = [];
+    inputs.forEach(inp => {
+      const idx = Number(inp.dataset.idx);
+      const val = parseFloat(inp.value) || 0;
+      newEdits[idx] = +val.toFixed(2);
+    });
+    const offs = state.store.settings.lyricEdits || {};
+    offs[trackId] = newEdits;
+    state.store.settings.lyricEdits = offs;
+    saveSettings();
+    syncLyricTime();
+    renderLyricsTargets();
+    closeModal();
+    toast('Тайминги сохранены');
+  };
+  document.addEventListener('keydown', function lyEditEsc(e) {
+    if (e.key === 'Escape') { closeModal(); document.removeEventListener('keydown', lyEditEsc); }
+  });
+}
+
 function renderLyricsTargets() {
   const html = lyricsMarkup();
   if (state.panelOpen && state.panelTab === 'lyrics') {
@@ -1140,18 +1200,107 @@ function renderLyricsTargets() {
     npLy.onscroll = () => { state.lyricUserScrollAt = performance.now(); };
   }
   if (!state.lyricsData || !state.lyricsData.synced?.length) {
-    const pl = $('#pulse-lyric');
-    if (pl) pl.textContent = '';
+    plyLastIdx = null;
+    plyRestTrack(false);
+    plySetTexts('', '', '', '', '');
+    const plyEllEl = $('#ply-ellipsis');
+    if (plyEllEl) plyEllEl.classList.remove('show');
   }
   state.activeLyricIdx = -1;
   syncLyricTime();
+}
+
+function getOffsetSec() {
+  const trackId = state.current?.id;
+  return Number((state.store.settings.offsets || {})[trackId] || 0);
+}
+
+function setOffsetSec(delta) {
+  const trackId = state.current?.id;
+  if (!trackId) return;
+  const offs = state.store.settings.offsets || {};
+  const cur = Number(offs[trackId] || 0);
+  offs[trackId] = +(cur + delta).toFixed(1);
+  state.store.settings.offsets = offs;
+  saveSettings();
+  syncLyricTime();
+}
+
+function setOffsetSecAbs(val) {
+  const trackId = state.current?.id;
+  if (!trackId) return;
+  const offs = state.store.settings.offsets || {};
+  offs[trackId] = +Number(val).toFixed(1);
+  state.store.settings.offsets = offs;
+  saveSettings();
+  syncLyricTime();
+}
+
+/* ------------------------------------------------- pulse 3-line rolling track
+   Track holds 5 slots (spare-top, prev, now, next, spare-bottom), each 26px.
+   Resting transform is -26px so the 3 middle slots fill the 78px wrap.
+   A one-line step animates the track by ±26px, then texts rotate and the
+   transform snaps back with transition off — visually continuous, like the
+   side lyrics list scrolling. */
+const PLY_SLOT = 26;
+let plyLastIdx = null;
+let plyAnimTimer = null;
+let plyAnimating = false;
+
+function plySetTexts(topText, prevText, curText, nextText, bottomText) {
+  const set = (id, v) => { const el = $(id); if (el) el.textContent = v || ''; };
+  set('#ply-spare-top', topText);
+  set('#ply-prev', prevText);
+  set('#ply-now', curText);
+  set('#ply-next', nextText);
+  set('#ply-spare-bottom', bottomText);
+}
+
+function plyRestTrack(animate) {
+  const track = $('#ply-track');
+  if (!track) return;
+  clearTimeout(plyAnimTimer);
+  plyAnimating = false;
+  if (!animate) {
+    track.style.transition = 'none';
+    track.style.transform = `translateY(${-PLY_SLOT}px)`;
+    void track.offsetWidth;
+    track.style.transition = '';
+  }
+}
+
+function updatePulseLyrics(prevText, curText, nextText, idx) {
+  const track = $('#ply-track');
+  if (!track) return;
+  const d = state.lyricsData;
+  const txt = i => (d && i >= 0 && i < d.synced.length) ? (d.synced[i]?.text || '') : '';
+  const last = plyLastIdx;
+  plyLastIdx = idx;
+  if (plyAnimating || last === null || Math.abs(idx - last) !== 1) {
+    plyRestTrack(false);
+    plySetTexts(txt(idx - 2), prevText, curText, nextText, txt(idx + 2));
+    return;
+  }
+  plyAnimating = true;
+  track.style.transform = idx > last ? `translateY(${-2 * PLY_SLOT}px)` : 'translateY(0px)';
+  plyAnimTimer = setTimeout(() => {
+    plyRestTrack(false);
+    plySetTexts(txt(idx - 2), prevText, curText, nextText, txt(idx + 2));
+  }, 460);
 }
 
 function syncLyricTime() {
   const d = state.lyricsData;
   if (!d || !d.synced || !d.synced.length) return;
   fitAutoSyncedDuration(d);
-  const t = curTime() + 0.15;
+  // Apply manually edited timings if any
+  const trackId = state.current?.id;
+  const edits = (state.store.settings.lyricEdits || {})[trackId];
+  if (edits && Array.isArray(edits)) {
+    edits.forEach((tv, i) => { if (d.synced[i]) d.synced[i].t = Number(tv) || 0; });
+  }
+  const offset = getOffsetSec();
+  const t = curTime() + 0.15 + offset;
   let idx = -1;
   for (let i = 0; i < d.synced.length; i++) {
     if (d.synced[i].t <= t) idx = i;
@@ -1159,8 +1308,26 @@ function syncLyricTime() {
   }
   if (idx === state.activeLyricIdx) return;
   state.activeLyricIdx = idx;
-  const pulseLy = $('#pulse-lyric');
-  if (pulseLy) pulseLy.textContent = idx >= 0 ? (d.synced[idx]?.text || '') : '';
+
+  const plyEll = $('#ply-ellipsis');
+
+  const prevText = idx >= 1 ? (d.synced[idx - 1]?.text || '') : '';
+  const curText = idx >= 0 ? (d.synced[idx]?.text || '') : '';
+  const nextText = idx + 1 < d.synced.length ? (d.synced[idx + 1]?.text || '') : '';
+
+  // Instrumental pause = blank synced entry is active, or intro before first line.
+  // Never hide the center when the current line actually has text.
+  let inPause = false;
+  if (idx < 0) {
+    const firstT = d.synced[0]?.t || 0;
+    if (firstT - t > 2) inPause = true;
+  } else if (!curText.trim()) {
+    inPause = true;
+  }
+
+  updatePulseLyrics(prevText, curText, nextText, idx);
+  if (plyEll) plyEll.classList.toggle('show', inPause);
+
   const autoScroll = performance.now() - state.lyricUserScrollAt > 3500;
   for (const container of [state.panelOpen && state.panelTab === 'lyrics' ? $('#panel-body') : null, state.npLyricsOpen ? $('.np-lyrics') : null]) {
     if (!container) continue;
@@ -2825,10 +2992,19 @@ function renderPulseModes() {
   ).join('');
 }
 
+function resolveSavedPulseMode() {
+  const byName = PULSE_MODES.indexOf(state.store.settings.pulseModeName);
+  if (byName >= 0) return byName;
+  const LEGACY_PULSE_MODES = ['Хребты', 'Кольца', 'Сфера', 'Туннель', 'Шёлк', 'Ландшафт', 'Галактика', 'Корона', 'Тор', 'Калейдоскоп'];
+  const mapped = PULSE_MODES.indexOf(LEGACY_PULSE_MODES[Number(state.store.settings.pulseMode) || 0]);
+  return mapped >= 0 ? mapped : 0;
+}
+
 function setPulseMode(idx, showToast = false) {
   const next = state.pulse ? state.pulse.setMode(idx) : ((idx % PULSE_MODES.length + PULSE_MODES.length) % PULSE_MODES.length);
   state.pulseMode = next;
   state.store.settings.pulseMode = next;
+  state.store.settings.pulseModeName = PULSE_MODES[next];
   saveSettings();
   $$('#pulse-modes button').forEach((b, i) => b.classList.toggle('active', i === next));
   if (showToast) toast(`Визуал: ${PULSE_MODES[next]}`);
@@ -2851,8 +3027,7 @@ function openPulse() {
   $('#pulse').hidden = false;
   if (state.homeScene) state.homeScene.pause();
   if (!state.pulse) state.pulse = createPulse($('#pulse-canvas'), getFreq, getWave);
-  const savedMode = Number(state.store.settings.pulseMode) || 0;
-  state.pulseMode = state.pulse.setMode(savedMode);
+  state.pulseMode = state.pulse.setMode(resolveSavedPulseMode());
   renderPulseModes();
   setSlider($('#pulse-vol'), (state.muted ? 0 : audio.volume) * 100);
   updatePlayerChrome();
@@ -3288,6 +3463,9 @@ function wireEvents() {
       else if (a === 'pulse-close') closePulse();
       else if (a === 'pulse-wave') { state.current ? startWave(state.current) : startWave(); }
       else if (a === 'lyrics-search') openGeniusSearchModal();
+      else if (a === 'offset-minus') setOffsetSec(-0.5);
+      else if (a === 'offset-plus') setOffsetSec(0.5);
+      else if (a === 'offset-edit') openLyricEditorModal();
       else if (a === 'acct-settings') go('settings');
       else if (a === 'login-discord') loginFromUi();
       else if (a === 'logout-discord') logoutDiscord();
@@ -3340,7 +3518,7 @@ function wireEvents() {
       return;
     }
     if (typing || $('#app').hidden || !$('#modal').hidden) return;
-    if (state.pulseOpen && /^[1-6]$/.test(e.key)) { setPulseMode(Number(e.key) - 1, true); return; }
+    if (state.pulseOpen && /^[1-4]$/.test(e.key)) { setPulseMode(Number(e.key) - 1, true); return; }
     if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
     else if (e.key === 'ArrowRight' && e.ctrlKey) { e.preventDefault(); playNext(false); }
     else if (e.key === 'ArrowLeft' && e.ctrlKey) { e.preventDefault(); playPrev(); }
@@ -3380,7 +3558,7 @@ async function init() {
   ytEngine.setEq(state.store.settings.eq);
   setSlider($('#vol'), vol * 100);
   setSlider($('#pulse-vol'), vol * 100);
-  state.pulseMode = Number(state.store.settings.pulseMode) || 0;
+  state.pulseMode = resolveSavedPulseMode();
   renderPulseModes();
   refreshCachedIds();
   renderProfile();
