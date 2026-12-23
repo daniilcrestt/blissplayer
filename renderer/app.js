@@ -2599,6 +2599,41 @@ function refreshAccountsHtml() {
   if (main) main.scrollTop = scroll;
 }
 
+function savedProfilesHtml() {
+  const list = state.store.profiles || [];
+  if (!list.length) return '';
+  return `<div class="pp-switch-title">Аккаунты</div><div class="pp-switches">${list.map(p => {
+    const svcs = [p.services?.discord ? 'Discord' : '', p.services?.google ? 'YouTube' : '', p.services?.soundcloud ? 'SoundCloud' : ''].filter(Boolean).join(' · ');
+    return `<div class="pp-switch${p.active ? ' active' : ''}">
+      <button class="pp-switch-main" data-action="switch-profile" data-profile="${esc(p.id)}">${avaHtml(p, '')}<span><b>${esc(p.name)}</b><small>${esc(svcs || p.login || '')}</small></span>${p.active ? icon('check') : ''}</button>
+      ${p.active ? '' : `<button class="pp-switch-x" data-action="remove-profile" data-profile="${esc(p.id)}" title="Убрать из списка">${icon('x')}</button>`}
+    </div>`;
+  }).join('')}</div>`;
+}
+function renderLoginProfiles() {
+  const box = $('#login-profiles');
+  if (box) box.innerHTML = savedProfilesHtml();
+}
+async function switchProfileFromUi(id) {
+  try {
+    await bliss.auth.switchProfile(id);
+    await reloadStore();
+    renderProfile();
+    renderSideLib();
+    if (!$('#login').hidden) { hideLogin(); await enterAfterGate(); }
+    if (state.route === 'settings') renderView();
+    toast('Аккаунт изменён');
+  } catch (e) { toast(ipcErr(e) || 'Не удалось сменить аккаунт', 4000); }
+}
+async function removeProfileFromUi(id) {
+  try {
+    await bliss.auth.removeProfile(id);
+    await reloadStore();
+    renderLoginProfiles();
+    toast('Аккаунт убран из списка');
+  } catch (e) { toast(ipcErr(e) || 'Не удалось убрать аккаунт', 4000); }
+}
+
 async function loginFromUi() {
   if (state.acctBusy) return;
   state.acctBusy = 'in:discord';
@@ -3504,7 +3539,9 @@ function renderProfilePop(pop) {
       <div class="pp-head">${avaHtml(d.user, 'big')}<div style="min-width:0"><b>${esc(d.user?.name || 'Профиль')}${profileBadges()}</b><small>${d.user?.login ? '@' + esc(d.user.login) : 'Discord'}${d.user?.id ? ' · ' + esc(String(d.user.id)) : ''}</small></div></div>
       ${isDonor() ? `<div class="pp-status donor">◆ Донатер · поддержано на $${esc(String(state.store.support?.total || 0))}</div>` : ''}
       ${isPremium() ? '<div class="pp-status premium">★ Premium активна</div>' : ''}
+      ${savedProfilesHtml()}
       <button data-action="support-open">${icon('heart')}<span>Пожертвовать на проект</span></button>
+      <button data-action="add-profile">${icon('plus')}<span>Добавить аккаунт</span></button>
       <button data-action="acct-settings">${icon('gear')}<span>Настройки аккаунта</span></button>
       <button class="danger" data-action="logout-discord">${icon('x')}<span>Выйти</span></button>
     </div>` : `
@@ -3512,6 +3549,7 @@ function renderProfilePop(pop) {
       <div class="pp-head">${avaHtml(null, 'big')}<div style="min-width:0"><b>Гость${donorBadgeHtml()}</b><small>Сессия не сохранена</small></div></div>
       ${isDonor() ? `<div class="pp-status donor">◆ Донатер · поддержано на $${esc(String(state.store.support?.total || 0))}</div>` : ''}
       ${isPremium() ? '<div class="pp-status premium">★ Premium активна</div>' : ''}
+      ${savedProfilesHtml()}
       <button data-action="support-open">${icon('heart')}<span>Пожертвовать на проект</span></button>
       <button class="primary" data-action="login-discord">${icon('discord')}<span>Войти через Discord</span></button>
       <button data-action="acct-settings">${icon('gear')}<span>Настройки аккаунта</span></button>
@@ -3731,6 +3769,7 @@ function showLogin() {
   const btn = $('#login-discord');
   btn.disabled = false;
   btn.querySelector('span').textContent = 'Войти через Discord';
+  renderLoginProfiles();
   state.route = 'home';
   if (!state.loginScene) {
     state.loginScene = createTorusScene($('#login-canvas'), { distance: 5.4, tiltX: 0.96, tiltZ: -0.32 });
@@ -4154,6 +4193,9 @@ function wireEvents() {
       else if (a === 'lyrics-report') openReportModal();
       else if (a === 'acct-settings') go('settings');
       else if (a === 'login-discord') loginFromUi();
+      else if (a === 'switch-profile') switchProfileFromUi(act.dataset.profile);
+      else if (a === 'remove-profile') removeProfileFromUi(act.dataset.profile);
+      else if (a === 'add-profile') loginFromUi();
       else if (a === 'logout-discord') logoutDiscord();
       else if (a === 'fill-related' && state.current) {
         toast('Подбираю похожие…');

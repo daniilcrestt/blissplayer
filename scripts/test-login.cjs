@@ -16,7 +16,7 @@ async function test() {
       assert.equal(headers.Authorization,url.includes('soundcloud')?'OAuth sample':'Bearer sample');
       return Response.json({id:'123456789012345678',sub:'test',username:'tester'});
     },
-    discordAvatar:()=>'',saveStore:()=>saved++,
+    discordAvatar:()=>'',saveStore:()=>saved++,rememberProfile:()=>null,
     access:{refresh:async()=>{checks++;assert.equal(store.discord.access,'sample');}}
   });
   vm.runInContext(source.slice(source.indexOf('async function loginService('),source.indexOf('async function accessToken(')),ctx);

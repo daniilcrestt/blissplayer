@@ -690,6 +690,20 @@ body.playing .np-cover { transform: scale(1.02); }
 .pop-profile .pp-head { display: flex; align-items: center; gap: 12px; padding: 8px 10px 12px; border-bottom: 1px solid var(--line); margin-bottom: 6px; }
 .pop-profile .pp-head b { display: block; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pop-profile .pp-head small { display: block; font-size: 11.5px; color: var(--dimmer); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pp-switch-title { padding: 8px 10px 2px; font-size: 10.5px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; color: var(--dimmer); }
+.pp-switches { display: flex; flex-direction: column; gap: 2px; padding: 2px 0 4px; }
+.pp-switch { display: flex; align-items: center; gap: 2px; }
+.pp-switch-main { flex: 1; min-width: 0; }
+.pp-switch-main span { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; }
+.pp-switch-main b { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 170px; }
+.pp-switch-main small { font-size: 11px; color: var(--dimmer); font-weight: 500; }
+.pp-switch.active .pp-switch-main { background: var(--surface-2); }
+.pp-switch.active .pp-switch-main .i { margin-left: auto; color: var(--dim); }
+.pp-switch-x { width: 30px !important; height: 30px !important; padding: 0 !important; justify-content: center !important; color: var(--dimmer) !important; flex: none; }
+.pp-switch-x:hover { color: #ff9b9b !important; background: rgba(255,80,80,.12) !important; }
+#login-profiles { margin-top: 18px; max-width: 340px; }
+#login-profiles .pp-switch-main { display: flex; align-items: center; gap: 10px; height: 46px; padding: 0 12px; border-radius: 14px; border: 1px solid var(--line-2); background: var(--surface-2); width: 100%; text-align: left; color: var(--text); }
+#login-profiles .pp-switch-main:hover { background: var(--surface-3); }
 .pop-profile button { height: 38px; border-radius: 12px; padding: 0 12px; display: flex; align-items: center; justify-content: flex-start; gap: 10px; font-weight: 600; font-size: 13px; color: var(--text); background: transparent; border: 0; cursor: pointer; transition: .2s; }
 .pop-profile button:hover { background: var(--surface-2); }
 .pop-profile button.primary { background: #fff; color: #000; justify-content: center; }

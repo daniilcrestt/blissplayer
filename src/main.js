@@ -43,6 +43,7 @@ const DEFAULT_STORE = {
   discord: null,                       // { access, refresh, expires, user }
   google: null,
   soundcloud: null,
+  profiles: {},                          // быстрый свап аккаунтов: id -> сохранённый бандл сессий (пишется только из main)
   remote: {},                          // { yt: { playlists: [...] }, sc: { playlists: [...] } }
   pinned: [],                          // id закреплённых плейлистов
   trendingCache: null,                 // { ts, tracks } — «Для тебя» без повторных запросов
@@ -385,7 +386,7 @@ async function resolveTrack(track) {
 /* ------------------------------------------- support / premium / rooms */
 const FREE_DOWNLOAD_LIMIT = 10;
 const PROTECTED_STORE_KEYS = new Set(['accessRecord','premium', 'support', 'downloads', 'moderation', 'room',
-  'discord', 'google', 'soundcloud', 'role', 'accounts', '__proto__', 'constructor', 'prototype']);
+  'discord', 'google', 'soundcloud', 'profiles', 'role', 'accounts', '__proto__', 'constructor', 'prototype']);
 
 let _hwid = null;
 function computeHwid() {
@@ -908,6 +909,7 @@ function publicStore() {
     accessConfigured:access.configured, accessOwner:admins.includes(discord?.user?.id),
     restriction:access.banned()?{banUntil:access.row().banUntil, reason:access.row().reason}:null,
     accounts: { discord: pubSession(discord), google: pubSession(google), soundcloud: pubSession(soundcloud) },
+    profiles: pubProfiles(),
     hasKeys: { discord: hasKeys('discord'), google: hasKeys('google'), soundcloud: hasKeys('soundcloud') }
   });
 }
@@ -977,9 +979,11 @@ async function loginService(svc) {
       session.user = { id: String(u.id || ''), name: u.username || 'SoundCloud', login: u.username || '', avatar: u.avatar_url || (u.avatar_url_template || '').replace('{size}', '200') || '' };
     }
 
+    rememberProfile(); // сохранить профиль уходящего аккаунта со свежими токенами
     store[svc] = session;
     if (svc==='discord') await access.refresh().catch(()=>{});
     if (svc === 'discord') store.account = { seen: true, via: 'discord' }; // вход в приложение
+    rememberProfile(); // и новый профиль — для быстрого свапа без повторного входа
     saveStore();
     return { user: session.user };
   } finally {
@@ -1009,6 +1013,7 @@ async function accessToken(svc) {
 }
 
 function logoutService(svc) {
+  const pid = svc === 'discord' ? profileIdOf() : null;
   store[svc] = null;
   if (svc==='discord') accessChanged();
   const remoteKey = svc === 'google' ? 'yt' : svc === 'soundcloud' ? 'sc' : null;
@@ -1017,9 +1022,65 @@ function logoutService(svc) {
     store.pinned = (store.pinned || []).filter(id => !ids.has(id));
     delete store.remote[remoteKey];
   }
-  if (svc === 'discord') store.account = { seen: false, via: '' }; // снова экран входа
+  if (svc === 'discord') {
+    store.account = { seen: false, via: '' }; // снова экран входа
+    if (pid && store.profiles) delete store.profiles[pid]; // явный выход убирает и сохранённый аккаунт из свапа
+  }
   saveStore();
   return true;
+}
+
+/* ------------------------------------------- быстрый свап аккаунтов (Steam-style) */
+function profileIdOf() {
+  const id = currentAccountId();
+  return id.startsWith('guest:') ? null : id;
+}
+function rememberProfile() {
+  const id = profileIdOf();
+  if (!id || !(store.discord || store.google || store.soundcloud)) return null;
+  (store.profiles ||= {});
+  store.profiles[id] = { savedAt: Date.now(), ...structuredClone({
+    discord: store.discord, google: store.google, soundcloud: store.soundcloud,
+    account: store.account, premium: store.premium, support: store.support,
+    accessRecord: store.accessRecord, remote: store.remote, pinned: store.pinned
+  })};
+  return id;
+}
+function pubProfiles() {
+  const activeId = profileIdOf();
+  return Object.entries(store.profiles || {})
+    .map(([id, b]) => {
+      const user = b.discord?.user || b.google?.user || b.soundcloud?.user || {};
+      return { id, name: user.name || 'Аккаунт', login: user.login || '', avatar: user.avatar || '', active: id === activeId, savedAt: b.savedAt || 0,
+        services: { discord: !!b.discord, google: !!b.google, soundcloud: !!b.soundcloud } };
+    })
+    .sort((a, b) => b.savedAt - a.savedAt);
+}
+function switchProfile(id) {
+  const bundle = store.profiles?.[id];
+  if (!bundle) throw new Error('Аккаунт не найден');
+  if (id === profileIdOf()) return pubProfiles();
+  rememberProfile(); // текущий аккаунт уезжает в сохранённые со свежими токенами
+  closeRoom(); stopPaymentPolling();
+  const b = structuredClone(bundle);
+  store.discord = b.discord || null;
+  store.google = b.google || null;
+  store.soundcloud = b.soundcloud || null;
+  store.account = b.account?.seen ? b.account : { seen: !!b.discord, via: b.discord ? 'discord' : '' };
+  store.premium = b.premium || { active: false, since: 0, accountId: '', hwid: '' };
+  store.support = b.support || { total: 0, donor: false, history: [] };
+  store.accessRecord = b.accessRecord;
+  store.remote = b.remote || {};
+  store.pinned = b.pinned || [];
+  saveStore();
+  if (store.discord) access.refresh().catch(() => {});
+  if (win && !win.isDestroyed()) win.webContents.send('access:changed');
+  return pubProfiles();
+}
+function removeProfile(id) {
+  if (store.profiles) delete store.profiles[id];
+  saveStore();
+  return pubProfiles();
 }
 
 /* ---------------------------------------------------- YouTube Data API v3 */
@@ -1190,6 +1251,8 @@ function setupIpc() {
     if (!['discord', 'google', 'soundcloud'].includes(svc)) throw new Error('Неизвестный сервис');
     return logoutService(svc);
   });
+  ipcMain.handle('auth:switch-profile', (e, id) => switchProfile(id));
+  ipcMain.handle('auth:remove-profile', (e, id) => removeProfile(id));
   ipcMain.handle('auth:sync', async (e, svc) => {
     if (svc === 'google') return syncGoogle();
     if (svc === 'soundcloud') return syncSoundCloud();

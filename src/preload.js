@@ -9,6 +9,8 @@ contextBridge.exposeInMainWorld('bliss', {
     login: svc => ipcRenderer.invoke('auth:login', svc),
     logout: svc => ipcRenderer.invoke('auth:logout', svc),
     sync: svc => ipcRenderer.invoke('auth:sync', svc),
+    switchProfile: id => ipcRenderer.invoke('auth:switch-profile', id),
+    removeProfile: id => ipcRenderer.invoke('auth:remove-profile', id),
     pin: (id, on) => ipcRenderer.invoke('auth:pin', id, on)
   },
   setup: {
