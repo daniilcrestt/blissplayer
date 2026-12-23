@@ -104,7 +104,7 @@ function loopbackAuth({ authorizeUrl, port, pathName = '/callback', timeoutMs = 
 /* Обмен кода на токен / обновление токена */
 async function postForm(url, params) {
   const res = await fetch(url, {
-    method: 'POST',
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(20000),
     headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
     body: new URLSearchParams(params).toString()
   });

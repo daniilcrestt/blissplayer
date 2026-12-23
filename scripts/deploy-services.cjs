@@ -1,0 +1,66 @@
+'use strict';
+const fs=require('node:fs');
+const path=require('node:path');
+const {spawnSync}=require('node:child_process');
+const {SERVICES_URL}=require('../src/service-contract');
+
+function settings(env) {
+  const read=name=>{
+    const value=env[name]?.trim();
+    if(!value) throw Error('Missing GitHub secret: '+name);
+    return value;
+  };
+  const services={},clients={};
+  for(const svc of ['discord','google','soundcloud']){
+    const prefix=svc.toUpperCase()+'_CLIENT_';
+    const id=read(prefix+'ID');
+    const secret=read(prefix+'SECRET');
+    if(id===secret || !/^[a-zA-Z0-9._-]+$/.test(id)) throw Error('Check '+prefix+'ID');
+    services[prefix+'ID']=clients[svc]=id;
+    services[prefix+'SECRET']=secret;
+  }
+  services.BLISS_LOCAL_AI_KEY=read('BLISS_LOCAL_AI_KEY');
+  const payments=env.BLISS_CRYPTOBOT_TOKEN?.trim()?{BLISS_CRYPTOBOT_TOKEN:env.BLISS_CRYPTOBOT_TOKEN.trim()}:null;
+  if(!payments && !env.PAYMENT_URL) throw Error('Set BLISS_CRYPTOBOT_TOKEN or BLISS_PAYMENT_URL');
+  return {services,clients,payments};
+}
+
+async function deploy(env) {
+  if(env.GITHUB_ACTIONS!=='true') throw Error('Run in GitHub Actions');
+  const required=['DISCORD_CLIENT_ID','DISCORD_CLIENT_SECRET','GOOGLE_CLIENT_ID','GOOGLE_CLIENT_SECRET',
+    'SOUNDCLOUD_CLIENT_ID','SOUNDCLOUD_CLIENT_SECRET','BLISS_LOCAL_AI_KEY','CLOUDFLARE_API_TOKEN','CLOUDFLARE_ACCOUNT_ID'];
+  if(!env.PAYMENT_URL) required.push('BLISS_CRYPTOBOT_TOKEN');
+  const missing=required.filter(name=>!env[name]?.trim());
+  if(missing.length) throw Error('::error::Missing configuration: '+missing.join(', '));
+  const {services,clients,payments}=settings(env);
+  if(!env.CLOUDFLARE_API_TOKEN || !env.CLOUDFLARE_ACCOUNT_ID) throw Error('Missing Cloudflare deployment configuration');
+  const cli=path.join(env.RUNNER_TEMP,'bliss-cli/node_modules/wrangler/bin/wrangler.js');
+  const childEnv={...env,WRANGLER_SEND_METRICS:'false',CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV:'false'};
+  for(const k of [...Object.keys(services),'BLISS_CRYPTOBOT_TOKEN']) delete childEnv[k];
+  function upload(config,values) {
+    const dir=fs.mkdtempSync(path.join(env.RUNNER_TEMP,'bliss-worker-'));
+    const file=path.join(dir,'bindings.json');
+    try {
+      fs.writeFileSync(file,JSON.stringify(values),{flag:'wx',mode:0o600});
+      const result=spawnSync(process.execPath,[cli,'deploy','--config',path.resolve(config),'--secrets-file',file],
+        {env:childEnv,cwd:dir,stdio:'inherit'});
+      if(result.status!==0) throw Error('Deployment failed for '+config);
+    } finally {
+      fs.rmSync(file,{force:true});
+    }
+  }
+  upload('tools/services-wrangler.jsonc',services);
+  if(payments) upload('tools/wrangler.jsonc',payments);
+  for(let i=0;i<12;i++){
+    const res=await fetch(SERVICES_URL+'/health',{redirect:'error',signal:AbortSignal.timeout(8000)}).catch(()=>null);
+    const check=res?.ok?await res.json().catch(()=>null):null;
+    if(check?.lyrics && Object.keys(clients).every(s=>check.clients?.[s]===clients[s])) {
+      fs.writeFileSync('src/services.json',JSON.stringify({clients,lyrics:true})+'\n');
+      return;
+    }
+    await new Promise(resolve=>setTimeout(resolve,5000));
+  }
+  throw Error('Bliss OAuth/AI service did not confirm release configuration');
+}
+module.exports={settings};
+if(require.main===module) deploy(process.env).catch(e=>{console.error(e.message);process.exitCode=1;});

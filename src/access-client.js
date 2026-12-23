@@ -1,0 +1,51 @@
+'use strict';
+const policy=require('./access-policy');
+const {url}=require('./access-endpoint.json');
+
+function createClient(store,accessToken,save,notify) {
+  let checkedId='', lastCheck=0, pending;
+  const id=()=>store.discord?.user?.id;
+  const row=()=>id() && store.accessRecord?.id===id() ? store.accessRecord.row : {};
+  const banned=()=>policy.blocked(row());
+  const delegated=()=>!!url && checkedId===id() && Date.now()-lastCheck<90000 && row().admin===true && !banned();
+  async function request(input) {
+    if (!url) throw Error('Сервер прав не подключён к сборке');
+    const endpoint=new URL(url);
+    if (endpoint.protocol!=='https:' || endpoint.pathname!=='/access') throw Error('Неверный адрес сервера');
+    const discord=store.discord, google=store.google;
+    if (!discord) throw Error('Войдите через Discord');
+    const headers={'Content-Type':'application/json','X-Discord':await accessToken('discord')};
+    if (input.action!=='self') headers['X-YouTube']=await accessToken('google');
+    const check=()=>{
+      if (discord!==store.discord || google!==store.google) throw Error('Аккаунт изменился');
+    };
+    check();
+    const res=await fetch(endpoint,{method:'POST',headers,body:JSON.stringify(input),
+      redirect:'error',signal:AbortSignal.timeout(12000)});
+    const result=await res.json();
+    check();
+    if (!res.ok) throw Error(result.error||'Сервер отклонил запрос');
+    if (result.id!==(input.action==='self'?id():input.target) || !result.row)
+      throw Error('Несовпадение Discord ID');
+    return result;
+  }
+  async function refresh() {
+    if (!url || !id()) return;
+    if (pending?.session===store.discord) return pending.promise;
+    const session=store.discord;
+    const promise=request({action:'self'}).then(result=>{
+      if (session!==store.discord) return;
+      const changed=JSON.stringify(store.accessRecord)!==JSON.stringify(result);
+      const wasAdmin=delegated();
+      checkedId=result.id;
+      lastCheck=Date.now();
+      if (changed) { store.accessRecord=result; save(); }
+      if (changed || wasAdmin!==delegated()) notify();
+    }).finally(()=>{ if (pending?.session===session) pending=null; });
+    pending={session,promise};
+    return promise;
+  }
+  function guard() { if (banned()) throw Error('Аккаунт заблокирован'); }
+  return {refresh,request,row,banned,guard,delegated,configured:!!url};
+}
+module.exports={createClient};

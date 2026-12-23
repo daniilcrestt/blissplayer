@@ -1,7 +1,7 @@
 'use strict';
 const { ipcRenderer, webFrame } = require('electron');
 
-const EQ_FREQS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+const windowsEq = require('./windows-eq');
 
 let activeVid = null;
 let loadSeq = 0;
@@ -14,9 +14,6 @@ let readySentForSeq = -1;
 let pendingSeek = null;
 
 // WebAudio graph attached to YouTube's <video>
-let audioCtx = null;
-let hookedVideos = new WeakSet();
-let eqFilters = [];
 let analyser = null;
 let freqBuf = null;
 let waveBuf = null;
@@ -78,55 +75,29 @@ function tryDismissPromptsAndAds() {
   }
 }
 
-function applyEqToFilters() {
-  if (!eqFilters.length) return;
-  eqFilters.forEach((f, i) => {
-    const g = eqState.enabled ? (Number(eqState.gains?.[i]) || 0) : 0;
-    f.gain.value = Math.max(-12, Math.min(12, g));
-  });
+let failureSeq = -1;
+let retryAfter = 0;
+function reportEqError(error) {
+  retryAfter = performance.now() + 1000;
+  if (!activeVid || !eqState.enabled || failureSeq === loadSeq) return;
+  failureSeq = loadSeq;
+  console.warn('YouTube EQ', error);
+  ipcRenderer.sendToHost('yt:eq-error', { vid: activeVid, seq: loadSeq });
 }
+const graph = windowsEq.create({isPlaying: () => desiredPlaying, onError: reportEqError});
 
 function ensureAudioHook(video) {
-  if (!video || hookedVideos.has(video)) {
-    if (audioCtx && audioCtx.state === 'suspended' && desiredPlaying) {
-      audioCtx.resume().catch(() => {});
-    }
+  if (!video || video.readyState < 2 || performance.now() < retryAfter) return;
+  if (/^https?:/.test(video.currentSrc) && !video.crossOrigin &&
+      new URL(video.currentSrc).origin !== location.origin) {
+    reportEqError(Error('Cross-origin media'));
     return;
   }
-  if (video.readyState < 2) return;
-  try {
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return;
-    if (!audioCtx) {
-      audioCtx = new AC();
-      eqFilters = EQ_FREQS.map((freq, i) => {
-        const f = audioCtx.createBiquadFilter();
-        f.type = i === 0 ? 'lowshelf' : i === EQ_FREQS.length - 1 ? 'highshelf' : 'peaking';
-        f.frequency.value = freq;
-        f.Q.value = i === 0 || i === EQ_FREQS.length - 1 ? 0.7 : 1.4;
-        f.gain.value = 0;
-        return f;
-      });
-      analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 512;
-      analyser.smoothingTimeConstant = 0.8;
-      freqBuf = new Uint8Array(analyser.frequencyBinCount);
-      waveBuf = new Uint8Array(analyser.fftSize);
-      let prev = null;
-      for (const f of eqFilters) {
-        if (prev) prev.connect(f);
-        prev = f;
-      }
-      prev.connect(analyser);
-      analyser.connect(audioCtx.destination);
-      applyEqToFilters();
-    }
-    const src = audioCtx.createMediaElementSource(video);
-    src.connect(eqFilters[0]);
-    hookedVideos.add(video);
-    if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
-  } catch {
-    // Ignore if already attached or temporarily unavailable
+  const next = graph.attach(video);
+  if (next && next !== analyser) {
+    analyser = next;
+    freqBuf = new Uint8Array(next.frequencyBinCount);
+    waveBuf = new Uint8Array(next.fftSize);
   }
 }
 
@@ -397,7 +368,7 @@ ipcRenderer.on('yt:load', async (e, { vid, seq, startAt = 0, autoplay = true }) 
 ipcRenderer.on('yt:play', () => {
   if (!activeVid) return;
   desiredPlaying = true;
-  if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+  graph.resume();
   const v = getVideo();
   if (v) {
     applyVolumeToVideo(v);
@@ -441,11 +412,10 @@ ipcRenderer.on('yt:volume', (e, { volume, muted }) => {
 
 ipcRenderer.on('yt:eq', (e, eq) => {
   if (!eq) return;
-  eqState = {
-    enabled: !!eq.enabled,
-    gains: Array.isArray(eq.gains) ? eq.gains.slice(0, 10) : Array(10).fill(0)
-  };
-  applyEqToFilters();
+  eqState = windowsEq.normalize(eq);
+  if (!eqState.enabled) failureSeq = -1;
+  graph.set(eqState);
+  if (activeVid) ensureAudioHook(getVideo());
 });
 
 ipcRenderer.on('yt:stop', () => {

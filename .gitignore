@@ -5,3 +5,11 @@ build/
 *.log
 .DS_Store
 .claude/
+
+.env.*
+!.env.example
+**/.dev.vars*
+.wrangler/
+scratch/
+src/services.json
+src/internal/registry.js

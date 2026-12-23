@@ -34,12 +34,16 @@ contextBridge.exposeInMainWorld('bliss', {
   },
   support: {
     status: () => ipcRenderer.invoke('support:status'),
-    payStart: (amount, premium) => ipcRenderer.invoke('support:pay-start', amount, premium),
+    payStart: (amount, plan) => ipcRenderer.invoke('support:pay-start', amount, plan),
     payCancel: () => ipcRenderer.invoke('support:pay-cancel'),
     onActivated: cb => ipcRenderer.on('support:activated', (e, s) => cb(s))
   },
   lyricsAiCheck: (t, synced, dur) => ipcRenderer.invoke('lyrics:ai-check', t, synced, dur),
   lyricsReport: (t, kind, comment, synced, dur) => ipcRenderer.invoke('lyrics:report', t, kind, comment, synced, dur),
+  access: {
+    manage: input=>ipcRenderer.invoke('access:manage',input),
+    onChange: cb=>ipcRenderer.on('access:changed',()=>cb())
+  },
   moderation: {
     list: () => ipcRenderer.invoke('moderation:list'),
     decide: (id, decision) => ipcRenderer.invoke('moderation:decide', id, decision)

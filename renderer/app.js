@@ -54,7 +54,13 @@ function remotePlaylists() {
 }
 const findRemote = id => remotePlaylists().find(p => p.id === id) || null;
 async function reloadStore() {
-  try { const fresh = await bliss.store.get(); if (fresh && typeof fresh === 'object') state.store = Object.assign(state.store, fresh); } catch {}
+  try {
+    const fresh = await bliss.store.get();
+    if (!fresh || typeof fresh !== 'object') return;
+    // The open equalizer edits this same object during asynchronous library refreshes.
+    if (winEq && fresh.settings && state.store.settings?.eq) fresh.settings.eq = state.store.settings.eq;
+    Object.assign(state.store, fresh);
+  } catch {}
 }
 function plCardHtml(pl, withBadge = false) {
   const tracks = pl.tracks || [];
@@ -187,7 +193,41 @@ const state = {
 let audioCtx = null, mediaSrc = null, eqFilters = [], analyser = null;
 let freqBuf = null, waveBuf = null, smoothLevel = 0;
 
+const winEq = globalThis.BlissWindowsEQ;
+let lastEqWarning = -Infinity;
+const desktopGraph = winEq?.create({
+  isPlaying: () => state.backend === 'audio' && !audio.paused,
+  onError(error) {
+    console.warn('Bliss EQ', error);
+    if (state.store.settings.eq?.enabled && performance.now() - lastEqWarning > 5000) {
+      toast('Не удалось подключить эквалайзер к аудиоустройству');
+      lastEqWarning = performance.now();
+    }
+  }
+});
+
 const ytEngine = createYtEngine($('#yt-webview'), {
+  async onEqError() {
+    const token = state.loadToken;
+    const track = state.current;
+    const valid = () => token === state.loadToken && state.backend === 'yt' &&
+      state.current?.id === track?.id && state.store.settings.eq?.enabled;
+    if (!track || !valid()) return;
+    toast('Эквалайзер YouTube недоступен. Подключаем аудиодорожку…');
+    try {
+      const result = await bliss.resolve(track);
+      if (!valid()) return;
+      if (!result?.src) throw Error('No audio source');
+      const start = { pos: ytEngine.currentTime, playing: ytEngine.wantsPlayback };
+      ytEngine.stop();
+      state.backend = 'audio';
+      ensureAudioGraph();
+      await loadAudioSource(result.src, start);
+    } catch {
+      if (token === state.loadToken && state.store.settings.eq?.enabled)
+        toast('Не удалось подключить аудиодорожку с эквалайзером');
+    }
+  },
   onPlay() {
     if (state.backend !== 'yt') return;
     publishRoomState();
@@ -281,6 +321,16 @@ function seekTo(sec) {
 }
 
 function ensureAudioGraph() {
+  if (desktopGraph) {
+    desktopGraph.set(state.store.settings.eq);
+    const next = desktopGraph.attach(audio);
+    if (next && next !== analyser) {
+      analyser = next;
+      freqBuf = new Uint8Array(next.frequencyBinCount);
+      waveBuf = new Uint8Array(next.fftSize);
+    }
+    return;
+  }
   if (audioCtx) {
     if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
     return;
@@ -315,6 +365,8 @@ function applyEq() {
   const summary = $('#eq-summary');
   if (summary) summary.textContent = eqSummary(eq);
   ytEngine.setEq(eq);
+  desktopGraph?.set(eq);
+  if (desktopGraph && eq.enabled && state.backend === 'audio' && !audio.paused) ensureAudioGraph();
   if (!eqFilters.length) return;
   eqFilters.forEach((f, i) => {
     const g = eq.enabled ? (Number(eq.gains?.[i]) || 0) : 0;
@@ -985,8 +1037,10 @@ function formatGeniusPlain(plain) {
 
 /* ------------------------------------------------- support / premium */
 const FREE_DOWNLOAD_LIMIT = 10;
-const isPremium = () => !!state.store.premium?.active;
-const isDonor = () => !!(state.store.support?.donor || (Number(state.store.support?.total) || 0) >= 5);
+const isPremium = () => !!state.store.premium?.active &&
+  (state.store.premium.expiresAt === undefined || state.store.premium.expiresAt > Date.now());
+const premiumUntil = p => p.expiresAt ? 'Активна до ' + new Date(p.expiresAt).toLocaleString('ru-RU', {dateStyle:'medium',timeStyle:'short'}) : 'Активна бессрочно';
+const isDonor = () => !!(state.store.support?.donor ?? (Number(state.store.support?.total) >= 5));
 const isAdmin = () => state.store.role === 'admin';
 function profileBadges() {
   return (isAdmin() ? '<span class="donor-badge admin-badge">Администратор</span>' : '') + donorBadgeHtml();
@@ -1298,120 +1352,77 @@ function openLyricEditorModal() {
   });
 }
 
-function openSupportModal() {
+function openSupportModal() { openCheckout(false); }
+function openPremiumModal() { openCheckout(true); }
+
+function openCheckout(premium) {
   const m = $('#modal');
-  const premLabel = isPremium()
-    ? 'Premium уже активна на этом аккаунте и устройстве'
-    : 'Оформить Premium (от $5): без лимита скачиваний, высокое качество звука, комнаты совместного прослушивания';
+  const plans = state.store.premiumPlans;
+  if (premium && isPremium() && !state.store.premium.expiresAt) {
+    toast('Бессрочный Premium уже активен');
+    return;
+  }
+  if (premium && !plans) return toast('Тарифы Premium пока недоступны');
+  const planCards = premium ? Object.entries(plans).map(([id,p]) =>
+    '<button class="plan-card" data-plan="'+id+'" aria-pressed="'+(id==='month')+'"><span>'+p.label+
+    '</span><strong>$'+p.price.toFixed(2)+'</strong><small>'+(id==='year'?'Экономия $3.89':'Разовый платёж')+'</small></button>').join('') : '';
   m.innerHTML = `<div class="modal-box">
-    <div class="picker-head"><h3>Поддержать Bliss</h3><button class="icon-btn sm" id="sup-close" title="Закрыть">${icon('x')}</button></div>
-    <div style="padding:4px 12px;color:var(--dim);font-size:13px;line-height:1.55">Пожертвование на создание проекта — на любую сумму. От $5 — значок донатера в профиле.</div>
+    <div class="picker-head"><h3>${premium ? 'Bliss Premium' : 'Поддержать Bliss'}</h3><button class="icon-btn sm" id="sup-close" title="Закрыть">${icon('x')}</button></div>
+    ${premium ? `<div class="purchase-intro">Скачивай без лимита и слушай в максимальном качестве источника.</div>
+    <div class="plan-grid">${planCards}</div>
+    <div class="room-note">${isPremium() ? premiumUntil(state.store.premium) + '. Новый срок добавится к текущему. ' : ''}Без автопродления. Оплата в USDT через CryptoBot.</div>` : `
+    <div class="purchase-intro">Пожертвование на создание проекта — на любую сумму. От $5 — значок донатера в профиле.</div>
     <div class="support-chips" style="padding:0 12px" id="sup-chips">${[3, 5, 10, 25].map(v => `<button class="chip ${v === 5 ? 'active' : ''}" data-amt="${v}">$${v}</button>`).join('')}</div>
     <div style="display:flex;gap:8px;padding:0 12px;align-items:center">
-      <input id="sup-amount" type="number" min="1" max="10000" step="1" value="5" class="set-input" style="max-width:140px">
+      <input id="sup-amount" type="number" min="0.01" max="10000" step="0.01" value="5" class="set-input" style="max-width:140px">
       <span style="color:var(--dim)">USD</span>
     </div>
-    <label style="display:flex;gap:10px;align-items:flex-start;padding:12px;font-size:13px;color:var(--text);cursor:pointer"><input type="checkbox" id="sup-premium" checked style="margin-top:2px"><span>${esc(premLabel)}</span></label>
-    <div class="room-note">Оплата — криптой через CryptoBot (Telegram): счёт в USDT открывается в боте, оплатить можно из Telegram-кошелька из любой страны. Premium и значок донатера выдаются только после подтверждения оплаты платёжной системой.</div>
+    <div class="room-note">Разовый донат в USDT через CryptoBot. Premium приобретается отдельно.</div>` }
     <div style="display:flex;justify-content:flex-end;gap:8px;padding:10px 12px">
       <button class="btn btn-ghost sm" id="sup-cancel">Отмена</button>
-      <button class="btn btn-white sm" id="sup-go">${icon('heart')}<span>Поддержать</span></button>
+      <button class="btn btn-white sm" id="sup-go">${icon(premium ? 'crown' : 'heart')}<span>Поддержать</span></button>
     </div>
   </div>`;
   m.hidden = false;
-  const inp = $('#sup-amount', m), prem = $('#sup-premium', m);
+  const inp = $('#sup-amount', m);
+  let plan = premium ? 'month' : 'donation';
+  const label = () => premium ? (isPremium() ? 'Продлить' : 'Купить') + ' за $' + plans[plan].price.toFixed(2) : 'Поддержать';
+  $('#sup-go span').textContent = label();
+  $$('.plan-card',m).forEach(card => card.onclick = () => {
+    plan = card.dataset.plan;
+    $$('.plan-card',m).forEach(c => c.setAttribute('aria-pressed',String(c===card)));
+    $('#sup-go span').textContent = label();
+  });
   $$('#sup-chips .chip', m).forEach(ch => ch.onclick = () => {
     inp.value = ch.dataset.amt;
     $$('#sup-chips .chip', m).forEach(c => c.classList.toggle('active', c === ch));
-    if (Number(ch.dataset.amt) >= 5) prem.checked = true;
+
   });
-  inp.oninput = () => $$('#sup-chips .chip', m).forEach(c => c.classList.toggle('active', Number(c.dataset.amt) === Number(inp.value)));
-  const cancelPay = () => { bliss.support.payCancel().catch(() => {}); closeModal(); };
+  if (inp) inp.oninput = () => $('#sup-chips .chip', m).forEach(c => c.classList.toggle('active', Number(c.dataset.amt) === Number(inp.value)));
+  const cancelPay = () => closeModal();
   $('#sup-close').onclick = cancelPay;
   $('#sup-cancel').onclick = cancelPay;
   $('#sup-go').onclick = async () => {
-    const amt = Number(inp.value);
+    const amt = premium ? plans[plan].price : Number(inp.value);
     if (!(amt > 0)) { toast('Укажи сумму больше 0'); return; }
     const btn = $('#sup-go');
     btn.disabled = true;
+    const controls = $$('.plan-card, #sup-chips button, #sup-amount', m);
+    controls.forEach(c => c.disabled = true);
     btn.querySelector('span').textContent = 'Открываю оплату…';
     try {
-      const started = await bliss.support.payStart(amt, prem.checked);
+      const started = await bliss.support.payStart(amt, plan);
       if (!started?.ok || !started.url) throw new Error(started?.error || 'Не удалось создать платёж');
-      bliss.openExternal(started.url);
+      if (!btn.isConnected || $('#modal').hidden) return;
+      await bliss.openExternal(started.url);
       btn.querySelector('span').textContent = 'Ожидаем оплату…';
-      toast('Оплата открыта в браузере. После оплаты Premium активируется автоматически — окно можно закрыть, локальный сервер сам выключится', 4500);
+      toast('Счёт открыт. Оставь окно оплаты Bliss открытым до подтверждения платежа.', 4500);
     } catch (e) {
+      if (!btn.isConnected) return;
+      await bliss.support.payCancel().catch(() => {});
       btn.disabled = false;
-      btn.querySelector('span').textContent = 'Поддержать';
-      toast(ipcErr(e), 4000);
-    }
-  };
-}
-
-function openPremiumModal() {
-  const m = $('#modal');
-  const active = isPremium();
-  const plans = [
-    { amt: 5, name: 'Старт', desc: 'Premium навсегда' },
-    { amt: 10, name: 'Оптимальный', desc: 'Premium + поддержка проекта', hot: true },
-    { amt: 25, name: 'Максимум', desc: 'Premium + щедрая поддержка' }
-  ];
-  const feats = [
-    ['download', 'Без лимита скачиваний', 'Для офлайна. На Free — до 10 треков'],
-    ['vol', 'Качество до максимума источника', 'На Free звук ограничен 128 кбит/с'],
-    ['users', 'Комнаты совместного прослушивания', 'Слушайте музыку вместе в реальном времени'],
-    ['heart', 'Значок донатера в профиле', 'Бонусом от любой суммы от $5']
-  ];
-  m.innerHTML = `<div class="modal-box premium-box">
-    <button class="icon-btn sm prem-x" id="prem-close" title="Закрыть">${icon('x')}</button>
-    <div class="prem-hero">
-      <div class="prem-crown">${icon('crown')}</div>
-      <h3>Bliss Premium</h3>
-      <p>Один платёж — навсегда. Без подписки и продлений.${active ? '<br><span class="donor-badge">★ Premium активна</span>' : ''}</p>
-    </div>
-    <div class="prem-feats">${feats.map(f => `<div class="prem-feat">${icon(f[0])}<div><b>${f[1]}</b><small>${f[2]}</small></div></div>`).join('')}</div>
-    ${active ? `<div class="prem-active-note">Premium уже активна на этом аккаунте и устройстве — все возможности выше у тебя есть.</div>
-    <div style="display:flex;justify-content:flex-end;padding-top:16px"><button class="btn btn-white sm" id="prem-ok">Понятно</button></div>` : `
-    <div class="prem-plans" id="prem-plans">${plans.map(p => `<button class="prem-plan ${p.amt === 10 ? 'active' : ''}" data-amt="${p.amt}">${p.hot ? '<span class="prem-hot">Выбор пользователей</span>' : ''}<b>$${p.amt}</b><span>${p.name}</span><small>${p.desc}</small></button>`).join('')}</div>
-    <div class="prem-custom">
-      <input id="prem-amount" type="number" min="5" max="10000" step="1" value="10" class="set-input">
-      <span style="color:var(--dim)">USD · своя сумма, минимум $5</span>
-    </div>
-    <div class="room-note">Оплата — криптой через CryptoBot (Telegram): счёт в USDT открывается в боте, оплатить можно из Telegram-кошелька из любой страны. Premium активируется автоматически после подтверждения оплаты и привязывается к аккаунту и этому устройству.</div>
-    <div class="prem-acts">
-      <button class="prem-donate-link" id="prem-to-donate">Я хочу просто пожертвовать</button>
-      <button class="btn prem-go" id="prem-go">${icon('crown')}<span>Оформить Premium за $10</span></button>
-    </div>`}
-  </div>`;
-  m.hidden = false;
-  const cancelPay = () => { bliss.support.payCancel().catch(() => {}); closeModal(); };
-  $('#prem-close').onclick = cancelPay;
-  if (active) { $('#prem-ok').onclick = closeModal; return; }
-  const inp = $('#prem-amount', m), go = $('#prem-go', m), goLabel = go.querySelector('span');
-  const syncPlans = () => {
-    const amt = Number(inp.value);
-    $$('#prem-plans .prem-plan', m).forEach(p => p.classList.toggle('active', Number(p.dataset.amt) === amt));
-    goLabel.textContent = amt > 0 ? `Оформить Premium за $${amt}` : 'Оформить Premium';
-  };
-  $$('#prem-plans .prem-plan', m).forEach(p => p.onclick = () => { inp.value = p.dataset.amt; syncPlans(); });
-  inp.oninput = syncPlans;
-  syncPlans();
-  $('#prem-to-donate', m).onclick = openSupportModal;
-  go.onclick = async () => {
-    const amt = Number(inp.value);
-    if (!(amt >= 5)) { toast('Premium оформляется от $5'); return; }
-    go.disabled = true;
-    goLabel.textContent = 'Открываю оплату…';
-    try {
-      const started = await bliss.support.payStart(amt, true);
-      if (!started?.ok || !started.url) throw new Error(started?.error || 'Не удалось создать платёж');
-      bliss.openExternal(started.url);
-      goLabel.textContent = 'Ожидаем оплату…';
-      toast('Оплата открыта в браузере. После оплаты Premium активируется автоматически — окно можно закрыть, локальный сервер сам выключится', 4500);
-    } catch (e) {
-      go.disabled = false;
-      syncPlans();
+      controls.forEach(c => c.disabled = false);
+      btn.querySelector('span').textContent = label();
       toast(ipcErr(e), 4000);
     }
   };
@@ -1422,12 +1433,20 @@ function openAiLyricsModal(res, track) {
   const issues = (res.issues || []).length
     ? res.issues.map(i => `<div class="mod-row"><div class="mod-meta">${esc(i)}</div></div>`).join('')
     : '<div class="room-note">Проблем не найдено.</div>';
+  const suggestions = (res.suggestions || []).length
+    ? `<div class="mod-meta" style="margin:8px 0 4px">Рекомендации</div>` + res.suggestions.map(s => `<div class="mod-row"><div class="mod-meta">${esc(s)}</div></div>`).join('')
+    : '';
+  const isModel = res.source === 'local-model';
+  const source = isModel ? `ИИ-модель${res.model ? ' (' + esc(res.model) + ')' : ''}` : 'эвристика (ИИ недоступен)';
+  const note = isModel
+    ? 'Проверка выполнена настоящей ИИ-моделью через облачный API (Groq).'
+    : `ИИ-сервер сейчас недоступен, поэтому показана локальная эвристическая проверка таймингов/текста.${res.aiError ? '<br>Причина: ' + esc(res.aiError) : ''}`;
   m.innerHTML = `<div class="modal-box">
     <div class="picker-head"><h3>ИИ-проверка текста</h3><button class="icon-btn sm" id="ai-close" title="Закрыть">${icon('x')}</button></div>
     <div style="padding:6px 12px;font-size:13px;color:var(--dim);line-height:1.6">${esc(track?.artist || '')} — ${esc(track?.title || '')}<br>
-    Оценка: <b style="color:var(--text)">${res.score}/100</b> · вердикт: <b style="color:var(--text)">${esc(res.verdict)}</b> · уверенность: ${Math.round((res.confidence || 0) * 100)}% · строк: ${res.lines || 0}${res.source ? ` · источник: ${res.source === 'local-model' ? 'локальная модель' : 'эвристика (сервер недоступен)'}` : ''}</div>
-    <div style="padding:4px 12px">${issues}</div>
-    <div class="room-note">Проверка выполняется в main (эвристики таймингов/текста). Для продакшена сюда подключается настоящая ИИ-модель — сигнатура та же.</div>
+    Оценка: <b style="color:var(--text)">${res.score}/100</b> · вердикт: <b style="color:var(--text)">${esc(res.verdict)}</b> · уверенность: ${Math.round((res.confidence || 0) * 100)}% · строк: ${res.lines || 0}${res.source ? ` · источник: ${source}` : ''}</div>
+    <div style="padding:4px 12px">${issues}${suggestions}</div>
+    <div class="room-note">${note}</div>
     <div style="display:flex;justify-content:flex-end;padding:10px 12px"><button class="btn btn-white sm" id="ai-ok">Понятно</button></div>
   </div>`;
   m.hidden = false;
@@ -1528,13 +1547,25 @@ function setOffsetSecAbs(val) {
 /* ------------------------------------------------- pulse 3-line rolling track
    Track holds 5 slots (spare-top, prev, now, next, spare-bottom), each 26px.
    Resting transform is -26px so the 3 middle slots fill the 78px wrap.
-   A one-line step animates the track by ±26px, then texts rotate and the
-   transform snaps back with transition off — visually continuous, like the
-   side lyrics list scrolling. */
+   Роли (far/prev/now/next) едут вместе с текстом: при смене строки классы
+   сдвигаются в НАЧАЛЕ анимации, и размер/цвет/блюр плавно перетекают между
+   ролями весь путь. В конце тексты и transform атомарно возвращаются в покой —
+   уходящие строки к тому моменту за краем wrap (обрезаны overflow:hidden),
+   поэтому такой возврат не виден. Раньше классы были привязаны к позициям,
+   и стиль строки прыгал в момент возврата — отсюда рывок. */
 const PLY_SLOT = 26;
+const PLY_IDS = ['#ply-spare-top', '#ply-prev', '#ply-now', '#ply-next', '#ply-spare-bottom'];
+const PLY_REST_ROLES = ['slot-far', 'slot-prev', 'slot-now', 'slot-next', 'slot-far'];
 let plyLastIdx = null;
+let plyPendingIdx = null;
 let plyAnimTimer = null;
+let plyBlurTimer = null;
 let plyAnimating = false;
+
+function plyText(i) {
+  const d = state.lyricsData;
+  return (d && i >= 0 && i < d.synced.length) ? (d.synced[i]?.text || '') : '';
+}
 
 function plySetTexts(topText, prevText, curText, nextText, bottomText) {
   const set = (id, v) => { const el = $(id); if (el) el.textContent = v || ''; };
@@ -1545,11 +1576,37 @@ function plySetTexts(topText, prevText, curText, nextText, bottomText) {
   set('#ply-spare-bottom', bottomText);
 }
 
+function plySetRoles(roles) {
+  PLY_IDS.forEach((id, i) => { const el = $(id); if (el) el.className = 'ply ' + roles[i]; });
+}
+
+/* Мгновенно выставить состояние покоя для idx: тексты, роли и transform атомарно,
+   без переходов — для прыжков (seek, загрузка трека) и доводки прерванного шага. */
+function plyShowRest(idx) {
+  const track = $('#ply-track');
+  const wrap = $('#pulse-lyric');
+  if (!track) return;
+  clearTimeout(plyAnimTimer);
+  clearTimeout(plyBlurTimer);
+  plyAnimating = false;
+  plyPendingIdx = null;
+  if (wrap) wrap.classList.remove('ply-rolling');
+  if (wrap) wrap.classList.add('ply-instant');
+  plySetTexts(plyText(idx - 2), plyText(idx - 1), plyText(idx), plyText(idx + 1), plyText(idx + 2));
+  plySetRoles(PLY_REST_ROLES);
+  track.style.transform = `translateY(${-PLY_SLOT}px)`;
+  void track.offsetWidth;
+  if (wrap) wrap.classList.remove('ply-instant');
+}
+
 function plyRestTrack(animate) {
   const track = $('#ply-track');
   if (!track) return;
   clearTimeout(plyAnimTimer);
+  clearTimeout(plyBlurTimer);
   plyAnimating = false;
+  plyPendingIdx = null;
+  $('#pulse-lyric')?.classList.remove('ply-rolling');
   if (!animate) {
     track.style.transition = 'none';
     track.style.transform = `translateY(${-PLY_SLOT}px)`;
@@ -1558,24 +1615,54 @@ function plyRestTrack(animate) {
   }
 }
 
+/* Длительность шага от пауз между строками: короткие строки — быстрее, длинные —
+   тягучее плавание. CSS-переходы читают --ply-dur с wrap. */
+function plyStepDuration(idx, dir) {
+  const d = state.lyricsData;
+  const cur = Number(d?.synced?.[idx]?.t);
+  const other = Number(d?.synced?.[idx - dir]?.t);
+  const gap = Number.isFinite(cur) && Number.isFinite(other) ? Math.abs(cur - other) : 0;
+  return Math.round(Math.min(950, Math.max(450, (gap || 1.2) * 650)));
+}
+
+function plyStep(dir, idx) {
+  const track = $('#ply-track');
+  const wrap = $('#pulse-lyric');
+  if (!track) return;
+  const dur = plyStepDuration(idx, dir);
+  if (wrap) wrap.style.setProperty('--ply-dur', dur + 'ms');
+  void track.offsetWidth;
+  plyAnimating = true;
+  plyPendingIdx = idx;
+  plySetRoles(dir > 0
+    ? ['slot-far', 'slot-far', 'slot-prev', 'slot-now', 'slot-next']
+    : ['slot-prev', 'slot-now', 'slot-next', 'slot-far', 'slot-far']);
+  track.style.transform = `translateY(${dir > 0 ? -2 * PLY_SLOT : 0}px)`;
+  // Блюр движения: смазываем весь трек на середине шага и снимаем к концу —
+  // в покое filter нет, текст резкий.
+  if (wrap) {
+    wrap.classList.add('ply-rolling');
+    clearTimeout(plyBlurTimer);
+    plyBlurTimer = setTimeout(() => wrap.classList.remove('ply-rolling'), Math.round(dur * 0.5));
+  }
+  plyAnimTimer = setTimeout(() => plyShowRest(idx), dur + 40);
+}
+
 function updatePulseLyrics(prevText, curText, nextText, idx) {
   const track = $('#ply-track');
   if (!track) return;
-  const d = state.lyricsData;
-  const txt = i => (d && i >= 0 && i < d.synced.length) ? (d.synced[i]?.text || '') : '';
   const last = plyLastIdx;
   plyLastIdx = idx;
-  if (plyAnimating || last === null || Math.abs(idx - last) !== 1) {
-    plyRestTrack(false);
-    plySetTexts(txt(idx - 2), prevText, curText, nextText, txt(idx + 2));
+  if (last === null || Math.abs(idx - last) !== 1) {
+    plyShowRest(idx);
     return;
   }
-  plyAnimating = true;
-  track.style.transform = idx > last ? `translateY(${-2 * PLY_SLOT}px)` : 'translateY(0px)';
-  plyAnimTimer = setTimeout(() => {
-    plyRestTrack(false);
-    plySetTexts(txt(idx - 2), prevText, curText, nextText, txt(idx + 2));
-  }, 460);
+  if (plyAnimating) {
+    // Строка сменилась быстрее анимации: мгновенно доводим предыдущий шаг
+    // (роли уже в целевом состоянии, поэтому снап не виден) и шагаем дальше.
+    plyShowRest(plyPendingIdx ?? last);
+  }
+  plyStep(idx > last ? 1 : -1, idx);
 }
 
 function syncLyricTime() {
@@ -2464,10 +2551,8 @@ function accountsHtml() {
         <button class="btn btn-ghost sm" data-acct-out="${svc}">${svc === 'discord' ? 'Выйти' : 'Отключить'}</button>
       </div>`;
     else if (!keys[svc]) {
-      // Ключей сервиса в этой сборке нет (main их не внедрил) — не ведём пользователя в ошибку «Ключи … не внедрены в сборку»
-      right = `<button class="btn btn-ghost sm" disabled title="Ключи ${esc(title)} не внедрены в эту сборку">Недоступно в этой сборке</button>`;
-    }
-    else {
+      right = '<button class="btn btn-ghost sm" disabled>Недоступно в этой сборке</button>';
+    } else {
       right = `<button class="btn btn-white sm" data-acct-in="${svc}">${svc === 'discord' ? 'Войти через Discord' : 'Подключить'}</button>`;
     }
 
@@ -2616,6 +2701,7 @@ function bindAccounts() {
 
 function eqSummary(eq) {
   if (!eq?.enabled) return 'Выключен';
+  if (winEq && !eq.gains?.some(Boolean)) return 'Включён · Ровный (0 дБ)';
   return 'Включён · ' + (EQ_PRESETS.find(p => p.id === eq.preset)?.name || 'Свои настройки');
 }
 
@@ -2635,7 +2721,7 @@ function renderSettings(root) {
       </div>
       <div class="set-row">
         <div><b>Premium ${isPremium() ? '<span class="donor-badge">★ Активна</span>' : ''}</b><small id="set-premium-info">Загрузка статуса…</small></div>
-        <button class="btn btn-ghost sm" id="set-premium-open">${icon('crown')}<span>Оформить</span></button>
+        <button class="btn btn-ghost sm" id="set-premium-open">${icon('crown')}<span>${isPremium() ? (state.store.premium.expiresAt ? 'Продлить' : 'Активна') : 'Оформить'}</span></button>
       </div>
     </div>
 
@@ -2714,6 +2800,7 @@ function renderSettings(root) {
       </div>
     </div>
 
+    ${isAdmin() && bliss.access ? '<div class="h2">Администрирование</div><div class="set-group"><div class="set-row"><div><b>Права и блокировки</b><small>Premium, донатеры и баны по Discord ID</small></div><button class="btn btn-white sm" id="manage-access">Управлять</button></div></div>' : ''}
     <section id="moderation-panel" hidden><div class="h2">Модерация жалоб (ИИ → ручная очередь)</div>
     <div class="set-group" id="set-moderation"><div class="room-note">Загружаю очередь…</div></div></section>
 
@@ -2818,7 +2905,7 @@ function renderSettings(root) {
       const si = $('#set-support-info');
       if (si) si.textContent = st.donor ? `Значок донатера выдан · всего поддержано: $${st.total}` : (st.total > 0 ? `Всего поддержано: $${st.total} (значок донатера — от $5)` : 'Ты ещё не поддерживал проект');
       const pi = $('#set-premium-info');
-      if (pi) pi.textContent = st.premium.active ? `Активна · привязана к аккаунту и этому устройству (HWID ${String(st.hwid || '').slice(0, 8)}…)` : 'Не активна · лимит скачиваний, качество до 128 кбит/с';
+      if (pi) pi.textContent = st.premium.active ? premiumUntil(st.premium) : 'От $1.99 · безлимитные скачивания и высокое качество';
       const di = $('#set-downloads-info');
       if (di) di.textContent = st.premium.active ? `Безлимитно (Premium) · скачано: ${dlCount}` : `Использовано: ${dlCount} / ${FREE_DOWNLOAD_LIMIT} (Free)`;
       const qn = $('#set-quality-note');
@@ -2856,6 +2943,10 @@ function renderSettings(root) {
     toast('Сервер комнат сохранён');
   });
 
+  $('#manage-access')?.addEventListener('click', async () => {
+    const {openAccessPanel}=await import('./access-panel.js');
+    if (isAdmin()) openAccessPanel($('#modal'),bliss.access,state.store.accessOwner,state.store.accessConfigured,closeModal);
+  });
   const renderModeration = async () => {
     const box = $('#set-moderation');
     if (!box) return;
@@ -2905,7 +2996,7 @@ async function importAudio(mode) {
 /* --------------------------------------------------------- modals / menus */
 function closeMenu() { $('#menu').hidden = true; }
 function closePopover() { $('#popover').hidden = true; state.popType = null; }
-function closeModal() { $('#modal').hidden = true; $('#modal').innerHTML = ''; $('#modal').onclick = null; }
+function closeModal() { if ($('#sup-go')) bliss.support.payCancel().catch(() => {}); $('#modal').hidden = true; $('#modal').innerHTML = ''; $('#modal').onclick = null; }
 
 function positionPopup(el, anchor) {
   const r = anchor.getBoundingClientRect();
@@ -3819,6 +3910,7 @@ function wireEvents() {
 
   // Audio events
   audio.addEventListener('play', () => {
+    if (desktopGraph && state.backend === 'audio') ensureAudioGraph();
     publishRoomState();
     if (state.backend !== 'audio') return;
     document.body.classList.add('playing');
@@ -4146,6 +4238,7 @@ async function init() {
   if (!state.store.settings.sources) state.store.settings.sources = { yt: true, sc: true };
   if (!state.store.settings.eq) state.store.settings.eq = { enabled: false, preset: 'flat', gains: Array(10).fill(0) };
 
+  if (winEq) state.store.settings.eq = winEq.normalize(state.store.settings.eq, EQ_PRESETS);
   const vol = typeof state.store.settings.volume === 'number' ? state.store.settings.volume : 0.8;
   audio.volume = vol;
   state.prevVol = vol || 0.8;
@@ -4166,14 +4259,21 @@ async function init() {
   $('#setup-version').textContent = appVersion;
   if (setup.setupMode) return showSetup();
   wireUpdater();
+  bliss.access?.onChange(async () => {
+    await reloadStore();
+    if (!isAdmin() && $('#ac-id')) closeModal();
+    renderProfile();
+    if (state.route==='settings') renderView();
+  });
   bliss.support.onActivated(async res => {
     await reloadStore().catch(() => {});
     renderProfile();
     if (state.route === 'settings') renderView();
     if (res?.ok) {
       if (!$('#modal').hidden) closeModal();
-      toast('Оплата подтверждена — поддержка/Premium активирована', 4000);
+      toast(res.premium ? 'Premium · ' + premiumUntil(state.store.premium) : 'Спасибо за поддержку Bliss!', 4000);
     } else if (res?.error) {
+      if ($('#sup-go')) openCheckout(!!$('.plan-card', $('#modal')));
       toast(res.error, 4000);
     }
   });

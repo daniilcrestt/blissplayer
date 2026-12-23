@@ -45,3 +45,5 @@
 - [x] Synchronized lyrics with smooth animations
 - [ ] Full AI assistant for automatic lyrics and timing checks
 - [ ] Packaged installers (`.exe`) and auto-updates via GitHub Releases
+
+[Ключи и настройка GitHub Actions для Windows](README_SECRETS.md)

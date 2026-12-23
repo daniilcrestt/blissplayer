@@ -1,0 +1,61 @@
+import contract from '../src/service-contract.js';
+const {REDIRECT,TOKEN_URL,MODELS,SYSTEM}=contract;
+const respond=(body,status=200)=>Response.json(body,{status,headers:{'Cache-Control':'no-store'}});
+const reject=(status=400)=>respond({error:'Service request rejected'},status);
+
+async function oauth(request,env,svc) {
+  const client_id=env[svc.toUpperCase()+'_CLIENT_ID'];
+  const client_secret=env[svc.toUpperCase()+'_CLIENT_SECRET'];
+  if (!client_id || !client_secret) return reject(503);
+  const input=new URLSearchParams(await request.text());
+  const grant_type=input.get('grant_type');
+  const key=grant_type==='authorization_code'?'code':grant_type==='refresh_token'?'refresh_token':null;
+  if (!key || !input.get(key)) return reject();
+  const form=new URLSearchParams({client_id,client_secret,grant_type,[key]:input.get(key)});
+  if (key==='code' || svc!=='google') form.set('redirect_uri',REDIRECT[svc]);
+  const res=await fetch(TOKEN_URL[svc],{method:'POST',redirect:'error',signal:AbortSignal.timeout(15000),
+    headers:{Accept:'application/json','Content-Type':'application/x-www-form-urlencoded'},body:form});
+  if (!res.ok) return reject(401);
+  const {access_token,refresh_token,expires_in}=await res.json();
+  if (!access_token) return reject(502);
+  return respond({access_token,refresh_token,expires_in});
+}
+
+async function lyrics(request,env) {
+  if (!env.BLISS_LOCAL_AI_KEY) return reject(503);
+  const {model,user}=await request.json();
+  if (!MODELS.includes(model) || typeof user!=='string' || !user.startsWith('Трек: ') ||
+      !user.includes('Строки (номер, тайминг, текст):') || user.length>30000) return reject();
+  const res=await fetch('https://api.groq.com/openai/v1/chat/completions',{
+    method:'POST',redirect:'error',signal:AbortSignal.timeout(55000),
+    headers:{Authorization:'Bearer '+env.BLISS_LOCAL_AI_KEY,'Content-Type':'application/json'},
+    body:JSON.stringify({model,messages:[{role:'system',content:SYSTEM},{role:'user',content:user}],
+      temperature:0.2,max_tokens:2048,response_format:{type:'json_object'}})
+  });
+  if(!res.ok) return reject(res.status);
+  const content=(await res.json()).choices?.[0]?.message?.content;
+  return typeof content==='string'?respond({choices:[{message:{content}}]}):reject(502);
+}
+
+export default {
+  async fetch(request,env) {
+    const path=new URL(request.url).pathname;
+    if(request.method==='GET' && path==='/health') {
+      const clients={};
+      for(const svc of Object.keys(TOKEN_URL)) {
+        const prefix=svc.toUpperCase();
+        if(env[prefix+'_CLIENT_ID'] && env[prefix+'_CLIENT_SECRET']) clients[svc]=env[prefix+'_CLIENT_ID'];
+      }
+      return respond({clients,lyrics:!!env.BLISS_LOCAL_AI_KEY});
+    }
+    if(request.method!=='POST') return reject(404);
+    const match=/^\/token\/(discord|google|soundcloud)$/.exec(path);
+    if(!match && path!=='/lyrics') return reject(404);
+    if(Number(request.headers.get('Content-Length')||Infinity)>(match?8192:100000)) return reject(413);
+    const limiter=match?env.AUTH_LIMIT:env.LYRICS_LIMIT;
+    const {success}=await limiter.limit({key:request.headers.get('CF-Connecting-IP')||'unknown'});
+    if(!success) return reject(429);
+    try {return match?await oauth(request,env,match[1]):await lyrics(request,env);}
+    catch {return reject(502);}
+  }
+};

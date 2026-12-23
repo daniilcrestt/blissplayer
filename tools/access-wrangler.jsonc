@@ -1,0 +1,9 @@
+{
+  "name":"bliss-access",
+  "main":"access-worker.mjs",
+  "compatibility_date":"2025-05-01",
+  "vars":{"OWNER_ID":"1473656358015336514"},
+  "durable_objects":{"bindings":[{"name":"ACCESS","class_name":"Access"}]},
+  "migrations":[{"tag":"v1","new_sqlite_classes":["Access"]}],
+  "ratelimits":[{"name":"LIMIT","namespace_id":"1101","simple":{"limit":90,"period":60}}]
+}

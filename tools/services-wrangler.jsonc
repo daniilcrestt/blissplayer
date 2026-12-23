@@ -1,0 +1,9 @@
+{
+  "name":"bliss-services",
+  "main":"services-worker.mjs",
+  "compatibility_date":"2025-05-01",
+  "ratelimits":[
+    {"name":"AUTH_LIMIT","namespace_id":"1201","simple":{"limit":30,"period":60}},
+    {"name":"LYRICS_LIMIT","namespace_id":"1202","simple":{"limit":4,"period":60}}
+  ]
+}

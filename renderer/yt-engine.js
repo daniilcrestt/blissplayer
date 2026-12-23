@@ -1,3 +1,4 @@
+import '../src/windows-eq.js';
 // Фоновый движок YouTube WebView: мгновенное воспроизведение и управление
 // плеером YouTube на фоне, пока yt-dlp параллельно кэширует трек для оффлайна.
 
@@ -59,8 +60,8 @@ export function createYtEngine(webview, handlers = {}) {
       hydrateGuest();
     });
 
-    webview.addEventListener('did-start-loading', () => {
-      // If navigating to a new full document, wait for dom-ready before sending IPC
+    webview.addEventListener('did-start-navigation', e => {
+      if (e.isMainFrame && !e.isInPlace && !e.isSameDocument) domReady = false;
     });
 
     webview.addEventListener('did-fail-load', e => {
@@ -118,6 +119,8 @@ export function createYtEngine(webview, handlers = {}) {
         buffering = false;
         desiredPlaying = false;
         handlers.onEnded?.();
+      } else if (channel === 'yt:eq-error') {
+        if (active && eq.enabled && msg.vid === currentVid && msg.seq === seq) handlers.onEqError?.();
       } else if (channel === 'yt:error') {
         if (msg.vid !== currentVid || msg.seq !== seq) return;
         handlers.onError?.(msg.reason || 'Ошибка воспроизведения YouTube');
@@ -162,6 +165,7 @@ export function createYtEngine(webview, handlers = {}) {
     get vid() { return currentVid; },
     get currentTime() { return getCurrentTime(); },
     get duration() { return duration; },
+    get wantsPlayback() { return active && desiredPlaying; },
     get paused() { return !active || paused; },
     get buffering() { return active && buffering; },
 

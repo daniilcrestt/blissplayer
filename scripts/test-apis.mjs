@@ -1,12 +1,12 @@
 // Проверка ключей на своём ПК перед вставкой в приложение.
 // Использование (PowerShell, в папке проекта):
 //   $env:BLISS_CRYPTOBOT_TOKEN="токен_из_@CryptoBot"
-//   $env:BLISS_LOCAL_AI_KEY="ключ_локального_ai_сервера"
+//   $env:BLISS_LOCAL_AI_KEY="ключ_groq_gsk_..."
 //   node scripts/test-apis.mjs
 // Ключи никуда не записываются и не отправляются, кроме самих API выше.
 
 const cryptoToken = process.env.BLISS_CRYPTOBOT_TOKEN || '';
-const aiKey = process.env.BLISS_LOCAL_AI_KEY || 'not-needed';
+const aiKey = process.env.BLISS_LOCAL_AI_KEY || '';
 
 async function testCryptoBot() {
   if (!cryptoToken) {
@@ -30,8 +30,12 @@ async function testCryptoBot() {
 }
 
 async function testAi() {
+  if (!aiKey.startsWith('gsk_')) {
+    console.log('[AI] BLISS_LOCAL_AI_KEY не задан или не gsk_-ключ Groq — задай env перед запуском');
+    return;
+  }
   try {
-    const res = await fetch('http://127.0.0.1:8888/v1/models', {
+    const res = await fetch('https://api.groq.com/openai/v1/models', {
       headers: { Authorization: 'Bearer ' + aiKey }
     });
     const text = await res.text();
@@ -46,7 +50,7 @@ async function testAi() {
       console.log(`[AI] HTTP ${res.status}: ` + text.slice(0, 300));
     }
   } catch (e) {
-    console.log('[AI] Сервер недоступен (127.0.0.1:8888): ' + e.message);
+    console.log('[AI] Сервер недоступен (api.groq.com): ' + e.message);
   }
 }
 

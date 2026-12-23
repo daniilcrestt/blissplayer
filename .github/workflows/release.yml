@@ -18,55 +18,44 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
+      - name: Check release ref
+        shell: pwsh
+        run: |
+          $tag = "v$((Get-Content package.json -Raw | ConvertFrom-Json).version)"
+          if ($env:GITHUB_REF_NAME -notin @($tag, "release/$tag")) { throw 'Use the matching release tag or branch' }
       - run: npm ci
       - run: npm test
-      - name: Inject CryptoBot token from secrets (not committed to git)
-        shell: pwsh
+      - name: Configure rights service
+        if: vars.BLISS_ACCESS_URL != ''
         env:
-          CRYPTOPAY_TOKEN: ${{ secrets.BLISS_CRYPTOBOT_TOKEN }}
-        run: |
-          if ($env:CRYPTOPAY_TOKEN) {
-            $content = Get-Content 'src/main.js' -Raw -Encoding UTF8
-            $content = $content.Replace('__CRYPTOBOT_TOKEN__', $env:CRYPTOPAY_TOKEN)
-            Set-Content 'src/main.js' -Value $content -Encoding UTF8 -NoNewline
-            Write-Host 'CryptoBot token injected'
-          } else {
-            Write-Host 'CRYPTOPAY_TOKEN secret not set - payments stay disabled in this build'
-          }
-      - name: Inject local AI key from secrets (not committed to git)
-        shell: pwsh
+          BLISS_ACCESS_URL: ${{ vars.BLISS_ACCESS_URL }}
+        run: node scripts/configure-access.cjs
+      - name: Install pinned deploy CLI without application secrets
+        run: npm install --prefix "$env:RUNNER_TEMP/bliss-cli" --no-audit --no-fund wrangler@4.177.0
+      - name: Configure server-only credentials from GitHub Secrets
         env:
-          LOCAL_AI_KEY: ${{ secrets.BLISS_LOCAL_AI_KEY }}
-        run: |
-          if ($env:LOCAL_AI_KEY) {
-            $content = Get-Content 'src/main.js' -Raw -Encoding UTF8
-            $content = $content.Replace('__LOCAL_AI_KEY__', $env:LOCAL_AI_KEY)
-            Set-Content 'src/main.js' -Value $content -Encoding UTF8 -NoNewline
-            Write-Host 'Local AI key injected'
-          } else {
-            Write-Host 'BLISS_LOCAL_AI_KEY secret not set - local AI checks use not-needed auth'
-          }
-      - name: Inject OAuth keys from secrets (not committed to git)
-        shell: pwsh
-        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           DISCORD_CLIENT_ID: ${{ secrets.DISCORD_CLIENT_ID }}
           DISCORD_CLIENT_SECRET: ${{ secrets.DISCORD_CLIENT_SECRET }}
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
-          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
           SOUNDCLOUD_CLIENT_ID: ${{ secrets.SOUNDCLOUD_CLIENT_ID }}
           SOUNDCLOUD_CLIENT_SECRET: ${{ secrets.SOUNDCLOUD_CLIENT_SECRET }}
-        run: |
-          node tools/encode_keys.mjs
-          $missing = node -e "const r=require('./src/internal/registry'); const pairs=[['GOOGLE_CLIENT_ID','GOOGLE_CLIENT_SECRET'],['DISCORD_CLIENT_ID','DISCORD_CLIENT_SECRET'],['SOUNDCLOUD_CLIENT_ID','SOUNDCLOUD_CLIENT_SECRET']]; const out=[]; for (const p of pairs) for (const k of p) if (!r[k]) out.push(k); console.log(out.join(','))"
-          if ($missing) { throw "Missing OAuth keys in release build: $missing. Add them in Settings > Secrets > Actions - without them Discord/Google/SoundCloud connect fails with 'keys not embedded'." }
-          Write-Host 'OAuth keys present for Discord, Google and SoundCloud (values not printed)'
-          $optional = node -e "const r=require('./src/internal/registry'); const out=[]; if (!r.GOOGLE_API_KEY) out.push('GOOGLE_API_KEY'); console.log(out.join(', '))"
-          if ($optional) { Write-Host "::warning::Optional keys missing, related features stay disabled in this build: $optional (YouTube still works via OAuth token, GOOGLE_API_KEY only adds quota key)" }
+          BLISS_LOCAL_AI_KEY: ${{ secrets.BLISS_LOCAL_AI_KEY }}
+          BLISS_CRYPTOBOT_TOKEN: ${{ secrets.BLISS_CRYPTOBOT_TOKEN }}
+          PAYMENT_URL: ${{ vars.BLISS_PAYMENT_URL }}
+        run: node scripts/deploy-services.cjs
+      - name: Configure public Crypto Pay gateway
+        env:
+          PAYMENT_URL: ${{ vars.BLISS_PAYMENT_URL || 'https://bliss-payments.blissplayer-app.workers.dev/invoice' }}
+        run: node scripts/configure-payments.cjs
       - name: Build Windows installer
         run: npm run dist
+      - name: Verify packaged public configuration
+        run: node scripts/check-package.cjs
       - name: Publish and verify Windows release
         shell: pwsh
         env:

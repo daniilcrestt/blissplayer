@@ -1,0 +1,41 @@
+'use strict';
+const assert=require('node:assert/strict');
+const {settings}=require('./deploy-services.cjs');
+const {TOKEN_URL,REDIRECT}=require('../src/service-contract');
+async function test(){
+  const env={BLISS_LOCAL_AI_KEY:'fixture-ai',BLISS_CRYPTOBOT_TOKEN:'fixture-pay'};
+  for(const svc of Object.keys(TOKEN_URL)){
+    env[svc.toUpperCase()+'_CLIENT_ID']=svc+'-id';
+    env[svc.toUpperCase()+'_CLIENT_SECRET']=svc+'-private';
+  }
+  assert.throws(()=>settings({}),/DISCORD_CLIENT_ID/);
+  const {clients,services}=settings(env);
+  assert(!services.BLISS_CRYPTOBOT_TOKEN);
+  const {default:worker}=await import('../tools/services-worker.mjs');
+  const limit={limit:async()=>({success:true})};
+  const bindings={...services,AUTH_LIMIT:limit,LYRICS_LIMIT:limit};
+  const call=(path,body)=>worker.fetch(new Request('https://test.invalid/'+path,
+    body?{method:'POST',headers:{'Content-Length':String(Buffer.byteLength(body))},body}:{}),bindings);
+  assert.deepEqual(await (await call('health')).json(),{clients,lyrics:true});
+  assert.equal((await call('token/discord','grant_type=client_credentials')).status,400);
+  for(const svc of Object.keys(TOKEN_URL)){
+    for(const grant of ['authorization_code','refresh_token']){
+      global.fetch=async(url,opts)=>{
+        assert.equal(url,TOKEN_URL[svc]);
+        assert.equal(opts.body.get('client_secret'),svc+'-private');
+        assert.equal(opts.body.get('client_id'),svc+'-id');
+        assert.equal(opts.body.get('redirect_uri'),grant==='refresh_token' && svc==='google'?null:REDIRECT[svc]);
+        assert.equal(opts.body.get('grant_type'),grant);
+        return Response.json({access_token:'test',debug:svc+'-private'});
+      };
+      const response=await call('token/'+svc,'grant_type='+grant+'&code=a&refresh_token=b&redirect_uri=invalid');
+      assert.deepEqual(await response.json(),{access_token:'test'});
+    }
+  }
+  global.fetch=async()=>Response.json({error:'fixture-ai'},{status:401});
+  const failure=await call('lyrics',JSON.stringify({model:'openai/gpt-oss-20b',user:'Трек: X Строки (номер, тайминг, текст):'}));
+  assert.equal(failure.status,401);
+  assert(!(await failure.text()).includes('fixture-ai'));
+  console.log('Server-only credentials, OAuth exchange and refresh OK');
+}
+test().catch(e=>{console.error(e);process.exitCode=1;});

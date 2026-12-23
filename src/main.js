@@ -59,10 +59,37 @@ function loadStore() {
   try { return Object.assign(structuredClone(DEFAULT_STORE), JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'))); }
   catch { return structuredClone(DEFAULT_STORE); }
 }
-function saveStore() {
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => fsp.writeFile(STORE_FILE, JSON.stringify({...store, room:null})).catch(() => {}), 300);
+// Serialize debounced snapshots. On exit a pending write may still be in flight.
+let storeRevision = 0, savedRevision = 0;
+let storeWrites = Promise.resolve();
+function snapshotStore() {
+  return JSON.stringify({...store, room:null});
 }
+function saveStore() {
+  const revision = ++storeRevision;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    storeWrites = storeWrites.then(async () => {
+      if (revision !== storeRevision) return;
+      const temp = STORE_FILE + '.' + process.pid + '.tmp';
+      await fsp.writeFile(temp, snapshotStore());
+      if (revision === storeRevision) {
+        fs.renameSync(temp, STORE_FILE);
+        savedRevision = revision;
+      }
+    }).catch(error => console.warn('Store write failed', error.code));
+  }, 300);
+}
+app.on('will-quit', () => {
+  if (savedRevision === storeRevision) return;
+  clearTimeout(saveTimer);
+  ++storeRevision;
+  const temp = STORE_FILE + '.' + process.pid + '.exit.tmp';
+  try {
+    fs.writeFileSync(temp, snapshotStore());
+    fs.renameSync(temp, STORE_FILE);
+  } catch (error) { console.warn('Store flush failed', error.code); }
+});
 
 /* ----------------------------------------------------------- yt-dlp utils */
 function findNodeBinary() {
@@ -329,6 +356,7 @@ function cachedFile(track) {
 function mediaUrl(file) { return 'bliss://app/media?p=' + encodeURIComponent(file); }
 
 async function resolveTrack(track) {
+  access.guard();
   if (track.source === 'local') {
     if (!track.path || !fs.existsSync(track.path)) throw new Error('Файл не найден. Проверьте путь или импортируйте трек заново.');
     return { src: mediaUrl(track.path) };
@@ -356,7 +384,7 @@ async function resolveTrack(track) {
 
 /* ------------------------------------------- support / premium / rooms */
 const FREE_DOWNLOAD_LIMIT = 10;
-const PROTECTED_STORE_KEYS = new Set(['premium', 'support', 'downloads', 'moderation', 'room',
+const PROTECTED_STORE_KEYS = new Set(['accessRecord','premium', 'support', 'downloads', 'moderation', 'room',
   'discord', 'google', 'soundcloud', 'role', 'accounts', '__proto__', 'constructor', 'prototype']);
 
 let _hwid = null;
@@ -378,83 +406,52 @@ function currentAccountId() {
   return 'guest:' + computeHwid(); // без аккаунта подписка привязана только к HWID
 }
 
+const subscription = require('./premium');
 function isPremiumActive() {
-  const p = store.premium;
-  return !!(p && p.active && p.hwid === computeHwid() && p.accountId === currentAccountId());
+  return premiumStatus().active;
 }
 
 function premiumStatus() {
   const p = store.premium || { active: false, since: 0, accountId: '', hwid: '' };
-  return { active: isPremiumActive(), since: p.since || 0, accountId: p.accountId || '', boundToCurrent: !!p.accountId && p.accountId === currentAccountId(), hwidMatch: p.hwid === computeHwid() };
+  return { ...accessPolicy.effectivePremium({active:subscription.active(p,currentAccountId(),computeHwid()), expiresAt:p.expiresAt,plan:p.plan,since:p.since||0},access.row()), accountId: p.accountId || '', boundToCurrent: !!p.accountId && p.accountId === currentAccountId(), hwidMatch: p.hwid === computeHwid() };
 }
 
 function supportStatus() {
   const s = store.support || { total: 0, donor: false, history: [] };
-  return { total: s.total || 0, donor: !!s.donor, history: (s.history || []).slice(-10), premium: premiumStatus(), hwid: computeHwid(), accountId: currentAccountId() };
+  return { total: s.total || 0, donor: donorStatus(), history: (s.history || []).slice(-10), premium: premiumStatus(), hwid: computeHwid(), accountId: currentAccountId() };
 }
 
-/* Провайдер оплаты — CryptoBot (Crypto Pay, Telegram): инвойсы USDT без бизнеса и KYC.
-   Заполняет разработчик перед релизом: токен приложения из @CryptoBot (My Apps).
-   env BLISS_CRYPTOBOT_TOKEN перекрывает apiToken (для тестов). */
-const PAYMENT_PROVIDER = {
-  apiToken: process.env.BLISS_CRYPTOBOT_TOKEN || '__CRYPTOBOT_TOKEN__'
-};
+const { transact } = require('./crypto-pay');
+function paymentConfig() {
+  const gateway = require('./payment-endpoint.json').url;
+  if (gateway) return {gateway};
+  return app.isPackaged ? {} : {token:cfg('BLISS_CRYPTOBOT_TOKEN')};
+}
 
-function grantSupport(amount, wantPremiumFlag, via) {
+function grantSupport(amount, plan, via) {
+  if (plan !== 'donation') {
+    const current=premiumStatus();
+    const previous=current.active ? {...current,accountId:currentAccountId(),hwid:computeHwid()} : null;
+    store.premium = subscription.extend(previous,plan,currentAccountId(),computeHwid(),via);
+    saveStore();
+    return true;
+  }
   const amt = Math.round((Number(amount) || 0) * 100) / 100;
   store.support = store.support || { total: 0, donor: false, history: [] };
   store.support.total = Math.round(((store.support.total || 0) + amt) * 100) / 100;
   store.support.donor = store.support.total >= 5;
-  (store.support.history = store.support.history || []).push({ amount: amt, at: Date.now(), ref: via || 'payment', premium: !!wantPremiumFlag });
+  (store.support.history = store.support.history || []).push({ amount: amt, at: Date.now(), ref: via || 'payment', premium: false });
   store.support.history = store.support.history.slice(-50);
-  let premiumGranted = false;
-  if (wantPremiumFlag && amt >= 5) {
-    store.premium = { active: true, since: Date.now(), accountId: currentAccountId(), hwid: computeHwid(), via: via || 'payment' };
-    premiumGranted = true;
-  }
   saveStore();
-  return premiumGranted;
-}
-
-function paymentConfigured() {
-  return !!(PAYMENT_PROVIDER.apiToken && PAYMENT_PROVIDER.apiToken !== '__CRYPTOBOT_TOKEN__');
-}
-
-async function createCryptoBotInvoice({ code, amountDollars }) {
-  const res = await fetch('https://pay.crypt.bot/api/createInvoice', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Crypto-Pay-API-Token': PAYMENT_PROVIDER.apiToken },
-    body: JSON.stringify({
-      currency_type: 'crypto',
-      asset: 'USDT',
-      amount: Number(amountDollars).toFixed(2),
-      description: 'Wobbling Iggypops App — Bliss Premium / Donation',
-      payload: code,
-      allow_comments: false
-    })
-  });
-  const data = await res.json().catch(() => null);
-  const inv = data?.result || null;
-  return inv?.pay_url ? { url: inv.pay_url, id: String(inv.invoice_id || '') } : null;
-}
-
-async function findCryptoBotPaid(session) {
-  if (!session.invoiceId) return null;
-  const res = await fetch('https://pay.crypt.bot/api/getInvoices?invoice_ids=' + encodeURIComponent(session.invoiceId), {
-    headers: { 'Crypto-Pay-API-Token': PAYMENT_PROVIDER.apiToken }
-  });
-  if (!res.ok) return null;
-  const data = await res.json().catch(() => null);
-  const inv = (data?.result?.items || [])[0] || null;
-  if (inv && inv.status === 'paid') return { id: String(inv.invoice_id), total: Number(inv.amount) || 0 };
-  return null;
+  return false;
 }
 
 /* Оплата: инвойс CryptoBot открывается в Telegram, main опрашивает статус.
    Premium выдаётся только когда API вернёт paid по нашему invoice_id. */
-let paymentSession = null;
+let paymentSession = null, paymentGeneration = 0;
 
 function stopPaymentPolling() {
+  paymentGeneration++;
   if (!paymentSession) return;
   try { clearInterval(paymentSession.pollTimer); } catch {}
   try { clearTimeout(paymentSession.timeoutTimer); } catch {}
@@ -466,31 +463,45 @@ function stopPaymentServer() { stopPaymentPolling(); }
 async function pollPaymentOrder() {
   if (!paymentSession) return;
   const session = paymentSession;
-  session.polls++;
-  let found = null;
-  try { found = await findCryptoBotPaid(session); } catch {}
-  if (!paymentSession || paymentSession !== session) return;
-  if (found) {
-    const amt = found.total > 0 ? found.total : session.amount;
-    const granted = grantSupport(amt, session.premium, 'cryptobot-' + found.id);
+  if (session.checking) return;
+  session.checking = true;
+  let found;
+  try {
+    found = await transact({code:session.code,amount:session.amount,plan:session.plan,id:session.invoiceId},paymentConfig());
+  } catch { return; }
+  finally { session.checking = false; }
+  if (paymentSession !== session || currentAccountId() !== session.account) return;
+  if (found.paid) {
+    const granted = grantSupport(session.amount, session.plan, 'cryptobot-' + found.id);
     stopPaymentPolling();
     if (win && !win.isDestroyed()) win.webContents.send('support:activated', { ok: true, premium: granted });
   }
 }
 
-async function startPaymentFlow(amount, wantPremium) {
-  const amt = Math.round((Number(amount) || 0) * 100) / 100;
-  const premium = !!(wantPremium && amt >= 5);
-  if (!paymentConfigured()) {
-    return { ok: false, error: 'Оплата ещё не настроена разработчиком: CryptoBot не подключён к этой сборке (см. README_PAYMENTS.md)' };
-  }
+async function startPaymentFlow(amount, plan) {
+  access.guard();
+  const donation = plan === 'donation';
+  if (!donation && !Object.hasOwn(subscription.plans,plan))
+    return {ok:false,error:'Выбери тариф Premium'};
+  if (!donation && isPremiumActive() && premiumStatus().expiresAt === undefined)
+    return {ok:false,error:'Бессрочный Premium уже активен'};
+  const amt = donation ? Number(amount) : subscription.plans[plan].price;
+  if (donation && (amt > 10000 || amt !== Number(amt.toFixed(2))))
+    return {ok:false,error:'Проверь сумму в USDT'};
+  if (!Number.isFinite(amt) || amt <= 0) return {ok:false,error:'Проверь сумму в USDT'};
+  const config = paymentConfig();
+  if (!config.gateway && !config.token) return {ok:false,error:'CryptoBot временно недоступен в этой сборке'};
   stopPaymentPolling();
   const code = crypto.randomBytes(16).toString('hex');
-  const invoice = await createCryptoBotInvoice({ code, amountDollars: amt }).catch(() => null);
+  const generation = paymentGeneration;
+  const account = currentAccountId();
+  const invoice = await transact({code,amount:amt,plan},config).catch(() => null);
+  if (generation !== paymentGeneration || account !== currentAccountId())
+    return {ok:false,error:'Платёж отменён'};
   if (!invoice?.url) {
     return { ok: false, error: 'CryptoBot не создал счёт оплаты' };
   }
-  paymentSession = { code, amount: amt, premium, invoiceId: invoice.id, polls: 0, pollTimer: null, timeoutTimer: null };
+  paymentSession = { code, amount: amt, plan, invoiceId: invoice.id, account, checking:false, pollTimer: null, timeoutTimer: null };
   paymentSession.pollTimer = setInterval(() => { pollPaymentOrder().catch(() => {}); }, 2500);
   paymentSession.timeoutTimer = setTimeout(() => {
     stopPaymentPolling();
@@ -499,13 +510,19 @@ async function startPaymentFlow(amount, wantPremium) {
   return { ok: true, url: invoice.url };
 }
 
-/* ИИ-проверка лирики/таймингов: локальная модель (OpenAI-совместимый API) с откатом на эвристики */
-const LOCAL_AI_URL = 'http://127.0.0.1:8888/v1/chat/completions';
-const LOCAL_AI_MODEL = 'unsloth/gpt-oss-20b-GGUF:UD-Q4_K_XL';
-// Ключ локального AI: env при локальном запуске, плейсхолдер заменяется GitHub Secret при сборке релиза.
-// Без настроенного ключа шлём 'not-needed' (серверы без авторизации).
-const LOCAL_AI_API_KEY = process.env.BLISS_LOCAL_AI_KEY || '__LOCAL_AI_KEY__';
-const localAiAuthKey = () => (LOCAL_AI_API_KEY && LOCAL_AI_API_KEY !== '__LOCAL_AI_KEY__') ? LOCAL_AI_API_KEY : 'not-needed';
+/* ИИ-проверка лирики/таймингов: облачная модель (OpenAI-совместимый chat API Groq) с откатом на эвристики.
+   Раньше тут был локальный LM Studio на 127.0.0.1:8888 — у пользователей такого сервера нет,
+   и проверка всегда падала в heuristic. Модель 'whisper' на chat/completions не работает
+   (404 model_not_found: это STT-модель, а не чат), актуальные chat-модели — GET /v1/models.
+   BLISS_LOCAL_AI_URL / BLISS_LOCAL_AI_MODEL позволяют переопределить адрес и модели без пересборки. */
+const {SYSTEM, MODELS, SERVICES_URL, REDIRECT, AUTH_PORT, TOKEN_URL} = require('./service-contract');
+const serviceFile = path.join(__dirname,'services.json');
+const releaseServices = !app.isPackaged ? null : fs.existsSync(serviceFile)
+  ? JSON.parse(fs.readFileSync(serviceFile,'utf8')) : {clients:{},lyrics:false};
+const LOCAL_AI_URL = releaseServices ? SERVICES_URL+'/lyrics' :
+  (process.env.BLISS_LOCAL_AI_URL || 'https://api.groq.com/openai/v1/chat/completions').trim();
+const LOCAL_AI_MODELS = !releaseServices && process.env.BLISS_LOCAL_AI_MODEL ?
+  process.env.BLISS_LOCAL_AI_MODEL.split(',').map(s=>s.trim()).filter(Boolean) : MODELS;
 const LOCAL_AI_TIMEOUT_MS = 60000;
 
 function parseJsonLoose(text) {
@@ -520,46 +537,83 @@ function parseJsonLoose(text) {
 async function aiCheckViaLocalModel(track, synced, durationSec) {
   const lines = Array.isArray(synced) ? synced : [];
   if (!lines.length) return null;
+  if (!LOCAL_AI_MODELS.length) throw new Error('не задана модель ИИ (BLISS_LOCAL_AI_MODEL)');
   const dur = Number(durationSec) || 0;
   const listing = lines.map((l, i) => `${i + 1}. [${(Number(l?.t) || 0).toFixed(2)}s] ${String(l?.text || '')}`).join('\n');
-  const system = 'Ты проверяешь синхронизированные тексты песен. Отвечай только JSON: {"score":0-100,"verdict":"ok|warn|fail","confidence":0.0-1.0,"issues":["..."]}. Ищи реальные проблемы: пропущенные или дублирующиеся строки; странные паузы или наложения таймингов (две строки на одной секунде, слишком большой разрыв там, где должен быть вокал); лишние строки, мусор и метаданные с Genius, не относящиеся к тексту песни; тайминги вне длительности трека и немонотонность. Issues пиши по-русски, конкретно, со ссылкой на номер строки и секунду. Если проблем нет — score 95-100, verdict ok, issues []. Никакого текста вне JSON.';
+  const system = SYSTEM;
   const user = `Трек: ${track?.artist || 'неизвестен'} — ${track?.title || 'неизвестен'}\nДлительность трека: ${dur ? dur.toFixed(1) + 's' : 'неизвестна'}\nСтроки (номер, тайминг, текст):\n${listing}`;
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), LOCAL_AI_TIMEOUT_MS);
-  let res;
-  try {
-    res = await fetch(LOCAL_AI_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + localAiAuthKey() },
-      body: JSON.stringify({
-        model: LOCAL_AI_MODEL,
-        messages: [
-          { role: 'system', content: system },
-          { role: 'user', content: user }
-        ],
-        temperature: 0.2,
-        max_tokens: 700
-      }),
-      signal: ctrl.signal
-    });
-  } finally { clearTimeout(timer); }
-  if (!res.ok) return null;
-  const data = await res.json().catch(() => null);
-  const content = data?.choices?.[0]?.message?.content || '';
-  const parsed = parseJsonLoose(content);
-  if (!parsed || typeof parsed.score !== 'number' || !Number.isFinite(parsed.score)) return null;
-  const score = Math.max(0, Math.min(100, Math.round(parsed.score)));
-  const verdict = ['ok', 'warn', 'fail'].includes(parsed.verdict) ? parsed.verdict : (score >= 80 ? 'ok' : score >= 50 ? 'warn' : 'fail');
-  const confidence = Math.max(0, Math.min(1, Number(parsed.confidence) || 0.75));
-  const issues = Array.isArray(parsed.issues) ? parsed.issues.map(x => String(x)).filter(Boolean).slice(0, 8) : [];
-  return { score, verdict, confidence, issues, lines: lines.length, checkedAt: Date.now(), source: 'local-model' };
+  const isGroq = !!releaseServices || new URL(LOCAL_AI_URL).origin === 'https://api.groq.com';
+  const aiKey = releaseServices ? null : cfg('BLISS_LOCAL_AI_KEY');
+  if (isGroq && !(releaseServices?.lyrics || aiKey)) throw Error('ИИ-сервис не настроен');
+  let lastError = 'ИИ-сервер недоступен';
+  for (const model of LOCAL_AI_MODELS) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), LOCAL_AI_TIMEOUT_MS);
+    let res;
+    try {
+      res = await fetch(LOCAL_AI_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(aiKey ? {Authorization: 'Bearer '+aiKey} : {}) },
+        redirect: 'error',
+        body: JSON.stringify(releaseServices ? {model,user} : {
+          model,
+          messages: [
+            { role: 'system', content: system },
+            { role: 'user', content: user }
+          ],
+          temperature: 0.2,
+          // gpt-oss — reasoning-модель: при max_tokens 700 рассуждения съедали весь бюджет,
+          // content приходил оборванным (finish_reason=length) и JSON не парсился.
+          max_tokens: 2048,
+          ...(isGroq ? { response_format: { type: 'json_object' } } : {})
+        }),
+        signal: ctrl.signal
+      });
+    } catch (e) {
+      clearTimeout(timer);
+      lastError = e?.name === 'AbortError' ? `${model}: тайм-аут ИИ-сервера` : `${model}: ${e?.message || e}`;
+      console.warn('[ai-check]', lastError);
+      if (e?.name === 'AbortError') break; // следующая модель тем же путём вряд ли уложится в тайм-аут
+      continue;
+    }
+    clearTimeout(timer);
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      let apiMsg = body;
+      try { apiMsg = JSON.parse(body)?.error?.message || body; } catch {}
+      lastError = `${model}: HTTP ${res.status} ${String(apiMsg).trim().slice(0, 200)}`;
+      console.warn('[ai-check]', lastError);
+      continue;
+    }
+    const data = await res.json().catch(() => null);
+    const content = data?.choices?.[0]?.message?.content || '';
+    const parsed = parseJsonLoose(content);
+    if (!parsed || typeof parsed.score !== 'number' || !Number.isFinite(parsed.score)) {
+      lastError = `${model}: модель вернула ответ без JSON (finish=${data?.choices?.[0]?.finish_reason || '?'})`;
+      console.warn('[ai-check]', lastError);
+      continue;
+    }
+    const score = Math.max(0, Math.min(100, Math.round(parsed.score)));
+    const verdict = ['ok', 'warn', 'fail'].includes(parsed.verdict) ? parsed.verdict : (score >= 80 ? 'ok' : score >= 50 ? 'warn' : 'fail');
+    const confidence = Math.max(0, Math.min(1, Number(parsed.confidence) || 0.75));
+    const issues = Array.isArray(parsed.issues) ? parsed.issues.map(x => String(x)).filter(Boolean).slice(0, 8) : [];
+    const suggestions = Array.isArray(parsed.suggestions) ? parsed.suggestions.map(x => String(x)).filter(Boolean).slice(0, 8) : [];
+    return { score, verdict, confidence, issues, suggestions, lines: lines.length, checkedAt: Date.now(), source: 'local-model', model };
+  }
+  throw new Error(lastError);
 }
 
 async function aiCheckLyrics(track, synced, durationSec) {
   try {
     const modelResult = await aiCheckViaLocalModel(track, synced, durationSec);
     if (modelResult) return modelResult;
-  } catch {}
+  } catch (e) {
+    // Не молчим: раньше любая ошибка (404 модели, 401 ключа, оборванный JSON) превращалась
+    // в «эвристика (сервер недоступен)» без причины ни в UI, ни в логах main-процесса.
+    const aiError = String(e?.message || e).slice(0, 300);
+    console.warn('[ai-check] ИИ недоступен, откат на эвристику:', aiError);
+    return { ...heuristicAiCheckLyrics(track, synced, durationSec), aiError };
+  }
   return heuristicAiCheckLyrics(track, synced, durationSec);
 }
 
@@ -617,6 +671,7 @@ function closeRoom() {
 app.on('before-quit', closeRoom);
 
 async function startRoom(host, input) {
+  access.guard();
   if (liveRoom) throw Error('Сначала покиньте текущую комнату');
   if (!(host ? allowCreate() : allowJoin())) throw Error(limited);
   const url = store.settings?.roomServerUrl?.trim();
@@ -772,11 +827,7 @@ async function installYtdlp(send) {
 /* ------------------------------------------------------------------- ipc */
 /* --------------------------------------------------------------- accounts
    Вход в Bliss через Discord + подключение YouTube (Google) и SoundCloud.
-   Ключи приложений зашиты в сборку закодированными (src/internal/registry.js,
-   читаются только в главном процессе); непустые строки в .env (корень проекта
-   или userData) их перекрывают — для локальной отладки.
-   Токены живут только в сторе главного процесса: рендерер их
-   не получает (см. publicStore). */
+   В упакованном клиенте хранятся только публичные идентификаторы OAuth. */
 
 function loadEnvFile(p) {
   try {
@@ -789,38 +840,52 @@ function loadEnvFile(p) {
     return out;
   } catch { return {}; }
 }
-const ENV = Object.assign({}, loadEnvFile(path.join(ROOT, '.env')), loadEnvFile(path.join(USER, '.env')));
-const EMBEDDED = require('./internal/registry');
-const cfg = k => (process.env[k] || ENV[k] || EMBEDDED[k] || '').trim() || null;
-
-const REDIRECT = {
-  discord: 'http://localhost:4820/callback',
-  google: 'http://localhost:4821/callback',
-  soundcloud: 'http://localhost:4822/callback'
-};
-const AUTH_PORT = { discord: 4820, google: 4821, soundcloud: 4822 };
-const TOKEN_URL = {
-  discord: 'https://discord.com/api/oauth2/token',
-  google: 'https://oauth2.googleapis.com/token',
-  soundcloud: 'https://api-auth.soundcloud.com/oauth2/token'
-};
+const ENV = app.isPackaged ? {} : Object.assign({}, loadEnvFile(path.join(ROOT, '.env')), loadEnvFile(path.join(USER, '.env')));
+const cfg = k => app.isPackaged ? null : (process.env[k] || ENV[k] || '').trim() || null;
 const authKeys = svc => ({
-  id: cfg(({ discord: 'DISCORD_CLIENT_ID', google: 'GOOGLE_CLIENT_ID', soundcloud: 'SOUNDCLOUD_CLIENT_ID' })[svc]),
-  secret: cfg(({ discord: 'DISCORD_CLIENT_SECRET', google: 'GOOGLE_CLIENT_SECRET', soundcloud: 'SOUNDCLOUD_CLIENT_SECRET' })[svc])
+  id: releaseServices ? releaseServices.clients[svc] : cfg(svc.toUpperCase()+'_CLIENT_ID'),
+  secret: cfg(svc.toUpperCase()+'_CLIENT_SECRET')
 });
-const hasKeys = svc => { const k = authKeys(svc); return !!(k.id && k.secret); };
+const hasKeys = svc => { const k = authKeys(svc); return !!(k.id && (releaseServices || k.secret)); };
+function exchangeToken(svc, params) {
+  if (!releaseServices) return postForm(TOKEN_URL[svc],params);
+  const {grant_type,code,refresh_token}=params;
+  const fields=grant_type==='authorization_code' ? {code} : {refresh_token};
+  return postForm(SERVICES_URL+'/token/'+svc,{grant_type,...fields});
+}
 const noKeysMsg = svc => ({
-  discord: 'Ключи Discord не внедрены в сборку',
-  google: 'Ключи Google не внедрены в сборку',
-  soundcloud: 'Ключи SoundCloud не внедрены в сборку'
+  discord: 'Ключи Discord не настроены',
+  google: 'Ключи Google не настроены',
+  soundcloud: 'Ключи SoundCloud не настроены'
 })[svc];
 
 const pubSession = s => (s ? { user: s.user || null, expires: s.expires || 0 } : null);
 const admins = require('./admins.json');
 const { roleFor } = require('./roles');
+const accessPolicy = require('./access-policy');
+const access = require('./access-client').createClient(store,accessToken,saveStore,accessChanged);
+const donorStatus = () => access.row().donor ?? !!(store.support?.donor || Number(store.support?.total)>=5);
+function currentRole() {
+  if (access.banned()) return 'user';
+  const allowed=access.delegated() ? [...admins,store.discord.user.id] : admins;
+  if (roleFor(store,allowed)==='admin') return 'admin';
+  return donorStatus() ? 'donor' : 'user';
+}
+let showingBan=false;
+function accessChanged() {
+  if (!win || win.isDestroyed()) return;
+  const blocked=access.banned();
+  if (blocked!==showingBan) {
+    showingBan=blocked;
+    if (blocked) { closeRoom(); stopPaymentPolling(); }
+    win.loadURL('bliss://app/renderer/'+(blocked?'blocked':'index')+'.html').catch(()=>{});
+  } else win.webContents.send('access:changed');
+}
+
 
 async function requireAdmin() {
-  if (roleFor(store, admins) !== 'admin') throw new Error('Требуются права администратора');
+  if (access.configured) await access.refresh();
+  if (currentRole() !== 'admin') throw new Error('Требуются права администратора');
   const { discord, google } = store;
   const token = await accessToken('discord');
   const response = await fetch('https://discord.com/api/users/@me', {
@@ -828,15 +893,20 @@ async function requireAdmin() {
   });
   if (!response.ok || (await response.json()).id !== discord.user.id)
     throw new Error('Не удалось подтвердить Discord');
-  await gApi('/youtube/v3/channels', { part: 'id', mine: 'true', maxResults: '1' });
-  if (discord !== store.discord || google !== store.google || roleFor(store, admins) !== 'admin')
+  const yt = await gApi('/youtube/v3/channels', { part: 'id', mine: 'true', maxResults: '1' });
+  if (!yt.items?.[0]?.id) throw Error('Подключите канал YouTube');
+  if (discord !== store.discord || google !== store.google || currentRole() !== 'admin')
     throw new Error('Аккаунт изменился');
 }
 
 function publicStore() {
-  const { discord, google, soundcloud, moderation, ...rest } = store;
+  const { discord, google, soundcloud, moderation, accessRecord, ...rest } = store;
   return Object.assign(rest, {
-    role: roleFor(store, admins),
+    premium: premiumStatus(), premiumPlans: subscription.plans,
+    role: currentRole(),
+    support:{...store.support,donor:donorStatus()},
+    accessConfigured:access.configured, accessOwner:admins.includes(discord?.user?.id),
+    restriction:access.banned()?{banUntil:access.row().banUntil, reason:access.row().reason}:null,
     accounts: { discord: pubSession(discord), google: pubSession(google), soundcloud: pubSession(soundcloud) },
     hasKeys: { discord: hasKeys('discord'), google: hasKeys('google'), soundcloud: hasKeys('soundcloud') }
   });
@@ -870,7 +940,7 @@ let authBusy = false;
 async function loginService(svc) {
   if (authBusy) throw new Error('Окно авторизации уже открыто');
   const k = authKeys(svc);
-  if (!k.id || !k.secret) throw new Error(noKeysMsg(svc));
+  if (!hasKeys(svc)) throw new Error(noKeysMsg(svc));
   authBusy = true;
   try {
     const st = crypto.randomBytes(16).toString('hex');
@@ -881,34 +951,34 @@ async function loginService(svc) {
     });
     if (got !== st) throw new Error('Защитный код не совпал — попробуй ещё раз');
 
-    const tok = await postForm(TOKEN_URL[svc], {
+    const tok = await exchangeToken(svc, {
       client_id: k.id, client_secret: k.secret,
       grant_type: 'authorization_code', code, redirect_uri: REDIRECT[svc]
     });
-    const access = tok.access_token;
     const session = {
-      access,
+      access: tok.access_token,
       refresh: tok.refresh_token || null,
       expires: Date.now() + (Number(tok.expires_in) || 3600) * 1000
     };
 
     if (svc === 'discord') {
-      const r = await fetch('https://discord.com/api/users/@me', { headers: { Authorization: `Bearer ${access}` } });
+      const r = await fetch('https://discord.com/api/users/@me', { headers: { Authorization: `Bearer ${session.access}` } });
       if (!r.ok) throw new Error(`Discord не отдал профиль (HTTP ${r.status})`);
       const u = await r.json();
       session.user = { id: u.id, name: u.global_name || u.username || 'User', login: u.username || '', avatar: discordAvatar(u) };
     } else if (svc === 'google') {
-      const r = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', { headers: { Authorization: `Bearer ${access}` } });
+      const r = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', { headers: { Authorization: `Bearer ${session.access}` } });
       const u = r.ok ? await r.json() : {};
       session.user = { id: u.sub || '', name: u.name || u.email || 'Google', login: u.email || '', avatar: u.picture || '' };
     } else {
-      const r = await fetch('https://api.soundcloud.com/me', { headers: { Authorization: `OAuth ${access}` } });
+      const r = await fetch('https://api.soundcloud.com/me', { headers: { Authorization: `OAuth ${session.access}` } });
       if (!r.ok) throw new Error(`SoundCloud не отдал профиль (HTTP ${r.status})`);
       const u = await r.json();
       session.user = { id: String(u.id || ''), name: u.username || 'SoundCloud', login: u.username || '', avatar: u.avatar_url || (u.avatar_url_template || '').replace('{size}', '200') || '' };
     }
 
     store[svc] = session;
+    if (svc==='discord') await access.refresh().catch(()=>{});
     if (svc === 'discord') store.account = { seen: true, via: 'discord' }; // вход в приложение
     saveStore();
     return { user: session.user };
@@ -923,11 +993,11 @@ async function accessToken(svc) {
   if (Date.now() < (s.expires || 0) - 60000) return s.access;
   if (!s.refresh) throw new Error('Сессия истекла — подключи аккаунт заново');
   const k = authKeys(svc);
-  if (!k.id || !k.secret) throw new Error(noKeysMsg(svc));
+  if (!hasKeys(svc)) throw new Error(noKeysMsg(svc));
   const params = { client_id: k.id, client_secret: k.secret, grant_type: 'refresh_token', refresh_token: s.refresh };
   if (svc !== 'google') params.redirect_uri = REDIRECT[svc];
   try {
-    const tok = await postForm(TOKEN_URL[svc], params);
+    const tok = await exchangeToken(svc, params);
     s.access = tok.access_token;
     if (tok.refresh_token) s.refresh = tok.refresh_token;
     s.expires = Date.now() + (Number(tok.expires_in) || 3600) * 1000;
@@ -940,6 +1010,7 @@ async function accessToken(svc) {
 
 function logoutService(svc) {
   store[svc] = null;
+  if (svc==='discord') accessChanged();
   const remoteKey = svc === 'google' ? 'yt' : svc === 'soundcloud' ? 'sc' : null;
   if (remoteKey && store.remote) {
     const ids = new Set((store.remote[remoteKey]?.playlists || []).map(p => p.id));
@@ -1099,6 +1170,14 @@ function setupIpc() {
     else if (act === 'close') win.close();
   });
   ipcMain.handle('store:get', () => publicStore());
+  ipcMain.handle('access:manage', async (event,input) => {
+    if (event.sender!==win?.webContents || event.senderFrame!==win.webContents.mainFrame ||
+        !accessPolicy.validId(input?.target) || input.action==='self') throw Error('Проверьте Discord ID');
+    if (!access.configured) throw Error('Сервер прав не подключён к сборке');
+    await requireAdmin();
+    const {target,action,minutes,reason}=input;
+    return access.request({target,action,minutes,reason});
+  });
   ipcMain.handle('store:set', (e, key, value) => {
     if (typeof key !== 'string' || PROTECTED_STORE_KEYS.has(key)) return false;
     store[key] = value; saveStore(); return true;
@@ -1133,7 +1212,10 @@ function setupIpc() {
     store.localOnly = !!localOnly;
     store.installed = true;
     clearTimeout(saveTimer);
-    await fsp.writeFile(STORE_FILE, JSON.stringify({...store, room:null}));
+    const revision = ++storeRevision;
+    storeWrites = storeWrites.then(() => fsp.writeFile(STORE_FILE, snapshotStore()));
+    await storeWrites;
+    savedRevision = revision;
     // Only explicit confirmation lets the launcher commit the staged application.
     if (setupMode) app.exit(42);
   });
@@ -1335,6 +1417,7 @@ function setupIpc() {
     return true;
   });
   ipcMain.handle('cache:download', async (e, track) => {
+    access.guard();
     if (!track || !track.id) return { ok: false, error: 'Трек не выбран' };
     if (track.source === 'local') return { ok: false, error: 'Локальный файл уже на диске' };
     store.downloads = Array.isArray(store.downloads) ? store.downloads : [];
@@ -1352,7 +1435,7 @@ function setupIpc() {
     }
   });
   ipcMain.handle('support:status', () => supportStatus());
-    ipcMain.handle('support:pay-start', (e, amount, wantPremium) => startPaymentFlow(amount, wantPremium));
+    ipcMain.handle('support:pay-start', (e, amount, plan) => startPaymentFlow(amount, plan));
   ipcMain.handle('support:pay-cancel', () => { stopPaymentServer(); return true; });
   ipcMain.handle('lyrics:ai-check', async (e, track, synced, durationSec) => aiCheckLyrics(track, synced, durationSec));
   ipcMain.handle('lyrics:report', async (e, track, kind, comment, synced, durationSec) => {
@@ -1418,7 +1501,7 @@ function setupIpc() {
   });
   ipcMain.handle('ytdlp:update', async () => { try { return (await runYtdlp(['-U'], { timeout: 120000 })).trim().split('\n').pop(); } catch (e) { return e.message; } });
   ipcMain.handle('ytdlp:version', async () => { try { return (await runYtdlp(['--version'])).trim(); } catch { return null; } });
-  ipcMain.handle('open:external', (e, url) => { if (/^https?:\/\//.test(url)) shell.openExternal(url); });
+  ipcMain.handle('open:external', (e, url) => { if (/^https?:\/\//.test(url)) return shell.openExternal(url); });
   ipcMain.handle('open:folder', (e, dir) => shell.openPath(dir));
 }
 
@@ -1507,7 +1590,15 @@ function createWindow() {
   win.on('maximize', () => win.webContents.send('win:state', 'max'));
   win.on('unmaximize', () => win.webContents.send('win:state', 'normal'));
   win.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:/.test(url)) shell.openExternal(url); return { action: 'deny' }; });
-  win.loadURL('bliss://app/renderer/index.html');
+  showingBan=access.banned();
+  win.loadURL('bliss://app/renderer/'+(showingBan?'blocked':'index')+'.html');
+  const checkAccess=async()=>{
+    await access.refresh().catch(()=>{});
+    if (showingBan!==access.banned()) accessChanged();
+  };
+  checkAccess();
+  const refreshTimer=setInterval(checkAccess,30000);
+  win.once('closed',()=>clearInterval(refreshTimer));
   win.webContents.on('did-fail-load', (event, errorCode, errorDescription, validatedURL) => {
     console.error('Bliss: page load failed', errorCode, errorDescription, validatedURL);
   });
