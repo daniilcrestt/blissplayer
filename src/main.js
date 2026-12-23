@@ -494,6 +494,10 @@ async function startPaymentFlow(amount, wantPremium) {
 /* ИИ-проверка лирики/таймингов: локальная модель (OpenAI-совместимый API) с откатом на эвристики */
 const LOCAL_AI_URL = 'http://127.0.0.1:8888/v1/chat/completions';
 const LOCAL_AI_MODEL = 'unsloth/gpt-oss-20b-GGUF:UD-Q4_K_XL';
+// Ключ локального AI: env при локальном запуске, плейсхолдер заменяется GitHub Secret при сборке релиза.
+// Без настроенного ключа шлём 'not-needed' (серверы без авторизации).
+const LOCAL_AI_API_KEY = process.env.BLISS_LOCAL_AI_KEY || '__LOCAL_AI_KEY__';
+const localAiAuthKey = () => (LOCAL_AI_API_KEY && LOCAL_AI_API_KEY !== '__LOCAL_AI_KEY__') ? LOCAL_AI_API_KEY : 'not-needed';
 const LOCAL_AI_TIMEOUT_MS = 60000;
 
 function parseJsonLoose(text) {
@@ -518,7 +522,7 @@ async function aiCheckViaLocalModel(track, synced, durationSec) {
   try {
     res = await fetch(LOCAL_AI_URL, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer not-needed' },
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + localAiAuthKey() },
       body: JSON.stringify({
         model: LOCAL_AI_MODEL,
         messages: [

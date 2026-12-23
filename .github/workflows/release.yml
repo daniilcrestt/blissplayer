@@ -34,6 +34,19 @@ jobs:
           } else {
             Write-Host 'CRYPTOPAY_TOKEN secret not set - payments stay disabled in this build'
           }
+      - name: Inject local AI key from secrets (not committed to git)
+        shell: pwsh
+        env:
+          LOCAL_AI_KEY: ${{ secrets.BLISS_LOCAL_AI_KEY }}
+        run: |
+          if ($env:LOCAL_AI_KEY) {
+            $content = Get-Content 'src/main.js' -Raw -Encoding UTF8
+            $content = $content.Replace('__LOCAL_AI_KEY__', $env:LOCAL_AI_KEY)
+            Set-Content 'src/main.js' -Value $content -Encoding UTF8 -NoNewline
+            Write-Host 'Local AI key injected'
+          } else {
+            Write-Host 'BLISS_LOCAL_AI_KEY secret not set - local AI checks use not-needed auth'
+          }
       - name: Build & publish release
         run: npx electron-builder --win --publish always
         env:
