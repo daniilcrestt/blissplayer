@@ -1349,6 +1349,74 @@ function openSupportModal() {
   };
 }
 
+function openPremiumModal() {
+  const m = $('#modal');
+  const active = isPremium();
+  const plans = [
+    { amt: 5, name: 'Старт', desc: 'Premium навсегда' },
+    { amt: 10, name: 'Оптимальный', desc: 'Premium + поддержка проекта', hot: true },
+    { amt: 25, name: 'Максимум', desc: 'Premium + щедрая поддержка' }
+  ];
+  const feats = [
+    ['download', 'Без лимита скачиваний', 'Для офлайна. На Free — до 10 треков'],
+    ['vol', 'Качество до максимума источника', 'На Free звук ограничен 128 кбит/с'],
+    ['users', 'Комнаты совместного прослушивания', 'Слушайте музыку вместе в реальном времени'],
+    ['heart', 'Значок донатера в профиле', 'Бонусом от любой суммы от $5']
+  ];
+  m.innerHTML = `<div class="modal-box premium-box">
+    <button class="icon-btn sm prem-x" id="prem-close" title="Закрыть">${icon('x')}</button>
+    <div class="prem-hero">
+      <div class="prem-crown">${icon('crown')}</div>
+      <h3>Bliss Premium</h3>
+      <p>Один платёж — навсегда. Без подписки и продлений.${active ? '<br><span class="donor-badge">★ Premium активна</span>' : ''}</p>
+    </div>
+    <div class="prem-feats">${feats.map(f => `<div class="prem-feat">${icon(f[0])}<div><b>${f[1]}</b><small>${f[2]}</small></div></div>`).join('')}</div>
+    ${active ? `<div class="prem-active-note">Premium уже активна на этом аккаунте и устройстве — все возможности выше у тебя есть.</div>
+    <div style="display:flex;justify-content:flex-end;padding-top:16px"><button class="btn btn-white sm" id="prem-ok">Понятно</button></div>` : `
+    <div class="prem-plans" id="prem-plans">${plans.map(p => `<button class="prem-plan ${p.amt === 10 ? 'active' : ''}" data-amt="${p.amt}">${p.hot ? '<span class="prem-hot">Выбор пользователей</span>' : ''}<b>$${p.amt}</b><span>${p.name}</span><small>${p.desc}</small></button>`).join('')}</div>
+    <div class="prem-custom">
+      <input id="prem-amount" type="number" min="5" max="10000" step="1" value="10" class="set-input">
+      <span style="color:var(--dim)">USD · своя сумма, минимум $5</span>
+    </div>
+    <div class="room-note">Оплата — криптой через CryptoBot (Telegram): счёт в USDT открывается в боте, оплатить можно из Telegram-кошелька из любой страны. Premium активируется автоматически после подтверждения оплаты и привязывается к аккаунту и этому устройству.</div>
+    <div class="prem-acts">
+      <button class="prem-donate-link" id="prem-to-donate">Я хочу просто пожертвовать</button>
+      <button class="btn prem-go" id="prem-go">${icon('crown')}<span>Оформить Premium за $10</span></button>
+    </div>`}
+  </div>`;
+  m.hidden = false;
+  const cancelPay = () => { bliss.support.payCancel().catch(() => {}); closeModal(); };
+  $('#prem-close').onclick = cancelPay;
+  if (active) { $('#prem-ok').onclick = closeModal; return; }
+  const inp = $('#prem-amount', m), go = $('#prem-go', m), goLabel = go.querySelector('span');
+  const syncPlans = () => {
+    const amt = Number(inp.value);
+    $$('#prem-plans .prem-plan', m).forEach(p => p.classList.toggle('active', Number(p.dataset.amt) === amt));
+    goLabel.textContent = amt > 0 ? `Оформить Premium за $${amt}` : 'Оформить Premium';
+  };
+  $$('#prem-plans .prem-plan', m).forEach(p => p.onclick = () => { inp.value = p.dataset.amt; syncPlans(); });
+  inp.oninput = syncPlans;
+  syncPlans();
+  $('#prem-to-donate', m).onclick = openSupportModal;
+  go.onclick = async () => {
+    const amt = Number(inp.value);
+    if (!(amt >= 5)) { toast('Premium оформляется от $5'); return; }
+    go.disabled = true;
+    goLabel.textContent = 'Открываю оплату…';
+    try {
+      const started = await bliss.support.payStart(amt, true);
+      if (!started?.ok || !started.url) throw new Error(started?.error || 'Не удалось создать платёж');
+      bliss.openExternal(started.url);
+      goLabel.textContent = 'Ожидаем оплату…';
+      toast('Оплата открыта в браузере. После оплаты Premium активируется автоматически — окно можно закрыть, локальный сервер сам выключится', 4500);
+    } catch (e) {
+      go.disabled = false;
+      syncPlans();
+      toast(ipcErr(e), 4000);
+    }
+  };
+}
+
 function openAiLyricsModal(res, track) {
   const m = $('#modal');
   const issues = (res.issues || []).length
@@ -2763,13 +2831,13 @@ function renderSettings(root) {
   refreshSupportInfo();
 
   $('#set-support-open')?.addEventListener('click', openSupportModal);
-  $('#set-premium-open')?.addEventListener('click', openSupportModal);
+  $('#set-premium-open')?.addEventListener('click', openPremiumModal);
 
   $$('#set-quality button').forEach(btn => btn.addEventListener('click', () => {
     const q = btn.dataset.q;
     if (!isPremium() && q !== '128') {
       toast('Высокое качество доступно в Premium');
-      openSupportModal();
+      openPremiumModal();
       return;
     }
     s.audioQuality = q;
@@ -3294,7 +3362,7 @@ function openTrackMenu(track, anchor, opts = {}) {
           if (state.route === 'settings') renderView();
         } else if (res?.limit) {
           toast(res.error, 4500);
-          openSupportModal();
+          openPremiumModal();
         } else {
           toast(res?.error || 'Не удалось скачать трек', 3500);
         }
