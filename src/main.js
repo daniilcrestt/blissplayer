@@ -34,7 +34,7 @@ const DEFAULT_STORE = {
   history: [],
   playlists: [],
   localFiles: [],
-  settings: { volume: 0.8, eq: { enabled: false, preset: 'flat', gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }, sources: { yt: true, sc: true }, lyricsOpen: true, autoWave: true, ytWebview: true, pulseMode: 0, audioQuality: 'max', roomServerUrl: '' },
+  settings: { volume: 0.8, eq: { enabled: false, preset: 'flat', gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }, sources: { yt: true, sc: true }, lyricsOpen: true, autoWave: true, ytWebview: true, pulseMode: 0, audioQuality: 'max', roomServerUrl: '', paymentWorkerUrl: '' },
   // Аккаунты: токены хранятся только здесь, рендерер их не видит (см. publicStore)
   account: { seen: false, via: '' },   // вход в приложение: 'discord' | 'guest'
   discord: null,                       // { access, refresh, expires, user }
@@ -47,6 +47,7 @@ const DEFAULT_STORE = {
   premium: { active: false, since: 0, accountId: '', hwid: '' }, // подписка, привязка к аккаунту+HWID
   downloads: [],                        // явные скачивания для офлайна (id треков)
   moderation: [],                       // очередь ИИ-проверенных жалоб на лирику/тайминги
+  pendingActivations: [],               // коды активации после оплаты (worker/deep-link)
   room: null                            // активная комната совместного прослушивания
 };
 let store = loadStore();
@@ -349,7 +350,7 @@ async function resolveTrack(track) {
 
 /* ------------------------------------------- support / premium / rooms */
 const FREE_DOWNLOAD_LIMIT = 10;
-const PROTECTED_STORE_KEYS = new Set(['premium', 'support', 'downloads', 'moderation', 'room']);
+const PROTECTED_STORE_KEYS = new Set(['premium', 'support', 'downloads', 'moderation', 'room', 'pendingActivations']);
 
 let _hwid = null;
 function computeHwid() {
@@ -389,6 +390,114 @@ function supportStatus() {
 // создать платёж на сервере, верифицировать вебхук с подписью — и только потом выдавать entitlement.
 async function processPayment(amount) {
   return { ok: true, ref: 'local_' + Date.now().toString(36) };
+}
+
+/* Реальная оплата: провайдер (Merchant of Record: Lemon Squeezy/Paddle) + платёжный worker
+   (server/payment-worker.js). Ключи провайдера живут только на воркере, приложение ходит
+   к нему по публичному URL из настроек (settings.paymentWorkerUrl). */
+function paymentWorkerUrl() {
+  return String(store.settings?.paymentWorkerUrl || '').trim().replace(/\/+$/, '');
+}
+
+function grantSupport(amount, wantPremiumFlag, via) {
+  const amt = Math.round((Number(amount) || 0) * 100) / 100;
+  store.support = store.support || { total: 0, donor: false, history: [] };
+  store.support.total = Math.round(((store.support.total || 0) + amt) * 100) / 100;
+  store.support.donor = store.support.total >= 5;
+  (store.support.history = store.support.history || []).push({ amount: amt, at: Date.now(), ref: via || 'local', premium: !!wantPremiumFlag });
+  store.support.history = store.support.history.slice(-50);
+  let premiumGranted = false;
+  if (wantPremiumFlag && amt >= 5) {
+    store.premium = { active: true, since: Date.now(), accountId: currentAccountId(), hwid: computeHwid(), via: via || 'local' };
+    premiumGranted = true;
+  }
+  saveStore();
+  return premiumGranted;
+}
+
+function startActivation(amount, wantPremium) {
+  const amt = Math.round((Number(amount) || 0) * 100) / 100;
+  const code = crypto.randomBytes(16).toString('hex');
+  const premium = !!(wantPremium && amt >= 5);
+  store.pendingActivations = Array.isArray(store.pendingActivations) ? store.pendingActivations : [];
+  store.pendingActivations.push({ code, amount: amt, premium, accountId: currentAccountId(), hwid: computeHwid(), at: Date.now(), status: 'pending' });
+  store.pendingActivations = store.pendingActivations.slice(-20);
+  saveStore();
+  const worker = paymentWorkerUrl();
+  const url = worker ? `${worker}/checkout?code=${code}&amount=${amt}&premium=${premium ? 1 : 0}` : null;
+  return { ok: true, code, url, local: !worker };
+}
+
+async function verifyActivationCode(code) {
+  const pending = (Array.isArray(store.pendingActivations) ? store.pendingActivations : []).find(p => p.code === code);
+  if (!pending) return { ok: false, error: 'Код активации не найден на этом устройстве' };
+  if (pending.status === 'done') return { ok: true, already: true, ...supportStatus() };
+  const worker = paymentWorkerUrl();
+  let paidAmount = null, paidPremium = false;
+  if (worker) {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 10000);
+      const res = await fetch(`${worker}/entitlement?code=${encodeURIComponent(code)}`, { signal: ctrl.signal });
+      clearTimeout(timer);
+      const data = await res.json().catch(() => null);
+      if (!data?.paid) return { ok: false, pending: true, error: 'Оплата ещё не подтверждена. Если уже оплатил — подожди пару секунд и проверь снова' };
+      paidAmount = Number(data.amount) || pending.amount;
+      paidPremium = data.premium !== undefined ? !!data.premium : pending.premium;
+    } catch (e) {
+      return { ok: false, error: 'Не удалось связаться с платёжным сервером: ' + (e?.message || e) };
+    }
+  } else if (pending.status === 'paid') {
+    paidAmount = pending.amount;
+    paidPremium = pending.premium;
+  } else {
+    return { ok: false, pending: true, error: 'Оплата ещё не подтверждена' };
+  }
+  pending.status = 'done';
+  const premiumGranted = grantSupport(paidAmount, paidPremium, 'worker');
+  return { ok: true, premiumGranted, ...supportStatus() };
+}
+
+async function activateLicenseKey(key) {
+  const apiKey = process.env.BLISS_LS_API_KEY || '';
+  if (!apiKey) return { ok: false, error: 'На стороне сборки не настроен ключ провайдера (BLISS_LS_API_KEY). Надёжный путь — активация через платёжный worker (см. README_PAYMENTS.md)' };
+  const licenseKey = String(key || '').trim();
+  if (!licenseKey) return { ok: false, error: 'Введи license-ключ из письма после оплаты' };
+  try {
+    const res = await fetch('https://api.lemonsqueezy.com/v1/licenses/activate', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ license_key: licenseKey, instance_name: computeHwid() })
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || data?.error || !data?.data) {
+      return { ok: false, error: data?.error || data?.message || ('Провайдер отклонил ключ (HTTP ' + res.status + ')') };
+    }
+    store.support = store.support || { total: 0, donor: false, history: [] };
+    store.support.donor = true;
+    store.support.total = Math.max(Number(store.support.total) || 0, 5);
+    store.premium = {
+      active: true, since: Date.now(), accountId: currentAccountId(), hwid: computeHwid(),
+      via: 'license', licenseKey, instanceId: data.data.id || ''
+    };
+    saveStore();
+    return { ok: true, premiumGranted: true, ...supportStatus() };
+  } catch (e) {
+    return { ok: false, error: 'Ошибка проверки ключа: ' + (e?.message || e) };
+  }
+}
+
+async function handleActivationUrl(raw) {
+  try {
+    const u = new URL(String(raw || ''));
+    if (u.protocol !== 'blissapp:') return;
+    const code = u.searchParams.get('code') || '';
+    if (!code) return;
+    const pending = (store.pendingActivations || []).find(p => p.code === code);
+    if (pending && pending.status === 'pending') pending.status = 'paid';
+    const res = await verifyActivationCode(code);
+    if (win && !win.isDestroyed()) win.webContents.send('support:activated', { ok: !!res.ok, premium: !!res.premium?.active });
+  } catch {}
 }
 
 /* ИИ-проверка лирики/таймингов (эвристика v1; шов для настоящей ИИ-модели — та же сигнатура) */
@@ -1166,6 +1275,13 @@ function setupIpc() {
     saveStore();
     return { ok: true, premiumGranted, ...supportStatus() };
   });
+  ipcMain.handle('support:checkout-start', (e, amount, wantPremium) => {
+    const amt = Math.round((Number(amount) || 0) * 100) / 100;
+    if (!(amt > 0) || amt > 10000) return { ok: false, error: 'Некорректная сумма' };
+    return startActivation(amt, wantPremium);
+  });
+  ipcMain.handle('support:verify', (e, code) => verifyActivationCode(String(code || '')));
+  ipcMain.handle('support:activate-license', (e, key) => activateLicenseKey(key));
   ipcMain.handle('lyrics:ai-check', (e, track, synced, durationSec) => aiCheckLyrics(track, synced, durationSec));
   ipcMain.handle('lyrics:report', (e, track, kind, comment, synced, durationSec) => {
     const ai = aiCheckLyrics(track, synced, durationSec);
@@ -1362,11 +1478,22 @@ app.on('web-contents-created', (event, contents) => {
 });
 
 app.setAppUserModelId('app.bliss.player');
+try {
+  if (process.defaultApp) app.setAsDefaultProtocolClient('blissapp', process.execPath, [path.resolve(process.argv[1])]);
+  else app.setAsDefaultProtocolClient('blissapp');
+} catch {}
+app.on('second-instance', (event, argv) => {
+  const arg = (argv || []).find(a => typeof a === 'string' && a.startsWith('blissapp://'));
+  if (arg) handleActivationUrl(arg);
+});
+app.on('open-url', (event, url) => { event.preventDefault(); handleActivationUrl(url); });
 app.whenReady().then(() => {
   setupProtocol();
   setupYoutubeWebviewSession();
   setupIpc();
   createWindow();
   setupAutoUpdater();
+  const deepArg = process.argv.find(a => typeof a === 'string' && a.startsWith('blissapp://'));
+  if (deepArg) setTimeout(() => handleActivationUrl(deepArg), 1500);
 });
 app.on('window-all-closed', () => app.quit());

@@ -33,7 +33,11 @@ contextBridge.exposeInMainWorld('bliss', {
   },
   support: {
     donate: (amount, premium) => ipcRenderer.invoke('support:donate', amount, premium),
-    status: () => ipcRenderer.invoke('support:status')
+    status: () => ipcRenderer.invoke('support:status'),
+    checkoutStart: (amount, premium) => ipcRenderer.invoke('support:checkout-start', amount, premium),
+    verify: code => ipcRenderer.invoke('support:verify', code),
+    activateLicense: key => ipcRenderer.invoke('support:activate-license', key),
+    onActivated: cb => ipcRenderer.on('support:activated', (e, s) => cb(s))
   },
   lyricsAiCheck: (t, synced, dur) => ipcRenderer.invoke('lyrics:ai-check', t, synced, dur),
   lyricsReport: (t, kind, comment, synced, dur) => ipcRenderer.invoke('lyrics:report', t, kind, comment, synced, dur),

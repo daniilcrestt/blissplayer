@@ -126,7 +126,7 @@ const state = {
     history: [],
     playlists: [],
     localFiles: [],
-    settings: { volume: 0.8, eq: { enabled: false, preset: 'flat', gains: Array(10).fill(0) }, sources: { yt: true, sc: true }, lyricsOpen: true, autoWave: true, ytWebview: true, pulseMode: 0, offsets: {}, lyricEdits: {}, audioQuality: 'max', roomServerUrl: '' }
+    settings: { volume: 0.8, eq: { enabled: false, preset: 'flat', gains: Array(10).fill(0) }, sources: { yt: true, sc: true }, lyricsOpen: true, autoWave: true, ytWebview: true, pulseMode: 0, offsets: {}, lyricEdits: {}, audioQuality: 'max', roomServerUrl: '', paymentWorkerUrl: '' }
   },
   backend: 'audio', // 'audio' | 'yt'
   route: 'home',
@@ -1271,7 +1271,7 @@ function openSupportModal() {
       <span style="color:var(--dim)">USD</span>
     </div>
     <label style="display:flex;gap:10px;align-items:flex-start;padding:12px;font-size:13px;color:var(--text);cursor:pointer"><input type="checkbox" id="sup-premium" checked style="margin-top:2px"><span>${esc(premLabel)}</span></label>
-    <div class="room-note">MVP: подтверждение платежа локальное. Для продакшена main интегрируется с провайдером (Stripe/Boosty) и проверяет вебхук оплаты, прежде чем выдавать Premium.</div>
+    <div class="room-note">${state.store.settings.paymentWorkerUrl ? 'Оплата — в браузере провайдера (карты почти любых стран, налоги на стороне провайдера). После оплаты Premium активируется автоматически.' : 'Платёжный сервер не задан (Настройки → Платёжный сервер): сейчас работает локальная демо-оплата. Подключение настоящего провайдера — см. README_PAYMENTS.md'}</div>
     <div style="display:flex;justify-content:flex-end;gap:8px;padding:10px 12px">
       <button class="btn btn-ghost sm" id="sup-cancel">Отмена</button>
       <button class="btn btn-white sm" id="sup-go">${icon('heart')}<span>Поддержать</span></button>
@@ -1287,21 +1287,58 @@ function openSupportModal() {
   inp.oninput = () => $$('#sup-chips .chip', m).forEach(c => c.classList.toggle('active', Number(c.dataset.amt) === Number(inp.value)));
   $('#sup-close').onclick = closeModal;
   $('#sup-cancel').onclick = closeModal;
+  let payCode = null;
+  const applySupportResult = res => {
+    state.store.support = { total: res.total, donor: res.donor, history: res.history };
+    state.store.premium = res.premium;
+    closeModal();
+    renderProfile();
+    if (state.route === 'settings') renderView();
+    toast(res.premiumGranted ? 'Спасибо! Premium активирована' : (res.donor ? 'Спасибо! Значок донатера выдан' : 'Спасибо за поддержку!'), 3200);
+  };
   $('#sup-go').onclick = async () => {
     const amt = Number(inp.value);
     if (!(amt > 0)) { toast('Укажи сумму больше 0'); return; }
     const btn = $('#sup-go');
+    const workerUrl = state.store.settings.paymentWorkerUrl || '';
+    if (workerUrl && !payCode) {
+      btn.disabled = true;
+      btn.querySelector('span').textContent = 'Открываю оплату…';
+      try {
+        const started = await bliss.support.checkoutStart(amt, prem.checked);
+        if (!started?.ok || !started.url) throw new Error(started?.error || 'Не удалось создать платёж');
+        payCode = started.code;
+        bliss.openExternal(started.url);
+        btn.disabled = false;
+        btn.querySelector('span').textContent = 'Я оплатил — проверить';
+        toast('Оплата открыта в браузере. После оплаты вернись сюда и нажми «Я оплатил»', 4500);
+      } catch (e) {
+        btn.disabled = false;
+        btn.querySelector('span').textContent = 'Поддержать';
+        toast(ipcErr(e), 3500);
+      }
+      return;
+    }
+    if (workerUrl && payCode) {
+      btn.disabled = true;
+      btn.querySelector('span').textContent = 'Проверяю оплату…';
+      try {
+        const res = await bliss.support.verify(payCode);
+        if (!res?.ok) throw new Error(res?.error || 'Оплата ещё не подтверждена');
+        applySupportResult(res);
+      } catch (e) {
+        btn.disabled = false;
+        btn.querySelector('span').textContent = 'Я оплатил — проверить снова';
+        toast(ipcErr(e), 4000);
+      }
+      return;
+    }
     btn.disabled = true;
     btn.querySelector('span').textContent = 'Обрабатываю…';
     try {
       const res = await bliss.support.donate(amt, prem.checked);
       if (!res?.ok) throw new Error(res?.error || 'Платёж не подтверждён');
-      state.store.support = { total: res.total, donor: res.donor, history: res.history };
-      state.store.premium = res.premium;
-      closeModal();
-      renderProfile();
-      if (state.route === 'settings') renderView();
-      toast(res.premiumGranted ? 'Спасибо! Premium активирована' : (res.donor ? 'Спасибо! Значок донатера выдан' : 'Спасибо за поддержку!'), 3200);
+      applySupportResult(res);
     } catch (e) {
       btn.disabled = false;
       btn.querySelector('span').textContent = 'Поддержать';
@@ -2478,6 +2515,20 @@ function renderSettings(root) {
         <div><b>Premium ${isPremium() ? '<span class="donor-badge">★ Активна</span>' : ''}</b><small id="set-premium-info">Загрузка статуса…</small></div>
         <button class="btn btn-ghost sm" id="set-premium-open">${icon('crown')}<span>Оформить</span></button>
       </div>
+      <div class="set-row">
+        <div><b>Активация ключом (License)</b><small>Ключ из письма после оплаты Premium — привяжется к аккаунту и этому устройству</small></div>
+      </div>
+      <div class="set-row">
+        <input class="set-input" id="set-license-key" placeholder="License-ключ" autocomplete="off">
+        <button class="btn btn-ghost sm" id="set-license-activate">Активировать</button>
+      </div>
+      <div class="set-row">
+        <div><b>Платёжный сервер</b><small>URL воркера из server/payment-worker.js: оплата картой из почти любой страны, активация автоматически. Пусто — локальная демо-оплата</small></div>
+      </div>
+      <div class="set-row">
+        <input class="set-input" id="set-payment-worker" placeholder="https://bliss-pay.&lt;account&gt;.workers.dev" value="${esc(s.paymentWorkerUrl || '')}">
+        <button class="btn btn-ghost sm" id="set-payment-worker-save">Сохранить</button>
+      </div>
     </div>
 
     <div class="h2">Источники</div>
@@ -2663,6 +2714,24 @@ function renderSettings(root) {
 
   $('#set-support-open')?.addEventListener('click', openSupportModal);
   $('#set-premium-open')?.addEventListener('click', openSupportModal);
+  $('#set-license-activate')?.addEventListener('click', async () => {
+    const key = $('#set-license-key')?.value || '';
+    if (!key.trim()) { toast('Введи license-ключ'); return; }
+    const res = await bliss.support.activateLicense(key).catch(() => null);
+    if (res?.ok) {
+      state.store.support = { total: res.total, donor: res.donor, history: res.history };
+      state.store.premium = res.premium;
+      refreshSupportInfo();
+      toast('Premium активирована по ключу');
+    } else {
+      toast(res?.error || 'Не удалось активировать ключ', 4000);
+    }
+  });
+  $('#set-payment-worker-save')?.addEventListener('click', () => {
+    s.paymentWorkerUrl = ($('#set-payment-worker')?.value || '').trim();
+    saveSettings();
+    toast(s.paymentWorkerUrl ? 'Платёж настроен: оплата будет открываться в браузере провайдера' : 'Платёжный сервер отключён (локальная демо-оплата)');
+  });
 
   $$('#set-quality button').forEach(btn => btn.addEventListener('click', () => {
     const q = btn.dataset.q;
@@ -3952,7 +4021,7 @@ async function init() {
   } catch {}
   if (!state.store.settings) state.store.settings = {};
   state.store.settings = Object.assign(
-    { volume: 0.8, eq: { enabled: false, preset: 'flat', gains: Array(10).fill(0) }, sources: { yt: true, sc: true }, lyricsOpen: true, autoWave: true, ytWebview: true, pulseMode: 0, audioQuality: 'max', roomServerUrl: '' },
+    { volume: 0.8, eq: { enabled: false, preset: 'flat', gains: Array(10).fill(0) }, sources: { yt: true, sc: true }, lyricsOpen: true, autoWave: true, ytWebview: true, pulseMode: 0, audioQuality: 'max', roomServerUrl: '', paymentWorkerUrl: '' },
     state.store.settings
   );
   if (!state.store.settings.sources) state.store.settings.sources = { yt: true, sc: true };
@@ -3974,6 +4043,12 @@ async function init() {
     bliss.room.onState(snap => applyRemoteRoomState(snap));
   }
   wireUpdater();
+  bliss.support.onActivated(async res => {
+    await reloadStore().catch(() => {});
+    renderProfile();
+    if (state.route === 'settings') renderView();
+    if (res?.ok) toast('Оплата подтверждена — поддержка/Premium активирована', 4000);
+  });
   if (state.store.room?.meId) state.roomMeId = state.store.room.meId;
 
   // Вход в приложение: без аккаунта (Discord) или гостя — экран логина
