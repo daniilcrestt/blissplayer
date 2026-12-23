@@ -420,7 +420,7 @@ async function createCryptoBotInvoice({ code, amountDollars }) {
       currency_type: 'crypto',
       asset: 'USDT',
       amount: Number(amountDollars).toFixed(2),
-      description: 'Bliss Premium / Donation',
+      description: 'Wobbling Iggypops App — Bliss Premium / Donation',
       payload: code,
       allow_comments: false
     })
