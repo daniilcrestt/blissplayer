@@ -14,6 +14,7 @@ contextBridge.exposeInMainWorld('bliss', {
   setup: {
     status: () => ipcRenderer.invoke('setup:status'),
     install: () => ipcRenderer.invoke('setup:install'),
+    finish: localOnly => ipcRenderer.invoke('setup:finish', localOnly),
     onProgress: cb => ipcRenderer.on('setup:progress', (e, p) => cb(p))
   },
   search: (q, src) => ipcRenderer.invoke('search', q, src),

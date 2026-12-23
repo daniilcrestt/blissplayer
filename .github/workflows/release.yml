@@ -1,8 +1,5 @@
 name: Release
 
-# Релиз собирается при пуше тега вида v1.2.3 (версия в теге = version в package.json).
-# electron-builder публикует GitHub Release с latest.yml и инсталлятором;
-# установленное приложение (electron-updater) само находит обновление и показывает баннер.
 on:
   workflow_dispatch:
   push:
@@ -51,7 +48,7 @@ jobs:
             Write-Host 'BLISS_LOCAL_AI_KEY secret not set - local AI checks use not-needed auth'
           }
       - name: Build Windows installer
-        run: npx electron-builder --win --publish never
+        run: npm run dist
       - name: Publish and verify Windows release
         shell: pwsh
         env:
@@ -61,10 +58,7 @@ jobs:
           $tag = "v$version"
           if ($env:GITHUB_REF_TYPE -eq 'branch' -and $env:GITHUB_REF_NAME -ne "release/$tag") { throw 'Use the matching release branch' }
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne $tag) { throw 'Version mismatch' }
-          foreach ($suffix in @('.exe', '.exe.blockmap')) {
-            Rename-Item -LiteralPath "dist/Bliss Setup $version$suffix" -NewName "Bliss-Setup-$version$suffix"
-          }
-          $files = @("dist/Bliss-Setup-$version.exe", "dist/Bliss-Setup-$version.exe.blockmap", "dist/latest.yml")
+          $files = @("dist/Bliss-Setup-$version.exe", "dist/latest.yml")
           foreach ($file in $files) {
             if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing $file" }
           }
@@ -79,10 +73,4 @@ jobs:
           foreach ($file in $files) {
             $name = Split-Path $file -Leaf
             if ($name -notin $assets) { throw "Missing release asset $name" }
-          }
-          # Remove duplicate uploads from the first 1.2.0 build after verification.
-          if ($tag -eq 'v1.2.0') {
-            foreach ($duplicate in @('Bliss.Setup.1.2.0.exe', 'Bliss.Setup.1.2.0.exe.blockmap')) {
-              if ($duplicate -in $assets) { gh release delete-asset $tag $duplicate --yes }
-            }
           }

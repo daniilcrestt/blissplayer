@@ -190,12 +190,14 @@ let freqBuf = null, waveBuf = null, smoothLevel = 0;
 const ytEngine = createYtEngine($('#yt-webview'), {
   onPlay() {
     if (state.backend !== 'yt') return;
+    publishRoomState();
     document.body.classList.add('playing');
     updateHeroWaveLabel();
     if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
   },
   onPause() {
     if (state.backend !== 'yt') return;
+    publishRoomState();
     document.body.classList.remove('playing');
     updateHeroWaveLabel();
     if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
@@ -506,7 +508,7 @@ function startBackgroundDownload(track, token) {
   });
 }
 
-async function loadAndPlay(track) {
+async function loadAndPlay(track, roomStart = null) {
   if (!track) return;
   const token = ++state.loadToken;
   state.current = track;
@@ -517,7 +519,6 @@ async function loadAndPlay(track) {
   highlightCurrentRows();
   if (state.panelOpen && state.panelTab === 'queue') renderPanel();
   fetchLyricsFor(track);
-  publishRoomState();
   updateMediaSession(track);
 
   try {
@@ -550,7 +551,7 @@ async function loadAndPlay(track) {
       const vid = String(track.id).replace(/^yt:/, '');
       ytEngine.setVolume(audio.volume, state.muted);
       ytEngine.setEq(state.store.settings.eq);
-      ytEngine.load(vid, { startAt: 0, autoplay: true });
+      ytEngine.load(vid, { startAt: roomStart?.pos || 0, autoplay: roomStart?.playing ?? true });
       pushHistory(track);
       startBackgroundDownload(track, token);
       updateDownloadStatusUI();
@@ -1541,47 +1542,60 @@ function setPanel(open, tab = state.panelTab) {
 }
 
 function publishRoomState() {
-  if (!state.store.room?.code || state.roomApplying) return;
-  const snap = {
-    queue: state.queue.map(stripTrack),
-    index: state.index,
-    currentId: state.current?.id || null,
-    pos: Math.round(curTime() * 10) / 10,
-    playing: !isPaused(),
-    at: Date.now(),
-    from: state.roomMeId || state.store.room.meId || ''
-  };
-  bliss.room.publish(snap).catch(() => {});
+  if (state.store.room?.role !== 'host') return;
+  const queue = state.queue.slice();
+  if (state.current && !queue.some(t => t.id === state.current.id)) queue.unshift(state.current);
+  return bliss.room.publish({
+    queue: queue.filter(t => t.source !== 'local').map(stripTrack),
+    currentId: state.current?.id || null, pos: curTime(), playing: !isPaused()
+  }).catch(() => null);
 }
 
+// Correct playback drift and refresh the snapshot available to late joiners.
+setInterval(() => {
+  if (state.store.room?.role === 'host' && state.current) publishRoomState();
+}, 5000);
+
+let pendingPlayback;
 async function applyRemoteRoomState(snap) {
-  if (!state.store.room?.code || !snap) return;
-  if (snap.__membersOnly) {
-    await reloadStore();
+  const room = state.store.room;
+  if (!room || !snap || (snap.code && snap.code !== room.code)) return;
+  if (snap.__closed || snap.__membersOnly) {
+    if (snap.__closed) {
+      state.store.room = null;
+      state.roomMeId = '';
+      toast(snap.__closed);
+    } else {
+      room.members = snap.members;
+      publishRoomState();
+    }
     if (state.panelOpen && state.panelTab === 'room') renderPanel();
     return;
   }
-  if (snap.from && snap.from === (state.roomMeId || state.store.room.meId)) return;
-  if (Date.now() - (snap.at || 0) > 20000) return;
+  if (room.role !== 'guest') return;
+  if (state.roomApplying) { pendingPlayback = snap; return; }
   state.roomApplying = true;
   try {
-    if (Array.isArray(snap.queue) && snap.queue.length) {
-      state.queue = snap.queue.map(stripTrack);
-      state.origQueue = state.queue.slice();
+    state.queue = snap.queue.map(stripTrack);
+    state.origQueue = state.queue.slice();
+    state.index = state.queue.findIndex(t => t.id === snap.currentId);
+    if (state.index < 0) {
+      if (state.current && !isPaused()) await togglePlay();
+      return;
     }
-    const idx = Array.isArray(snap.queue) ? snap.queue.findIndex(t => t.id === snap.currentId) : -1;
-    if (idx >= 0 && state.current?.id !== snap.currentId) {
-      state.index = idx;
-      await loadAndPlay(state.queue[idx]);
-      if (Math.abs(curTime() - (snap.pos || 0)) > 2) seekTo(snap.pos || 0);
-    } else if (Math.abs(curTime() - (snap.pos || 0)) > 2.5) {
-      seekTo(snap.pos || 0);
-    }
-    if (snap.playing === true && isPaused()) togglePlay();
-    else if (snap.playing === false && !isPaused()) togglePlay();
+    const changed = state.current?.id !== snap.currentId;
+    if (changed) await loadAndPlay(state.queue[state.index], snap);
+    if (state.store.room?.code !== room.code || pendingPlayback) return;
+    if (changed && state.backend === 'yt') return;
+    const pos = snap.pos + (snap.playing ? Math.max(0, Date.now()-snap.at)/1000 : 0);
+    if (Math.abs(curTime()-pos) > (changed ? 0.4 : 1.5)) seekTo(pos);
+    if (snap.playing === isPaused()) await togglePlay();
     if (state.panelOpen && state.panelTab === 'queue') renderPanel();
-  } catch {} finally {
-    setTimeout(() => { state.roomApplying = false; }, 800);
+  } finally {
+    state.roomApplying = false;
+    const next = pendingPlayback;
+    pendingPlayback = null;
+    if (next) applyRemoteRoomState(next);
   }
 }
 
@@ -1593,32 +1607,48 @@ function renderRoomPanel(body) {
     body.innerHTML = `<div class="ly-empty" style="padding-top:36px"><div class="glyph">${icon('users')}</div><b>Комната совместного прослушивания</b><span>Слушайте музыку вместе с общей очередью</span></div>
     <div style="display:flex;flex-direction:column;gap:8px;padding:0 10px">
       <button class="btn btn-white" id="room-create">Создать комнату</button>
-      <div style="display:flex;gap:8px"><input id="room-join-code" class="set-input" placeholder="Код комнаты" maxlength="8" style="text-transform:uppercase"><button class="btn btn-ghost" id="room-join">Войти</button></div>
-      <div class="room-note">${serverUrl ? 'Подключение через сервер комнат из настроек.' : 'Сервер комнат не указан — локальный режим: комната хранится на этом устройстве. Для синхронизации между устройствами укажите WebSocket-сервер комнат в Настройки → Комнаты.'}</div>
+      <div style="display:flex;gap:8px"><input id="room-join-code" class="set-input" placeholder="Код комнаты" maxlength="32" style="min-width:0" autocomplete="off" spellcheck="false"><button class="btn btn-ghost" id="room-join">Войти</button></div>
+      <div class="room-note">${serverUrl ? 'Подключение через сервер комнат из настроек.' : 'Через HiveMQ передаются зашифрованные имена и очередь YouTube и SoundCloud. Кто знает код, может войти. Локальные файлы не передаются.'}</div>
     </div>`;
-    $('#room-create')?.addEventListener('click', async () => {
-      const r = await bliss.room.create().catch(() => null);
-      if (r) { state.store.room = r; state.roomMeId = r.meId || ''; renderPanel(); toast(`Комната ${r.code} создана`); }
-    });
-    $('#room-join')?.addEventListener('click', async () => {
-      const code = $('#room-join-code')?.value || '';
-      const r = await bliss.room.join(code).catch(() => null);
-      if (r?.ok && r.room) { state.store.room = r.room; state.roomMeId = r.room.meId || ''; renderPanel(); toast(`Вы в комнате ${r.room.code}`); }
-      else toast(r?.error || 'Не удалось войти в комнату', 3500);
-    });
+    async function connect(host) {
+      const create = $('#room-create'), join = $('#room-join');
+      const button = host ? create : join;
+      const label = button.textContent;
+      create.disabled = join.disabled = true;
+      button.textContent = 'Подключение…';
+      try {
+        const result = host ? {room:await bliss.room.create()} : await bliss.room.join($('#room-join-code').value);
+        if (!result.room) return toast(result.error || 'Не удалось подключиться', 4500);
+        state.store.room = result.room;
+        state.roomMeId = result.room.meId;
+        if (state.panelOpen) renderPanel();
+        if (host) publishRoomState();
+        else if (result.room.state) await applyRemoteRoomState({...result.room.state,code:result.room.code});
+        toast(host ? 'Комната создана' : 'Вы в комнате');
+      } catch (err) { toast(ipcErr(err) || 'Нет связи с комнатой', 4500); }
+      finally { create.disabled = join.disabled = false; button.textContent = label; }
+    }
+    $('#room-create').onclick = () => connect(true);
+    $('#room-join').onclick = () => connect(false);
+    $('#room-join-code').onkeydown = e => { if (e.key === 'Enter') $('#room-join').click(); };
     return;
   }
   const members = (room.members || []).map(mb => `<div class="room-member">${icon('user')}<b>${esc(mb.name || 'Гость')}</b>${mb.id === (state.roomMeId || room.meId) ? '<span>(вы)</span>' : ''}</div>`).join('');
   body.innerHTML = `<div class="q-label">комната · ${esc(room.role === 'host' ? 'вы создатель' : 'гость')}</div>
-  <div class="room-code">${esc(room.code)}</div>
-  <div class="room-note" style="text-align:center">${serverUrl ? 'Синхронизация через сервер комнат' : 'Локальный режим — укажите сервер комнат в Настройках для синхронизации между устройствами'}</div>
+  <button class="room-code" id="room-copy" title="Скопировать код">${esc(room.code)}</button>
+  <div class="room-note" style="text-align:center">Нажмите на код, чтобы скопировать. Воспроизведением управляет создатель.</div>
   <div class="q-label">участники (${(room.members || []).length})</div>
   <div class="room-members">${members || '<div class="room-note">Пока только вы</div>'}</div>
   <div style="display:flex;gap:8px;padding:10px">
-    <button class="btn btn-ghost sm" id="room-sync-now" style="flex:1">Синхронизировать очередь</button>
+    ${room.role === 'host' ? '<button class="btn btn-ghost sm" id="room-sync-now" style="flex:1">Обновить очередь</button>' : ''}
     <button class="btn btn-ghost sm" id="room-leave">Покинуть</button>
   </div>`;
-  $('#room-sync-now')?.addEventListener('click', () => { publishRoomState(); toast('Очередь отправлена в комнату'); });
+  $('#room-copy').onclick = () => navigator.clipboard.writeText(room.code)
+    .then(() => toast('Код скопирован')).catch(() => toast('Не удалось скопировать код'));
+  $('#room-sync-now')?.addEventListener('click', async () => {
+    const result = await publishRoomState();
+    toast(result?.ok ? 'Очередь отправлена' : 'Нет связи с комнатой');
+  });
   $('#room-leave')?.addEventListener('click', async () => {
     await bliss.room.leave().catch(() => {});
     state.store.room = null;
@@ -2551,7 +2581,7 @@ function renderSettings(root) {
     <div class="h2">Комнаты совместного прослушивания</div>
     <div class="set-group">
       <div class="set-row">
-        <div><b>Сервер комнат (WebSocket)</b><small>Пусто — локальный режим на этом устройстве. Пример: wss://your-server:8080</small></div>
+        <div><b>Сервер комнат (WebSocket)</b><small>Оставьте пустым для автоматического подключения через HiveMQ. Свой сервер должен поддерживать протокол Bliss.</small></div>
       </div>
       <div class="set-row">
         <input class="set-input" id="room-server-url" placeholder="wss://…" value="${esc(s.roomServerUrl || '')}">
@@ -2565,7 +2595,7 @@ function renderSettings(root) {
     <div class="h2">О программе</div>
     <div class="set-group">
       <div class="set-row">
-        <div><b>Bliss <span id="set-version">v1.1.0</span></b><small>Локальный плеер с YouTube, SoundCloud, текстами LRCLIB и 3D-визуализацией. Обновления приходят с GitHub при выходе новой версии.</small></div>
+        <div><b>Bliss <span id="set-version">v${esc(appVersion)}</span></b><small>Локальный плеер с YouTube, SoundCloud, текстами LRCLIB и 3D-визуализацией. Обновления приходят с GitHub при выходе новой версии.</small></div>
         <div class="set-actions">
           <button class="btn btn-ghost sm" id="set-update-check">Проверить обновления</button>
           <button class="btn btn-ghost sm" id="replay-setup">Экран установки</button>
@@ -2683,7 +2713,8 @@ function renderSettings(root) {
 
   $('#room-server-save')?.addEventListener('click', async () => {
     const url = $('#room-server-url')?.value || '';
-    s.roomServerUrl = url;
+    if (state.store.room) return toast('Сначала покиньте комнату');
+    s.roomServerUrl = url.trim();
     saveSettings();
     await bliss.room.setServer(url).catch(() => null);
     toast('Сервер комнат сохранён');
@@ -3484,6 +3515,7 @@ function hideLogin() {
   if (state.loginScene) { state.loginScene.dispose(); state.loginScene = null; }
 }
 
+let appVersion = "";
 async function enterAfterGate() {
   let status = { installed: false };
   try { status = await bliss.setup.status(); } catch {}
@@ -3559,7 +3591,7 @@ function bindSetupEvents() {
         $('#setup-note').textContent = 'Проверяю работу движка…';
       } else if (p.stage === 'done') {
         $('#setup-stage').textContent = 'готово';
-        $('#setup-note').textContent = p.version ? `Установлена версия ${p.version}` : 'Готово к запуску';
+        $('#setup-note').textContent = `Bliss ${appVersion} готов к запуску`;
       }
     });
   }
@@ -3572,6 +3604,7 @@ function bindSetupEvents() {
     $('#setup-err-box')?.remove();
     try {
       await bliss.setup.install();
+      await bliss.setup.finish(false);
       state.store.installed = true;
       setTimeout(() => {
         if (state.setupScene) { state.setupScene.dispose(); state.setupScene = null; }
@@ -3587,7 +3620,8 @@ function bindSetupEvents() {
       box.innerHTML = `<button class="btn btn-white sm" id="setup-retry">Повторить</button><button class="setup-skip" id="setup-skip">Продолжить с локальными файлами</button>`;
       $('[data-step="progress"]').appendChild(box);
       $('#setup-retry').onclick = () => $('#setup-install').click();
-      $('#setup-skip').onclick = () => {
+      $('#setup-skip').onclick = async () => {
+        await bliss.setup.finish(true);
         if (state.setupScene) { state.setupScene.dispose(); state.setupScene = null; }
         $('#setup').hidden = true;
         playSplash();
@@ -3649,12 +3683,14 @@ function wireEvents() {
 
   // Audio events
   audio.addEventListener('play', () => {
+    publishRoomState();
     if (state.backend !== 'audio') return;
     document.body.classList.add('playing');
     updateHeroWaveLabel();
     if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
   });
   audio.addEventListener('pause', () => {
+    publishRoomState();
     if (state.backend !== 'audio') return;
     document.body.classList.remove('playing');
     updateHeroWaveLabel();
@@ -3993,6 +4029,10 @@ async function init() {
     state.roomBound = true;
     bliss.room.onState(snap => applyRemoteRoomState(snap));
   }
+  const setup = await bliss.setup.status();
+  appVersion = setup.version;
+  $('#setup-version').textContent = appVersion;
+  if (setup.setupMode) return showSetup();
   wireUpdater();
   bliss.support.onActivated(async res => {
     await reloadStore().catch(() => {});

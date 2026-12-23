@@ -11,6 +11,7 @@ const { loopbackAuth, postForm } = require('./oauth');
 const { resolveLyrics, searchGeniusCandidates, resolveLyricsByGenius } = require('./lyrics');
 
 const ROOT = path.join(__dirname, '..');
+const setupMode = app.isPackaged && process.argv.includes('--bliss-setup');
 const USER = app.getPath('userData');
 const BIN_DIR = path.join(USER, 'bin');
 const YTDLP = path.join(BIN_DIR, 'yt-dlp.exe');
@@ -50,6 +51,7 @@ const DEFAULT_STORE = {
   room: null                            // активная комната совместного прослушивания
 };
 let store = loadStore();
+store.room = null; // Room invitations are valid only while connected.
 let saveTimer = null;
 function loadStore() {
   try { return Object.assign(structuredClone(DEFAULT_STORE), JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'))); }
@@ -57,7 +59,7 @@ function loadStore() {
 }
 function saveStore() {
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => fsp.writeFile(STORE_FILE, JSON.stringify(store)).catch(() => {}), 300);
+  saveTimer = setTimeout(() => fsp.writeFile(STORE_FILE, JSON.stringify({...store, room:null})).catch(() => {}), 300);
 }
 
 /* ----------------------------------------------------------- yt-dlp utils */
@@ -595,49 +597,78 @@ function heuristicAiCheckLyrics(track, synced, durationSec) {
   };
 }
 
-/* Комнаты совместного прослушивания: локальная сессия + опциональный WS-сервер из настроек */
-let roomWs = null;
-function ensureMeId() {
-  if (!store.room) return '';
-  if (!store.room.meId) store.room.meId = crypto.randomBytes(5).toString('hex');
-  return store.room.meId;
+/* Совместное прослушивание */
+const { openRoom, snapshot } = require('./rooms');
+let liveRoom = null;
+function closeRoom() {
+  const previous = liveRoom;
+  liveRoom = null;
+  store.room = null;
+  previous?.close();
 }
-function meMember() {
-  const u = store.discord?.user || store.google?.user || store.soundcloud?.user;
-  return { id: ensureMeId(), name: u?.name || u?.login || 'Гость', accountId: currentAccountId() };
-}
-function roomPublic() {
-  if (!store.room || !store.room.code) return null;
-  return {
-    code: store.room.code, role: store.room.role || 'guest', meId: store.room.meId || '',
-    members: store.room.members || [], serverUrl: store.settings?.roomServerUrl || '',
-    local: !roomWs, state: store.room.state || null
-  };
-}
-function connectRoomWs() {
-  try { roomWs?.close(); } catch {}
-  roomWs = null;
-  const url = store.settings?.roomServerUrl || '';
-  if (!store.room || !url || typeof WebSocket === 'undefined') return;
-  try {
-    const ws = new WebSocket(url);
-    roomWs = ws;
-    ws.onopen = () => { try { ws.send(JSON.stringify({ type: 'hello', code: store.room.code, member: meMember() })); } catch {} };
-    ws.onmessage = ev => {
+app.on('before-quit', closeRoom);
+
+// Existing self-hosted servers use hello/members/state over WebSocket.
+function customRoom(url, code, host, name, notify) {
+  const ws = new WebSocket(url);
+  const me = {id:crypto.randomUUID(), name};
+  let active=false;
+  const send = data => ws.send(JSON.stringify({code,...data}));
+  const ready = new Promise((resolve,reject)=>{
+    const timer=setTimeout(()=>{reject(Error('Нет ответа от сервера комнат')); ws.close();},12000);
+    ws.onopen=()=>send({type:'hello',member:me,role:host?'host':'guest'});
+    ws.onmessage=ev=>{
       try {
-        const msg = JSON.parse(String(ev.data));
-        if (!store.room || !win) return;
-        if (msg.type === 'state' && msg.code === store.room.code && msg.state && msg.state.from !== store.room.meId) {
-          win.webContents.send('room:state', msg.state);
-        } else if (msg.type === 'members' && msg.code === store.room.code && Array.isArray(msg.members)) {
-          store.room.members = msg.members; saveStore();
-          win.webContents.send('room:state', { __membersOnly: true });
+        const msg=JSON.parse(ev.data);
+        if (msg.code!==code) return;
+        if (msg.type==='members' && Array.isArray(msg.members)) {
+          if (!active && !host && !msg.members.some(x=>x.id!==me.id)) return;
+          clearTimeout(timer);
+          if (active) notify({__membersOnly:true,members:msg.members});
+          else resolve({code,role:host?'host':'guest',meId:me.id,members:msg.members});
+          active=true;
+        } else if (active && !host && msg.type==='state') {
+          const state=snapshot(msg.state);
+          if (state) notify(state);
         }
       } catch {}
     };
-    ws.onclose = () => { if (roomWs === ws) roomWs = null; };
-    ws.onerror = () => { try { ws.close(); } catch {} };
-  } catch { roomWs = null; }
+    ws.onclose=()=>{
+      clearTimeout(timer);
+      if (active) notify({__closed:'Соединение с комнатой закрыто'});
+      else reject(Error('Сервер комнат недоступен'));
+    };
+    ws.onerror=()=>ws.close();
+  });
+  return {ready,close:()=>ws.close(), publish(s) {
+    if (!active || !host || ws.readyState!==1) return false;
+    send({type:'state',state:{...snapshot(s),from:me.id}});
+    return true;
+  }};
+}
+async function startRoom(host, input) {
+  if (liveRoom) throw Error('Сначала покиньте текущую комнату');
+  const url=store.settings?.roomServerUrl?.trim();
+  const code=host ? crypto.randomBytes(url?6:16).toString('base64url') : String(input || '').trim();
+  if (!code || code.length>32) throw Error('Введите код комнаты');
+  const name=store.discord?.user?.name || store.google?.user?.name || store.soundcloud?.user?.name || 'Гость';
+  const notify=message=>{
+    if (liveRoom!==connection) return;
+    if (message.__closed) { liveRoom=null; store.room=null; }
+    else if (message.__membersOnly && store.room) store.room.members=message.members;
+    if (win && !win.isDestroyed()) win.webContents.send('room:state',{...message,code});
+  };
+  const connection=url ? customRoom(url,code,host,name,notify) : openRoom({code,host,name,notify});
+  liveRoom=connection;
+  try {
+    const room=await connection.ready;
+    if (liveRoom!==connection) throw Error('Соединение закрыто');
+    store.room=room;
+    return room;
+  } catch (err) {
+    if (liveRoom===connection) closeRoom();
+    throw err;
+  }
 }
 
 /* ---------------------------------------------------------------- lyrics */
@@ -1118,7 +1149,18 @@ function setupIpc() {
     saveStore();
     return store.pinned;
   });
-  ipcMain.handle('setup:status', () => ({ installed: store.installed && fs.existsSync(YTDLP), hasBinary: fs.existsSync(YTDLP) }));
+  ipcMain.handle('setup:status', () => ({
+    version: app.getVersion(), setupMode, hasBinary: fs.existsSync(YTDLP),
+    installed: store.installed && (store.localOnly || fs.existsSync(YTDLP))
+  }));
+  ipcMain.handle('setup:finish', async (_, localOnly) => {
+    store.localOnly = !!localOnly;
+    store.installed = true;
+    clearTimeout(saveTimer);
+    await fsp.writeFile(STORE_FILE, JSON.stringify({...store, room:null}));
+    // Only explicit confirmation lets the launcher commit the staged application.
+    if (setupMode) app.exit(42);
+  });
   ipcMain.handle('setup:install', async e => {
     const send = p => e.sender.send('setup:progress', p);
     if (fs.existsSync(YTDLP)) {
@@ -1359,48 +1401,19 @@ function setupIpc() {
     if (r) { r.status = decision === 'approved' ? 'approved' : 'rejected'; r.decidedAt = Date.now(); saveStore(); }
     return (store.moderation || []).slice(-50).reverse();
   });
-  ipcMain.handle('room:create', () => {
-    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-    const code = Array.from({ length: 6 }, () => alphabet[Math.floor(Math.random() * alphabet.length)]).join('');
-    store.room = { code, role: 'host', meId: '', members: [], state: null };
-    store.room.members = [meMember()];
-    saveStore();
-    connectRoomWs();
-    return roomPublic();
+  ipcMain.handle('room:create', () => startRoom(true));
+  ipcMain.handle('room:join', async (_, code) => {
+    try { return {ok:true,room:await startRoom(false,code)}; }
+    catch (err) { return {ok:false,error:err.message}; }
   });
-  ipcMain.handle('room:join', (e, code) => {
-    const clean = String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
-    if (clean.length < 4) return { ok: false, error: 'Код комнаты — минимум 4 символа' };
-    store.room = { code: clean, role: 'guest', meId: '', members: [], state: null };
-    store.room.members = [meMember()];
-    saveStore();
-    connectRoomWs();
-    return { ok: true, room: roomPublic() };
-  });
-  ipcMain.handle('room:leave', () => {
-    try { roomWs?.send(JSON.stringify({ type: 'leave', code: store.room?.code })); } catch {}
-    try { roomWs?.close(); } catch {}
-    roomWs = null;
-    store.room = null;
+  ipcMain.handle('room:leave', closeRoom);
+  ipcMain.handle('room:state-get', () => store.room);
+  ipcMain.handle('room:publish', (_, state) => ({ok:!!liveRoom?.publish(state)}));
+  ipcMain.handle('room:set-server', (_, url) => {
+    if (liveRoom) closeRoom();
+    store.settings.roomServerUrl = String(url || '').trim().slice(0,300);
     saveStore();
     return null;
-  });
-  ipcMain.handle('room:state-get', () => roomPublic());
-  ipcMain.handle('room:publish', (e, state) => {
-    if (!store.room) return { ok: false };
-    store.room.state = state || null;
-    saveStore();
-    if (roomWs && roomWs.readyState === 1) {
-      try { roomWs.send(JSON.stringify({ type: 'state', code: store.room.code, state })); } catch {}
-    }
-    return { ok: true };
-  });
-  ipcMain.handle('room:set-server', (e, url) => {
-    store.settings = store.settings || {};
-    store.settings.roomServerUrl = String(url || '').trim().slice(0, 300);
-    saveStore();
-    if (store.room) connectRoomWs();
-    return roomPublic();
   });
   ipcMain.handle('updater:check', async () => {
     const au = getAutoUpdater();
@@ -1444,6 +1457,7 @@ function setupAutoUpdater() {
   const au = getAutoUpdater();
   if (!au || !app.isPackaged) return;
   au.autoDownload = false;          // сначала спрашиваем пользователя (баннер «Обновить»)
+  au.disableDifferentialDownload = true; // The standalone installer ships as a full executable.
   au.autoInstallOnAppQuit = false;  // установка — по кнопке «Перезапустить»
   const send = (type, data = {}) => { if (win && !win.isDestroyed()) win.webContents.send('updater:event', { type, ...data }); };
   au.on('checking-for-update', () => send('checking'));
@@ -1538,6 +1552,6 @@ app.whenReady().then(() => {
   setupYoutubeWebviewSession();
   setupIpc();
   createWindow();
-  setupAutoUpdater();
+  if (!setupMode) setupAutoUpdater();
 });
 app.on('window-all-closed', () => app.quit());

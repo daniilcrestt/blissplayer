@@ -289,7 +289,8 @@ body:not(.playing) .bars i { animation-play-state: paused; }
 .pp-status.donor { color: #f7b731; }
 .pp-status.premium { color: #fff; }
 .support-chips { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0; }
-.room-code { font-family: var(--display); font-size: 30px; letter-spacing: .18em; text-align: center; padding: 14px 0 4px; }
+.room-code { display: block; width: 100%; font: 600 16px/1.5 Consolas, monospace; text-align: center; overflow-wrap: anywhere; user-select: text; padding: 14px 0 4px; }
+.room-code:hover { text-decoration: underline; }
 .room-members { display: flex; flex-direction: column; gap: 6px; padding: 8px 4px; }
 .room-member { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--dim); }
 .room-member b { color: var(--text); }

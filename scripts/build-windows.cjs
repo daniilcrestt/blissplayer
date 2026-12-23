@@ -1,0 +1,39 @@
+﻿const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { execFileSync } = require('node:child_process');
+const { version, build } = require('../package.json');
+const csc = path.join(process.env.SystemRoot, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
+const run = (exe, args) => execFileSync(exe, args, {stdio:'inherit', windowsHide:true});
+const app = 'dist/win-unpacked';
+const name = 'Bliss-Setup-' + version + '.exe';
+const zip = 'dist/Bliss.zip';
+const { owner, repo } = build.publish;
+fs.writeFileSync(app + '/resources/app-update.yml',
+  `provider: github\nowner: ${owner}\nrepo: ${repo}\nupdaterCacheDirName: bliss-updater\n`);
+function compile(output, ...options) {
+  run(csc, ['/nologo','/optimize+','/platform:x64','/codepage:65001',
+    '/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll',
+    '/out:' + path.resolve(output), ...options, path.resolve('scripts/BlissSetup.cs')]);
+}
+compile(app + '/Uninstall.exe', '/target:winexe','/define:REMOVE');
+compile('dist/pack.exe','/define:PACK');
+fs.rmSync(zip, {force:true});
+try {
+  run('dist/pack.exe',[app,zip]);
+  compile('dist/' + name,'/target:winexe','/resource:' + path.resolve(zip) + ',Bliss.zip');
+} finally {
+  fs.rmSync(zip, {force:true});
+  fs.rmSync('dist/pack.exe', {force:true});
+}
+const bytes = fs.readFileSync('dist/' + name);
+const sha512 = crypto.createHash('sha512').update(bytes).digest('base64');
+fs.writeFileSync('dist/latest.yml', `version: ${version}
+files:
+  - url: ${name}
+    sha512: ${sha512}
+    size: ${bytes.length}
+path: ${name}
+sha512: ${sha512}
+releaseDate: '${new Date().toISOString()}'
+`);

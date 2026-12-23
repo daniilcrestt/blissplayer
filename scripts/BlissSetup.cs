@@ -1,0 +1,105 @@
+﻿using System;
+using System.IO;
+using System.IO.Compression;
+using System.Diagnostics;
+using System.Reflection;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+class BlissSetup {
+    static readonly string Root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "BlissDesktop");
+    static readonly string Target = Path.Combine(Root, "app");
+    const string Key = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\BlissDesktop";
+    static string Link(Environment.SpecialFolder folder) {
+        return Path.Combine(Environment.GetFolderPath(folder), "Bliss.lnk");
+    }
+    static void Register() {
+        var exe = Path.Combine(Target, "Bliss.exe");
+        dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+        foreach (var folder in new[]{Environment.SpecialFolder.Programs, Environment.SpecialFolder.DesktopDirectory}) {
+            dynamic shortcut = shell.CreateShortcut(Link(folder));
+            shortcut.TargetPath = exe;
+            shortcut.WorkingDirectory = Target;
+            shortcut.IconLocation = exe + ",0";
+            shortcut.Save();
+        }
+        using (var key = Registry.CurrentUser.CreateSubKey(Key)) {
+            key.SetValue("DisplayName", "Bliss");
+            key.SetValue("DisplayVersion", FileVersionInfo.GetVersionInfo(exe).ProductVersion);
+            key.SetValue("DisplayIcon", exe);
+            key.SetValue("InstallLocation", Target);
+            key.SetValue("UninstallString", "\"" + Path.Combine(Target,"Uninstall.exe") + "\"");
+        }
+    }
+    static void RemoveApp(string dir) {
+        if (!File.Exists(Path.Combine(dir, ".bliss-install"))) throw new IOException("Unknown application directory");
+        Directory.Delete(dir, true);
+    }
+    [STAThread]
+    static int Main(string[] args) {
+        try {
+#if PACK
+            ZipFile.CreateFromDirectory(args[0], args[1], CompressionLevel.Optimal, false);
+#elif REMOVE
+            var self = Assembly.GetExecutingAssembly().Location;
+            if (Path.GetDirectoryName(self) == Target) {
+                if (MessageBox.Show("Удалить Bliss? Личные данные останутся на компьютере.", "Bliss", MessageBoxButtons.YesNo) != DialogResult.Yes) return 0;
+                var copy = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".exe");
+                File.Copy(self,copy);
+                Process.Start(new ProcessStartInfo(copy, "--remove") { WorkingDirectory = Path.GetTempPath() });
+                return 0;
+            }
+            if (Array.IndexOf(args,"--remove") < 0) return 1;
+            System.Threading.Thread.Sleep(800);
+            RemoveApp(Target);
+            foreach (var folder in new[]{Environment.SpecialFolder.Programs, Environment.SpecialFolder.DesktopDirectory}) {
+                var link = Link(folder);
+                dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+                if (File.Exists(link) && shell.CreateShortcut(link).TargetPath == Path.Combine(Target,"Bliss.exe")) File.Delete(link);
+            }
+            Registry.CurrentUser.DeleteSubKeyTree(Key,false);
+#else
+            bool update = Array.IndexOf(args, "--updated") >= 0;
+            string stage = Path.Combine(Root, Guid.NewGuid().ToString());
+            string backup = stage + ".old";
+            Directory.CreateDirectory(stage);
+            try {
+                using (var data = Assembly.GetExecutingAssembly().GetManifestResourceStream("Bliss.zip"))
+                using (var zip = new ZipArchive(data, ZipArchiveMode.Read)) zip.ExtractToDirectory(stage);
+                File.WriteAllText(Path.Combine(stage,".bliss-install"), "Bliss");
+                if (!update) {
+                    var start = new ProcessStartInfo(Path.Combine(stage,"Bliss.exe"), "--bliss-setup") { WorkingDirectory = stage, UseShellExecute = false };
+                    using (var ui = Process.Start(start)) {
+                        ui.WaitForExit();
+                        if (ui.ExitCode != 42) return ui.ExitCode;
+                    }
+                }
+                if (Directory.Exists(Target)) {
+                    if (!File.Exists(Path.Combine(Target,".bliss-install"))) throw new IOException("Папка установки занята.");
+                    Directory.Move(Target, backup);
+                }
+                try {
+                    Directory.Move(stage,Target);
+                    Register();
+                    Process.Start(new ProcessStartInfo(Path.Combine(Target,"Bliss.exe")) { WorkingDirectory = Target });
+                } catch {
+                    if (Directory.Exists(Target)) Directory.Move(Target,stage);
+                    if (Directory.Exists(backup)) Directory.Move(backup,Target);
+                    throw;
+                }
+                if (Directory.Exists(backup)) RemoveApp(backup);
+            } finally {
+                if (Directory.Exists(stage)) Directory.Delete(stage,true);
+            }
+#endif
+            return 0;
+        } catch (Exception e) {
+#if PACK
+            Console.Error.WriteLine(e);
+#else
+            MessageBox.Show(e.Message, "Bliss", MessageBoxButtons.OK, MessageBoxIcon.Error);
+#endif
+            return 1;
+        }
+    }
+}
