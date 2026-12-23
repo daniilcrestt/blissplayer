@@ -12,7 +12,7 @@
 | CLOUDFLARE_API_TOKEN | Деплой Workers в аккаунт проекта с правом редактирования Workers Scripts |
 | BLISS_CRYPTOBOT_TOKEN | Crypto Pay. Можно пропустить, если BLISS_PAYMENT_URL указывает на уже настроенный платёжный сервер |
 
-В [Actions Variables](https://github.com/daniilcrestt/blissplayer/settings/variables/actions) задайте CLOUDFLARE_ACCOUNT_ID для аккаунта, которому принадлежит blissplayer-app.workers.dev. Необязательные BLISS_PAYMENT_URL и BLISS_ACCESS_URL задают адреса платёжного сервера и сервера прав.
+В [Actions Variables](https://github.com/daniilcrestt/blissplayer/settings/variables/actions) или Secrets задайте CLOUDFLARE_ACCOUNT_ID для аккаунта, которому принадлежит blissplayer-app.workers.dev. Если ID отсутствует, Wrangler должен видеть ровно один аккаунт. Необязательные BLISS_PAYMENT_URL и BLISS_ACCESS_URL задают адреса платёжного сервера и сервера прав.
 
 ## Как работает релиз
 

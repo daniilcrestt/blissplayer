@@ -29,7 +29,7 @@ function settings(env) {
 async function deploy(env) {
   if(env.GITHUB_ACTIONS!=='true') throw Error('Run in GitHub Actions');
   const required=['DISCORD_CLIENT_ID','DISCORD_CLIENT_SECRET','GOOGLE_CLIENT_ID','GOOGLE_CLIENT_SECRET',
-    'SOUNDCLOUD_CLIENT_ID','BLISS_LOCAL_AI_KEY','CLOUDFLARE_API_TOKEN','CLOUDFLARE_ACCOUNT_ID'];
+    'SOUNDCLOUD_CLIENT_ID','BLISS_LOCAL_AI_KEY','CLOUDFLARE_API_TOKEN'];
   if(!env.PAYMENT_URL) required.push('BLISS_CRYPTOBOT_TOKEN');
   const missing=required.filter(name=>!env[name]?.trim());
   if(missing.length) throw Error('::error::Missing configuration: '+missing.join(', '));
@@ -38,6 +38,18 @@ async function deploy(env) {
   const cli=path.join(env.RUNNER_TEMP,'bliss-cli/node_modules/wrangler/bin/wrangler.js');
   const childEnv={...env,WRANGLER_SEND_METRICS:'false',CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV:'false'};
   for(const k of [...Object.keys(services),'BLISS_CRYPTOBOT_TOKEN']) delete childEnv[k];
+  if(!childEnv.CLOUDFLARE_ACCOUNT_ID?.trim()){
+    delete childEnv.CLOUDFLARE_ACCOUNT_ID;
+    const info=spawnSync(process.execPath,[cli,'whoami','--json'],{
+      env:{...childEnv,WRANGLER_HIDE_BANNER:'true'},cwd:env.RUNNER_TEMP,encoding:'utf8',timeout:30000
+    });
+    let accounts;
+    try { accounts=JSON.parse(info.stdout).accounts; } catch {}
+    if(info.status!==0 || accounts?.length!==1 || !/^[a-f0-9]{32}$/i.test(accounts[0]?.id))
+      throw Error('::error::Set CLOUDFLARE_ACCOUNT_ID. Cannot identify a single account.');
+    childEnv.CLOUDFLARE_ACCOUNT_ID=accounts[0].id;
+  }
+  console.log('::add-mask::'+childEnv.CLOUDFLARE_ACCOUNT_ID);
   function upload(config,values) {
     const dir=fs.mkdtempSync(path.join(env.RUNNER_TEMP,'bliss-worker-'));
     const file=path.join(dir,'bindings.json');
