@@ -32,7 +32,17 @@ async function lyrics(request,env) {
     body:JSON.stringify({model,messages:[{role:'system',content:SYSTEM},{role:'user',content:user}],
       temperature:0.2,max_tokens:2048,response_format:{type:'json_object'}})
   });
-  if(!res.ok) return reject(res.status);
+  if(!res.ok){
+    // Не пробрасываем сырой текст провайдера (может содержать служебные детали),
+    // но известные коды пермишенов переводим в понятную подсказку для приложения.
+    let code='';
+    try { code=(await res.json())?.error?.code||''; } catch {}
+    const hints={
+      model_permission_blocked_org:'Модель ИИ заблокирована на уровне организации Groq: разрешите openai/gpt-oss в Settings → Organization → Limits',
+      model_permission_blocked_project:'Модель ИИ заблокирована на уровне проекта Groq: разрешите openai/gpt-oss в Settings → Projects → Limits'
+    };
+    return hints[code]?respond({error:{message:hints[code],code}},res.status):reject(res.status);
+  }
   const content=(await res.json()).choices?.[0]?.message?.content;
   return typeof content==='string'?respond({choices:[{message:{content}}]}):reject(502);
 }
