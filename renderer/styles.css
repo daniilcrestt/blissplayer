@@ -6,8 +6,8 @@
   --line: rgba(255, 255, 255, .08);
   --line-2: rgba(255, 255, 255, .16);
   --text: #f4f4f2;
-  --dim: rgba(244, 244, 242, .55);
-  --dimmer: rgba(244, 244, 242, .32);
+  --dim: rgba(244, 244, 242, .68);
+  --dimmer: rgba(244, 244, 242, .52);
   --radius: 22px;
   --display: 'Unbounded', 'Manrope', sans-serif;
   --body: 'Manrope', 'Segoe UI', sans-serif;
@@ -416,8 +416,10 @@ body.playing .np-cover { transform: scale(1.02); }
 .eq-band span { font-size: 10px; color: var(--dimmer); font-weight: 700; }
 .eq-curve { position: absolute; inset: 0 0 22px; width: 100%; height: calc(100% - 22px); pointer-events: none; z-index: 0; }
 .pop-eq.off .eq-bands { opacity: .35; pointer-events: none; }
-.presets { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 12px; }
-.presets .chip { height: 28px; padding: 0 12px; font-size: 12px; }
+.presets { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 14px; }
+.presets .chip { flex: 1 0 auto; height: 30px; padding: 0 7px; font-size: 12px; }
+.pop-eq.off .eq-bands { opacity: .65; }
+.eq-band span { color: var(--dim); }
 .cover-ph { display: grid; place-items: center; color: var(--dimmer); background: radial-gradient(circle at 30% 25%, rgba(255,255,255,.09), rgba(255,255,255,.02)); }
 .cover-ph .i { width: 42%; height: 42%; max-width: 64px; max-height: 64px; stroke-width: 1.2; opacity: .7; }
 .q-item-acts { display: flex; align-items: center; gap: 4px; }
@@ -551,6 +553,28 @@ body.playing .np-cover { transform: scale(1.02); }
 #mini, #tabbar { display: none; }
 
 /* --------------------------------------------------------------- responsive */
+@media (min-width: 761px) {
+  #view { container: player-view / size; }
+  @container player-view (max-width: 960px) {
+    .hero canvas { left: 77%; width: min(90cqw, 690px); height: 450px; top: -18px; }
+    .hero::after { background: linear-gradient(90deg, #070707 4%, rgba(7,7,7,.94) 30%, transparent 78%), linear-gradient(transparent 40%, #080808 100%); }
+    .hero-title { font-size: clamp(35px, 6.4cqw, 54px); }
+    .hero-desc { max-width: 46cqw; color: #b8b8b8; }
+    .hero-act small { color: #aaa; }
+  }
+  .np { padding: 18px 24px; gap: clamp(10px, 2.4cqh, 24px); }
+  .np-stage { width: min(80cqw, 420px, max(170px, 89cqh - 250px)); }
+  .np-artist { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  @container player-view (max-height: 580px) {
+    .np-ctl .play-btn { width: 54px; height: 54px; }
+    .np-title { font-size: 22px; }
+    .np { padding: 12px 20px; gap: 10px; }
+  }
+  body:has(.np) #toast { bottom: auto; top: 48px; }
+}
+.room-warning { margin: 10px 8px; padding: 12px; border-radius: 12px; background: var(--surface-2); font-size: 13px; line-height: 1.5; }
+.room-note { color: var(--dim); }
+.room-code { font-size: 26px; letter-spacing: .16em; margin: 4px auto; padding: 12px; border: 1px dashed var(--line-2); border-radius: 12px; background: var(--surface-2); }
 @media (max-width: 1100px) {
   body.panel-open #app { grid-template-columns: 236px 1fr 0; }
   #panel { position: fixed; right: 10px; top: 34px; bottom: 102px; width: 330px; z-index: 50; background: rgba(14,14,14,.96); backdrop-filter: blur(20px); pointer-events: none; transform: translateX(20px); transition: .35s var(--ease); }

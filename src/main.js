@@ -15,7 +15,9 @@ const setupMode = app.isPackaged && process.argv.includes('--bliss-setup');
 const USER = app.getPath('userData');
 const BIN_DIR = path.join(USER, 'bin');
 const YTDLP = path.join(BIN_DIR, 'yt-dlp.exe');
+// Windows treats "cache" and Chromium's "Cache" as the same directory.
 const CACHE_DIR = path.join(USER, 'cache');
+const { audioFiles } = require('./audio-cache');
 const COVERS_DIR = path.join(USER, 'covers');
 const STORE_FILE = path.join(USER, 'bliss-store.json');
 const YTDLP_URL = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe';
@@ -321,13 +323,16 @@ async function related(track) {
 const pending = new Map();
 function cachedFile(track) {
   const prefix = track.id.replace(':', '_') + '.';
-  const f = fs.readdirSync(CACHE_DIR).find(n => n.startsWith(prefix));
+  const f = audioFiles(CACHE_DIR).find(n => n.startsWith(prefix));
   return f ? path.join(CACHE_DIR, f) : null;
 }
 function mediaUrl(file) { return 'bliss://app/media?p=' + encodeURIComponent(file); }
 
 async function resolveTrack(track) {
-  if (track.source === 'local') return { src: mediaUrl(track.path) };
+  if (track.source === 'local') {
+    if (!track.path || !fs.existsSync(track.path)) throw new Error('Файл не найден. Проверьте путь или импортируйте трек заново.');
+    return { src: mediaUrl(track.path) };
+  }
   const hit = cachedFile(track);
   if (hit) return { src: mediaUrl(hit), cached: true };
   if (pending.has(track.id)) return pending.get(track.id);
@@ -340,7 +345,7 @@ async function resolveTrack(track) {
   const job = (async () => {
     const tpl = path.join(CACHE_DIR, track.id.replace(':', '_') + '.%(ext)s');
     const out = await runYtdlp([track.url, '-f', fmt,
-      '-o', tpl, '--no-part', '--no-playlist', '--no-mtime', '--print', 'after_move:filepath'], { timeout: 180000 });
+      '-o', tpl, '--part', '--no-playlist', '--no-mtime', '--print', 'after_move:filepath'], { timeout: 180000 });
     const file = out.trim().split(/\r?\n/).pop();
     if (!file || !fs.existsSync(file)) throw new Error('Не удалось загрузить трек');
     return { src: mediaUrl(file) };
@@ -598,7 +603,10 @@ function heuristicAiCheckLyrics(track, synced, durationSec) {
 }
 
 /* Совместное прослушивание */
-const { openRoom, snapshot } = require('./rooms');
+const { openRoom } = require('./rooms');
+const { generateCode, validCode, rateLimit, busy, limited } = require('./room-channel');
+const allowJoin = rateLimit(6);
+const allowCreate = rateLimit(5);
 let liveRoom = null;
 function closeRoom() {
   const previous = liveRoom;
@@ -608,67 +616,35 @@ function closeRoom() {
 }
 app.on('before-quit', closeRoom);
 
-// Existing self-hosted servers use hello/members/state over WebSocket.
-function customRoom(url, code, host, name, notify) {
-  const ws = new WebSocket(url);
-  const me = {id:crypto.randomUUID(), name};
-  let active=false;
-  const send = data => ws.send(JSON.stringify({code,...data}));
-  const ready = new Promise((resolve,reject)=>{
-    const timer=setTimeout(()=>{reject(Error('Нет ответа от сервера комнат')); ws.close();},12000);
-    ws.onopen=()=>send({type:'hello',member:me,role:host?'host':'guest'});
-    ws.onmessage=ev=>{
-      try {
-        const msg=JSON.parse(ev.data);
-        if (msg.code!==code) return;
-        if (msg.type==='members' && Array.isArray(msg.members)) {
-          if (!active && !host && !msg.members.some(x=>x.id!==me.id)) return;
-          clearTimeout(timer);
-          if (active) notify({__membersOnly:true,members:msg.members});
-          else resolve({code,role:host?'host':'guest',meId:me.id,members:msg.members});
-          active=true;
-        } else if (active && !host && msg.type==='state') {
-          const state=snapshot(msg.state);
-          if (state) notify(state);
-        }
-      } catch {}
-    };
-    ws.onclose=()=>{
-      clearTimeout(timer);
-      if (active) notify({__closed:'Соединение с комнатой закрыто'});
-      else reject(Error('Сервер комнат недоступен'));
-    };
-    ws.onerror=()=>ws.close();
-  });
-  return {ready,close:()=>ws.close(), publish(s) {
-    if (!active || !host || ws.readyState!==1) return false;
-    send({type:'state',state:{...snapshot(s),from:me.id}});
-    return true;
-  }};
-}
 async function startRoom(host, input) {
   if (liveRoom) throw Error('Сначала покиньте текущую комнату');
-  const url=store.settings?.roomServerUrl?.trim();
-  const code=host ? crypto.randomBytes(url?6:16).toString('base64url') : String(input || '').trim();
-  if (!code || code.length>32) throw Error('Введите код комнаты');
-  const name=store.discord?.user?.name || store.google?.user?.name || store.soundcloud?.user?.name || 'Гость';
-  const notify=message=>{
-    if (liveRoom!==connection) return;
-    if (message.__closed) { liveRoom=null; store.room=null; }
-    else if (message.__membersOnly && store.room) store.room.members=message.members;
-    if (win && !win.isDestroyed()) win.webContents.send('room:state',{...message,code});
-  };
-  const connection=url ? customRoom(url,code,host,name,notify) : openRoom({code,host,name,notify});
-  liveRoom=connection;
-  try {
-    const room=await connection.ready;
-    if (liveRoom!==connection) throw Error('Соединение закрыто');
-    store.room=room;
-    return room;
-  } catch (err) {
-    if (liveRoom===connection) closeRoom();
-    throw err;
+  if (!(host ? allowCreate() : allowJoin())) throw Error(limited);
+  const url = store.settings?.roomServerUrl?.trim();
+  if (url && !/^wss:\/\//i.test(url)) throw Error('Укажите адрес MQTT по WSS или очистите его в настройках');
+  const name = store.discord?.user?.name || store.google?.user?.name || store.soundcloud?.user?.name || 'Гость';
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const code = host ? generateCode() : String(input || '').trim();
+    if (!validCode(code)) throw Error('Введите 6 латинских букв или цифр с учётом регистра');
+    const notify = message => {
+      if (liveRoom !== connection) return;
+      if (message.__closed) { liveRoom=null; store.room=null; }
+      else if (message.__membersOnly && store.room) store.room.members=message.members;
+      if (win && !win.isDestroyed()) win.webContents.send('room:state',{...message,code});
+    };
+    const connection = openRoom({code,host,name,notify,url});
+    liveRoom = connection;
+    try {
+      const room = await connection.ready;
+      if (liveRoom !== connection) throw Error('Соединение закрыто');
+      store.room = room;
+      return room;
+    } catch (err) {
+      if (liveRoom !== connection) throw err;
+      closeRoom();
+      if (!host || err.message !== busy) throw err;
+    }
   }
+  throw Error(busy);
 }
 
 /* ---------------------------------------------------------------- lyrics */
@@ -1342,10 +1318,10 @@ function setupIpc() {
   });
   ipcMain.handle('cache:info', async () => {
     let size = 0, count = 0;
-    for (const f of await fsp.readdir(CACHE_DIR)) { try { size += (await fsp.stat(path.join(CACHE_DIR, f))).size; count++; } catch {} }
+    for (const f of audioFiles(CACHE_DIR)) { try { size += (await fsp.stat(path.join(CACHE_DIR, f))).size; count++; } catch {} }
     return { size, count, dir: CACHE_DIR };
   });
-  ipcMain.handle('cache:list', async () => (await fsp.readdir(CACHE_DIR)).map(f => f.replace(/\.[^.]+$/, '').replace('_', ':')));
+  ipcMain.handle('cache:list', () => audioFiles(CACHE_DIR).map(f => f.replace(/\.[^.]+$/, '').replace('_', ':')));
   ipcMain.handle('cache:lookup', (e, track) => {
     if (!track || !track.id) return null;
     if (track.source === 'local') {
@@ -1354,7 +1330,10 @@ function setupIpc() {
     const hit = cachedFile(track);
     return hit ? { src: mediaUrl(hit), cached: true } : null;
   });
-  ipcMain.handle('cache:clear', async () => { for (const f of await fsp.readdir(CACHE_DIR)) await fsp.rm(path.join(CACHE_DIR, f), { force: true }); return true; });
+  ipcMain.handle('cache:clear', async () => {
+    for (const f of audioFiles(CACHE_DIR)) await fsp.unlink(path.join(CACHE_DIR, f));
+    return true;
+  });
   ipcMain.handle('cache:download', async (e, track) => {
     if (!track || !track.id) return { ok: false, error: 'Трек не выбран' };
     if (track.source === 'local') return { ok: false, error: 'Локальный файл уже на диске' };

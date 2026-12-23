@@ -1,11 +1,12 @@
 {
   "name": "bliss",
   "productName": "Bliss",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Bliss — музыкальный плеер: YouTube, SoundCloud и твои файлы в одном окне",
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
+    "test": "node --check src/main.js && node --input-type=module --check < renderer/app.js && node scripts/test-roles.cjs && node scripts/test-player.cjs && node scripts/test-rooms.cjs",
     "dist": "electron-builder --win --dir && node scripts/build-windows.cjs",
     "release": "npm run dist && gh release create v%npm_package_version% --verify-tag --generate-notes dist/Bliss-Setup-%npm_package_version%.exe dist/latest.yml"
   },
@@ -23,6 +24,7 @@
     "electron-updater": "^6.8.11",
     "mqtt": "^5.18.1",
     "music-metadata": "^13.6.2",
+    "secure-remote-password": "^0.3.1",
     "three": "^0.187.0"
   },
   "build": {

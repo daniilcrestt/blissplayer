@@ -312,6 +312,8 @@ function ensureAudioGraph() {
 
 function applyEq() {
   const eq = state.store.settings.eq || { enabled: false, gains: Array(10).fill(0) };
+  const summary = $('#eq-summary');
+  if (summary) summary.textContent = eqSummary(eq);
   ytEngine.setEq(eq);
   if (!eqFilters.length) return;
   eqFilters.forEach((f, i) => {
@@ -508,16 +510,29 @@ function startBackgroundDownload(track, token) {
   });
 }
 
+async function loadAudioSource(src, roomStart) {
+  audio.src = src;
+  if (roomStart?.playing === false) audio.load();
+  if (roomStart?.pos > 0) audio.currentTime = roomStart.pos;
+  if (roomStart?.playing !== false) await audio.play();
+}
+
 async function loadAndPlay(track, roomStart = null) {
   if (!track) return;
   const token = ++state.loadToken;
+  // Don't leave the previous track playing behind the new title during a download.
+  pausePlayback();
+  if (audio.hasAttribute('src')) {
+    audio.removeAttribute('src');
+    audio.load();
+  }
   state.current = track;
   state.currentTracksMap.set(track.id, track);
   document.body.classList.remove('no-track');
   document.body.classList.add('loading');
   updatePlayerChrome();
   highlightCurrentRows();
-  if (state.panelOpen && state.panelTab === 'queue') renderPanel();
+  if (state.panelOpen && state.panelTab !== 'lyrics') renderPanel();
   fetchLyricsFor(track);
   updateMediaSession(track);
 
@@ -531,8 +546,7 @@ async function loadAndPlay(track, roomStart = null) {
       state.backend = 'audio';
       ensureAudioGraph();
       if (track.source !== 'local') state.cachedIds.add(track.id);
-      audio.src = cached.src;
-      await audio.play();
+      await loadAudioSource(cached.src, roomStart);
       if (token !== state.loadToken) return;
       pushHistory(track);
       document.body.classList.remove('loading');
@@ -571,8 +585,7 @@ async function loadAndPlay(track, roomStart = null) {
     if (token !== state.loadToken) return;
     if (!res || !res.src) throw new Error(res?.error || 'Не удалось получить поток');
     if (track.source !== 'local') state.cachedIds.add(track.id);
-    audio.src = res.src;
-    await audio.play();
+    await loadAudioSource(res.src, roomStart);
     if (token !== state.loadToken) return;
     pushHistory(track);
     document.body.classList.remove('loading');
@@ -585,7 +598,7 @@ async function loadAndPlay(track, roomStart = null) {
     document.body.classList.remove('loading');
     document.body.classList.remove('playing');
     updateDownloadStatusUI();
-    toast(e?.message || 'Ошибка воспроизведения', 3500);
+    toast(ipcErr(e), 3500);
   }
 }
 
@@ -634,6 +647,7 @@ async function playPrev() {
 }
 
 async function playNext(auto = false) {
+  if (auto && state.store.room?.role === 'guest') return;
   if (auto && state.sleep.mode === 'track') {
     clearSleep();
     pausePlayback();
@@ -655,19 +669,22 @@ async function playNext(auto = false) {
     await loadAndPlay(state.queue[state.index]);
     return;
   }
+  if (state.repeat === 'all' && state.queue.length) {
+    state.index = 0;
+    await loadAndPlay(state.queue[0]);
+    return;
+  }
   if (state.wave || state.store.settings.autoWave) {
+    const token = state.loadToken;
     const added = await extendWave(state.current);
+    if (token !== state.loadToken) return;
     if (added) {
       state.index++;
       await loadAndPlay(state.queue[state.index]);
       return;
     }
   }
-  if (state.repeat === 'all' && state.queue.length) {
-    state.index = 0;
-    await loadAndPlay(state.queue[0]);
-    return;
-  }
+  if (!auto) toast('Конец очереди');
   if (auto) {
     document.body.classList.remove('playing');
     pausePlayback();
@@ -722,12 +739,16 @@ async function extendWave(seed) {
   if (seed.source !== 'yt' && seed.source !== 'sc') return false;
   state.waveLoading = true;
   try {
+    const queue = state.queue;
     const rel = await bliss.related(seed);
+    if (state.queue !== queue || state.current !== seed) return false;
     const seen = new Set(state.queue.map(t => t.id));
     for (const h of state.store.history.slice(0, 15)) seen.add(h.id);
     const fresh = (rel || []).filter(t => t && !seen.has(t.id) && seen.add(t.id)).slice(0, 15);
     if (fresh.length) {
       state.queue.push(...fresh);
+      state.origQueue.push(...fresh);
+      publishRoomState();
       if (state.panelOpen && state.panelTab === 'queue') renderPanel();
       return true;
     }
@@ -745,17 +766,20 @@ function toggleShuffle() {
       state.index = 0;
     } else {
       state.queue = state.origQueue.slice();
-      state.index = Math.max(0, state.queue.findIndex(t => t.id === state.current.id));
+      const exact = state.queue.indexOf(state.current);
+      state.index = exact >= 0 ? exact : Math.max(0, state.queue.findIndex(t => t.id === state.current.id));
     }
   }
   syncControlStates();
   if (state.panelOpen && state.panelTab === 'queue') renderPanel();
   toast(state.shuffle ? 'Перемешивание включено' : 'Обычный порядок');
+  publishRoomState();
 }
 
 function cycleRepeat() {
   state.repeat = state.repeat === 'off' ? 'all' : state.repeat === 'all' ? 'one' : 'off';
   syncControlStates();
+  if (state.panelOpen && state.panelTab === 'queue') renderPanel();
   toast(state.repeat === 'off' ? 'Повтор выключен' : state.repeat === 'all' ? 'Повторять список' : 'Повторять трек');
 }
 
@@ -774,6 +798,16 @@ function syncControlStates() {
   if ($('#pulse-vol-btn')) $('#pulse-vol-btn').innerHTML = volIc;
 }
 
+function removeQueueItem(idx) {
+  if (!Number.isInteger(idx) || idx < 0 || idx >= state.queue.length || idx === state.index) return;
+  const [removed] = state.queue.splice(idx, 1);
+  const original = state.origQueue.indexOf(removed);
+  if (original !== -1) state.origQueue.splice(original, 1);
+  if (idx < state.index) state.index--;
+  renderPanel();
+  publishRoomState();
+}
+
 function addToQueue(track, playNextPos = false) {
   if (!track) return;
   const clean = stripTrack(track);
@@ -783,7 +817,8 @@ function addToQueue(track, playNextPos = false) {
   }
   if (playNextPos) {
     state.queue.splice(state.index + 1, 0, clean);
-    state.origQueue.push(clean);
+    const current = state.origQueue.indexOf(state.current);
+    state.origQueue.splice(current < 0 ? state.origQueue.length : current + 1, 0, clean);
     toast('Сыграет следующим');
   } else {
     state.queue.push(clean);
@@ -797,6 +832,7 @@ function addToQueue(track, playNextPos = false) {
 function updatePlayerChrome() {
   const t = state.current;
   $('#pl-title').textContent = t ? t.title : 'Ничего не играет';
+  $('#pl-title').title = t?.title || '';
   $('#pl-artist').textContent = t ? t.artist : 'Выбери трек или запусти поток';
   setCoverEl($('#pl-cover'), t?.cover || '');
   $('#mini-title').textContent = t ? t.title : '—';
@@ -807,7 +843,7 @@ function updatePlayerChrome() {
   setCoverEl($('#pulse-cover'), t?.cover || '');
   if (state.route === 'now') {
     const nt = $('.np-title'), na = $('.np-artist'), nc = $('.np-cover'), nl = $('.np-info [data-like-id]');
-    if (nt) nt.textContent = t ? t.title : 'Ничего не играет';
+    if (nt) nt.title = nt.textContent = t ? t.title : 'Ничего не играет';
     if (na) na.textContent = t ? t.artist : 'Выбери трек';
     if (nc) setCoverEl(nc, t?.cover || '');
     if (nl) nl.dataset.likeId = t?.id || '';
@@ -1543,10 +1579,10 @@ function setPanel(open, tab = state.panelTab) {
 
 function publishRoomState() {
   if (state.store.room?.role !== 'host') return;
-  const queue = state.queue.slice();
-  if (state.current && !queue.some(t => t.id === state.current.id)) queue.unshift(state.current);
+  const queue = state.queue.filter(t => t.source !== 'local');
+  if (state.current && state.current.source !== 'local' && !queue.some(t => t.id === state.current.id)) queue.unshift(state.current);
   return bliss.room.publish({
-    queue: queue.filter(t => t.source !== 'local').map(stripTrack),
+    queue: queue.map(stripTrack), index: queue.indexOf(state.current),
     currentId: state.current?.id || null, pos: curTime(), playing: !isPaused()
   }).catch(() => null);
 }
@@ -1578,7 +1614,7 @@ async function applyRemoteRoomState(snap) {
   try {
     state.queue = snap.queue.map(stripTrack);
     state.origQueue = state.queue.slice();
-    state.index = state.queue.findIndex(t => t.id === snap.currentId);
+    state.index = state.queue[snap.index]?.id === snap.currentId ? snap.index : state.queue.findIndex(t => t.id === snap.currentId);
     if (state.index < 0) {
       if (state.current && !isPaused()) await togglePlay();
       return;
@@ -1604,10 +1640,10 @@ function renderRoomPanel(body) {
   const room = state.store.room;
   const serverUrl = state.store.settings?.roomServerUrl || '';
   if (!room?.code) {
-    body.innerHTML = `<div class="ly-empty" style="padding-top:36px"><div class="glyph">${icon('users')}</div><b>Комната совместного прослушивания</b><span>Слушайте музыку вместе с общей очередью</span></div>
+    body.innerHTML = `<div class="ly-empty" style="padding:32px 12px 24px"><div class="glyph">${icon('users')}</div><b>Слушайте вместе</b><span>Введите 6 букв или цифр. Регистр важен.</span></div>
     <div style="display:flex;flex-direction:column;gap:8px;padding:0 10px">
       <button class="btn btn-white" id="room-create">Создать комнату</button>
-      <div style="display:flex;gap:8px"><input id="room-join-code" class="set-input" placeholder="Код комнаты" maxlength="32" style="min-width:0" autocomplete="off" spellcheck="false"><button class="btn btn-ghost" id="room-join">Войти</button></div>
+      <div style="display:flex;gap:8px"><input id="room-join-code" class="set-input" placeholder="Код · 6 символов" maxlength="6" autocapitalize="none" style="min-width:0" autocomplete="off" spellcheck="false"><button class="btn btn-ghost" id="room-join">Войти</button></div>
       <div class="room-note">${serverUrl ? 'Подключение через сервер комнат из настроек.' : 'Через HiveMQ передаются зашифрованные имена и очередь YouTube и SoundCloud. Кто знает код, может войти. Локальные файлы не передаются.'}</div>
     </div>`;
     async function connect(host) {
@@ -1637,6 +1673,7 @@ function renderRoomPanel(body) {
   body.innerHTML = `<div class="q-label">комната · ${esc(room.role === 'host' ? 'вы создатель' : 'гость')}</div>
   <button class="room-code" id="room-copy" title="Скопировать код">${esc(room.code)}</button>
   <div class="room-note" style="text-align:center">Нажмите на код, чтобы скопировать. Воспроизведением управляет создатель.</div>
+  ${room.role === 'host' && state.current?.source === 'local' ? '<div class="room-warning">Этот файл слышите только вы. Чтобы слушать вместе, выберите трек YouTube или SoundCloud.</div>' : ''}
   <div class="q-label">участники (${(room.members || []).length})</div>
   <div class="room-members">${members || '<div class="room-note">Пока только вы</div>'}</div>
   <div style="display:flex;gap:8px;padding:10px">
@@ -1647,7 +1684,7 @@ function renderRoomPanel(body) {
     .then(() => toast('Код скопирован')).catch(() => toast('Не удалось скопировать код'));
   $('#room-sync-now')?.addEventListener('click', async () => {
     const result = await publishRoomState();
-    toast(result?.ok ? 'Очередь отправлена' : 'Нет связи с комнатой');
+    toast(!result?.ok ? 'Нет связи с комнатой' : state.current?.source === 'local' ? 'Локальные файлы не передаются' : 'Очередь отправлена');
   });
   $('#room-leave')?.addEventListener('click', async () => {
     await bliss.room.leave().catch(() => {});
@@ -1682,11 +1719,15 @@ function renderPanel() {
     html += `<div class="q-label">сейчас играет</div>`;
     html += queueRowHtml(state.current, state.index, true);
   }
-  html += `<div class="q-label" style="display:flex;align-items:center;justify-content:space-between"><span>далее${upcoming.length ? ` · ${upcoming.length}` : ''}</span>${state.current ? `<button class="ly-sync-btn" data-action="fill-related">Похожие</button>` : ''}</div>`;
+  const canRecommend = ['yt', 'sc'].includes(state.current?.source);
+  html += `<div class="q-label" style="display:flex;align-items:center;justify-content:space-between"><span>далее${upcoming.length ? ` · ${upcoming.length}` : ''}</span>${canRecommend ? `<button class="ly-sync-btn" data-action="fill-related">Похожие</button>` : ''}</div>`;
   if (upcoming.length) {
     html += `<div class="tracks">${upcoming.map((t, k) => queueRowHtml(t, state.index + 1 + k, false)).join('')}</div>`;
   } else {
-    html += `<div class="ly-empty" style="padding:36px 12px"><span>${state.store.settings.autoWave || state.wave ? 'Подберу похожие треки автоматически' : 'Конец очереди'}</span></div>`;
+    const next = state.repeat === 'all' ? 'Список начнётся сначала'
+      : state.repeat === 'one' ? 'Повтор текущего трека'
+      : canRecommend && (state.store.settings.autoWave || state.wave) ? 'Подберу похожие треки автоматически' : 'Конец очереди';
+    html += `<div class="ly-empty" style="padding:36px 12px"><span>${next}</span></div>`;
   }
   body.innerHTML = html;
 }
@@ -1695,7 +1736,7 @@ function queueRowHtml(t, qIdx, isCur) {
   return `<div class="trk q-item ${isCur ? 'current' : ''}" data-q-idx="${qIdx}" data-id="${esc(t.id)}">
     ${coverHtml(t.cover, 'trk-img')}
     <div class="trk-meta">
-      <div class="trk-t">${esc(t.title)}</div>
+      <div class="trk-t" title="${esc(t.title)}">${esc(t.title)}</div>
       <div class="trk-s">${srcBadge(t)}<span>${esc(t.artist)}</span></div>
     </div>
     <div class="q-item-acts">
@@ -1781,7 +1822,7 @@ function trackRowHtml(t, i, { big = false, ctx = '' } = {}) {
     <div class="trk-n"><span>${big ? String(i + 1).padStart(2, '0') : i + 1}</span>${icon('play')}<div class="bars"><i></i><i></i><i></i></div></div>
     ${coverHtml(t.cover, 'trk-img')}
     <div class="trk-meta">
-      <div class="trk-t">${esc(t.title)}</div>
+      <div class="trk-t" title="${esc(t.title)}">${esc(t.title)}</div>
       <div class="trk-s">${srcBadge(t)}${cached ? '<i class="cached-dot" title="В кэше"></i>' : ''}<span>${esc(t.artist)}</span></div>
     </div>
     <div class="trk-acts">
@@ -1951,6 +1992,12 @@ async function loadTrending(force = false) {
 
 /* SEARCH */
 let searchDebounce = null;
+let searchGeneration = 0;
+function cancelSearch() {
+  clearTimeout(searchDebounce);
+  searchGeneration++;
+  state.searchLoading = false;
+}
 function renderSearch(root) {
   root.innerHTML = `<div class="view">
     <div class="h1">Поиск</div>
@@ -1972,7 +2019,7 @@ function renderSearch(root) {
   input.addEventListener('input', () => {
     state.searchQuery = input.value;
     clearBtn.hidden = !state.searchQuery;
-    clearTimeout(searchDebounce);
+    cancelSearch();
     if (!state.searchQuery.trim()) {
       state.searchResults = [];
       state.searchErr = '';
@@ -1988,6 +2035,7 @@ function renderSearch(root) {
     }
   });
   clearBtn.addEventListener('click', () => {
+    cancelSearch();
     state.searchQuery = '';
     input.value = '';
     clearBtn.hidden = true;
@@ -2017,7 +2065,7 @@ function searchBodyHtml() {
       ${recent.length ? `<div class="h2">Недавно слушали</div><div class="tracks">${recent.map((t, i) => trackRowHtml(t, i, { ctx: 'search-hist' })).join('')}</div>` : ''}
     `;
   }
-  if (state.searchErr) {
+  if (state.searchErr && !state.searchResults.length) {
     return `<div class="empty"><div class="glyph">${icon('search')}</div><b>Ошибка поиска</b><span>${esc(state.searchErr)}</span></div>`;
   }
   if (!state.searchResults.length) {
@@ -2028,9 +2076,10 @@ function searchBodyHtml() {
 }
 
 async function runSearch() {
+  cancelSearch();
   const q = state.searchQuery.trim();
   if (!q) return;
-  const reqId = (runSearch._id = (runSearch._id || 0) + 1);
+  const reqId = searchGeneration;
   state.searchLoading = true;
   state.searchErr = '';
   const body = $('#search-body');
@@ -2064,12 +2113,12 @@ async function runSearch() {
 
   try {
     const online = await bliss.search(q, onlineSrc);
-    if (reqId !== runSearch._id) return;
+    if (reqId !== searchGeneration) return;
     state.searchResults = state.searchSource === 'all' ? [...localHits, ...(online || [])] : (online || []);
   } catch (e) {
-    if (reqId !== runSearch._id) return;
-    state.searchErr = e?.message || 'Проверь подключение к интернету';
-    state.searchResults = localHits;
+    if (reqId !== searchGeneration) return;
+    state.searchErr = ipcErr(e);
+    state.searchResults = state.searchSource === 'all' ? localHits : [];
   }
   state.searchLoading = false;
   if (state.route === 'search') $('#search-body').innerHTML = searchBodyHtml();
@@ -2093,7 +2142,7 @@ function renderNow(root) {
     </div>
     <div class="np-info">
       <div>
-        <div class="np-title">${esc(t ? t.title : 'Ничего не играет')}</div>
+        <div class="np-title" title="${esc(t?.title)}">${esc(t ? t.title : 'Ничего не играет')}</div>
         <div class="np-artist">${esc(t ? t.artist : 'Выбери трек или запусти волну')}</div>
       </div>
       <button class="icon-btn ${t && isLiked(t.id) ? 'liked' : ''}" data-like-id="${esc(t?.id || '')}" id="np-like" title="В любимое">${icon('heart')}</button>
@@ -2494,6 +2543,11 @@ function bindAccounts() {
   });
 }
 
+function eqSummary(eq) {
+  if (!eq?.enabled) return 'Выключен';
+  return 'Включён · ' + (EQ_PRESETS.find(p => p.id === eq.preset)?.name || 'Свои настройки');
+}
+
 function renderSettings(root) {
   const s = state.store.settings;
   root.innerHTML = `<div class="view">
@@ -2537,7 +2591,7 @@ function renderSettings(root) {
     <div class="h2">Звук</div>
     <div class="set-group">
       <div class="set-row">
-        <div><b>10-полосный эквалайзер</b><small>${s.eq?.enabled ? 'Включён' : 'Выключен'} · пресет: ${esc(EQ_PRESETS.find(p => p.id === s.eq?.preset)?.name || 'Свой')}</small></div>
+        <div><b>10-полосный эквалайзер</b><small id="eq-summary">${esc(eqSummary(s.eq))}</small></div>
         <button class="btn btn-ghost sm" data-pop="eq">Открыть</button>
       </div>
       <div class="set-row">
@@ -2581,7 +2635,7 @@ function renderSettings(root) {
     <div class="h2">Комнаты совместного прослушивания</div>
     <div class="set-group">
       <div class="set-row">
-        <div><b>Сервер комнат (WebSocket)</b><small>Оставьте пустым для автоматического подключения через HiveMQ. Свой сервер должен поддерживать протокол Bliss.</small></div>
+        <div><b>Сервер комнат (MQTT по WSS)</b><small>Оставьте пустым для автоматического подключения через HiveMQ. Для своего сервера нужен MQTT по WSS с доставкой собственных сообщений.</small></div>
       </div>
       <div class="set-row">
         <input class="set-input" id="room-server-url" placeholder="wss://…" value="${esc(s.roomServerUrl || '')}">
@@ -2612,6 +2666,7 @@ function renderSettings(root) {
       if (k === 'autoWave') {
         s.autoWave = s.autoWave === false ? true : false;
         btn.classList.toggle('on', s.autoWave);
+        if (state.panelOpen && state.panelTab === 'queue') renderPanel();
       } else if (k === 'ytWebview') {
         s.ytWebview = s.ytWebview === false ? true : false;
         btn.classList.toggle('on', s.ytWebview);
@@ -2639,8 +2694,16 @@ function renderSettings(root) {
   }).catch(() => {});
 
   $('#clear-cache')?.addEventListener('click', () => confirmModal('Очистить кэш?', 'Скачанные аудиофайлы будут удалены и загрузятся заново при прослушивании.', 'Очистить', async () => {
-    await bliss.cache.clear();
+    try { await bliss.cache.clear(); }
+    catch (err) {
+      await refreshCachedIds();
+      updateDownloadStatusUI();
+      toast('Часть файлов занята. Остановите воспроизведение и повторите попытку.');
+      return;
+    }
     state.cachedIds.clear();
+    state.lastPrefetchId = '';
+    updateDownloadStatusUI();
     toast('Кэш очищен');
     renderView();
   }));
@@ -2689,7 +2752,8 @@ function renderSettings(root) {
       if (di) di.textContent = st.premium.active ? `Безлимитно (Premium) · скачано: ${dlCount}` : `Использовано: ${dlCount} / ${FREE_DOWNLOAD_LIMIT} (Free)`;
       const qn = $('#set-quality-note');
       if (qn) qn.textContent = st.premium.active ? 'Premium: доступно качество до максимума источника' : 'Free: максимум 128 кбит/с · в Premium — до максимума источника';
-      $$('#set-quality button').forEach(b => b.classList.toggle('active', b.dataset.q === (s.audioQuality || 'max')));
+      const quality = st.premium.active ? (s.audioQuality || 'max') : '128';
+      $$('#set-quality button').forEach(b => b.classList.toggle('active', b.dataset.q === quality));
       renderProfile();
     } catch {}
   };
@@ -2714,6 +2778,7 @@ function renderSettings(root) {
   $('#room-server-save')?.addEventListener('click', async () => {
     const url = $('#room-server-url')?.value || '';
     if (state.store.room) return toast('Сначала покиньте комнату');
+    if (url.trim() && !/^wss:\/\//i.test(url.trim())) return toast('Укажите адрес wss:// или оставьте поле пустым');
     s.roomServerUrl = url.trim();
     saveSettings();
     await bliss.room.setServer(url).catch(() => null);
@@ -2774,7 +2839,7 @@ function closeModal() { $('#modal').hidden = true; $('#modal').innerHTML = ''; $
 function positionPopup(el, anchor) {
   const r = anchor.getBoundingClientRect();
   el.hidden = false;
-  const er = el.getBoundingClientRect();
+  const er = { width: el.offsetWidth, height: el.offsetHeight };
   let left = r.left + r.width / 2 - er.width / 2;
   let top = r.top - er.height - 10;
   if (top < 40) top = r.bottom + 8;
@@ -2915,7 +2980,7 @@ function openAddTracksModal(targetPlId) {
     return `<div class="picker-row" data-p-row="${esc(t.id)}">
       ${coverHtml(t.cover, 'trk-img')}
       <div class="trk-meta">
-        <div class="trk-t">${esc(t.title)}</div>
+        <div class="trk-t" title="${esc(t.title)}">${esc(t.title)}</div>
         <div class="trk-s">${srcBadge(t)}<span>${esc(t.artist)}</span></div>
       </div>
       <div class="trk-d">${t.duration ? fmtTime(t.duration) : ''}</div>
@@ -3835,12 +3900,7 @@ function wireEvents() {
     const qRm = e.target.closest('[data-q-rm]');
     if (qRm) {
       e.stopPropagation();
-      const idx = Number(qRm.dataset.qRm);
-      if (idx >= 0 && idx < state.queue.length && idx !== state.index) {
-        state.queue.splice(idx, 1);
-        if (idx < state.index) state.index--;
-        renderPanel();
-      }
+      removeQueueItem(Number(qRm.dataset.qRm));
       return;
     }
 
@@ -3966,7 +4026,7 @@ function wireEvents() {
   // Keyboard shortcuts
   document.addEventListener('keydown', e => {
     const typing = ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName);
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+    if ((e.ctrlKey || e.metaKey) && e.code === 'KeyF' && $('#modal').hidden) {
       e.preventDefault();
       if ($('#app').hidden) return;
       if (state.pulseOpen) closePulse();
@@ -3981,6 +4041,7 @@ function wireEvents() {
       return;
     }
     if (typing || $('#app').hidden || !$('#modal').hidden) return;
+    if ((e.ctrlKey || e.metaKey || e.altKey) && !['ArrowLeft','ArrowRight'].includes(e.key)) return;
     if (state.pulseOpen && /^[1-4]$/.test(e.key)) { setPulseMode(Number(e.key) - 1, true); return; }
     if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
     else if (e.key === 'ArrowRight' && e.ctrlKey) { e.preventDefault(); playNext(false); }
