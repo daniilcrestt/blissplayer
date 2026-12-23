@@ -491,13 +491,72 @@ async function startPaymentFlow(amount, wantPremium) {
   return { ok: true, url: invoice.url };
 }
 
-/* ИИ-проверка лирики/таймингов (эвристика v1; шов для настоящей ИИ-модели — та же сигнатура) */
-function aiCheckLyrics(track, synced, durationSec) {
+/* ИИ-проверка лирики/таймингов: локальная модель (OpenAI-совместимый API) с откатом на эвристики */
+const LOCAL_AI_URL = 'http://127.0.0.1:8888/v1/chat/completions';
+const LOCAL_AI_MODEL = 'unsloth/gpt-oss-20b-GGUF:UD-Q4_K_XL';
+const LOCAL_AI_TIMEOUT_MS = 60000;
+
+function parseJsonLoose(text) {
+  if (!text) return null;
+  const cleaned = String(text).replace(/<think>[\s\S]*?<\/think>/g, '');
+  try { return JSON.parse(cleaned); } catch {}
+  const m = cleaned.match(/\{[\s\S]*\}/);
+  if (!m) return null;
+  try { return JSON.parse(m[0]); } catch { return null; }
+}
+
+async function aiCheckViaLocalModel(track, synced, durationSec) {
+  const lines = Array.isArray(synced) ? synced : [];
+  if (!lines.length) return null;
+  const dur = Number(durationSec) || 0;
+  const listing = lines.map((l, i) => `${i + 1}. [${(Number(l?.t) || 0).toFixed(2)}s] ${String(l?.text || '')}`).join('\n');
+  const system = 'Ты проверяешь синхронизированные тексты песен. Отвечай только JSON: {"score":0-100,"verdict":"ok|warn|fail","confidence":0.0-1.0,"issues":["..."]}. Ищи реальные проблемы: пропущенные или дублирующиеся строки; странные паузы или наложения таймингов (две строки на одной секунде, слишком большой разрыв там, где должен быть вокал); лишние строки, мусор и метаданные с Genius, не относящиеся к тексту песни; тайминги вне длительности трека и немонотонность. Issues пиши по-русски, конкретно, со ссылкой на номер строки и секунду. Если проблем нет — score 95-100, verdict ok, issues []. Никакого текста вне JSON.';
+  const user = `Трек: ${track?.artist || 'неизвестен'} — ${track?.title || 'неизвестен'}\nДлительность трека: ${dur ? dur.toFixed(1) + 's' : 'неизвестна'}\nСтроки (номер, тайминг, текст):\n${listing}`;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), LOCAL_AI_TIMEOUT_MS);
+  let res;
+  try {
+    res = await fetch(LOCAL_AI_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer not-needed' },
+      body: JSON.stringify({
+        model: LOCAL_AI_MODEL,
+        messages: [
+          { role: 'system', content: system },
+          { role: 'user', content: user }
+        ],
+        temperature: 0.2,
+        max_tokens: 700
+      }),
+      signal: ctrl.signal
+    });
+  } finally { clearTimeout(timer); }
+  if (!res.ok) return null;
+  const data = await res.json().catch(() => null);
+  const content = data?.choices?.[0]?.message?.content || '';
+  const parsed = parseJsonLoose(content);
+  if (!parsed || typeof parsed.score !== 'number' || !Number.isFinite(parsed.score)) return null;
+  const score = Math.max(0, Math.min(100, Math.round(parsed.score)));
+  const verdict = ['ok', 'warn', 'fail'].includes(parsed.verdict) ? parsed.verdict : (score >= 80 ? 'ok' : score >= 50 ? 'warn' : 'fail');
+  const confidence = Math.max(0, Math.min(1, Number(parsed.confidence) || 0.75));
+  const issues = Array.isArray(parsed.issues) ? parsed.issues.map(x => String(x)).filter(Boolean).slice(0, 8) : [];
+  return { score, verdict, confidence, issues, lines: lines.length, checkedAt: Date.now(), source: 'local-model' };
+}
+
+async function aiCheckLyrics(track, synced, durationSec) {
+  try {
+    const modelResult = await aiCheckViaLocalModel(track, synced, durationSec);
+    if (modelResult) return modelResult;
+  } catch {}
+  return heuristicAiCheckLyrics(track, synced, durationSec);
+}
+
+function heuristicAiCheckLyrics(track, synced, durationSec) {
   const issues = [];
   let score = 100;
   const lines = Array.isArray(synced) ? synced : [];
   const dur = Number(durationSec) || 0;
-  if (!lines.length) return { score: 0, verdict: 'fail', confidence: 0.4, issues: ['Нет синхронизированных строк'], lines: 0, checkedAt: Date.now() };
+  if (!lines.length) return { score: 0, verdict: 'fail', confidence: 0.4, issues: ['Нет синхронизированных строк'], lines: 0, checkedAt: Date.now(), source: 'heuristic' };
   const flag = (cond, msg, pts) => { if (cond) { issues.push(msg); score -= pts; } };
   let nonMono = false, outOfRange = false, emptyCount = 0, dupCount = 0, hugeGaps = 0;
   for (let i = 0; i < lines.length; i++) {
@@ -526,7 +585,8 @@ function aiCheckLyrics(track, synced, durationSec) {
     confidence: lines.length >= 12 ? 0.85 : 0.6,
     issues: [...new Set(issues)].slice(0, 8),
     lines: lines.length,
-    checkedAt: Date.now()
+    checkedAt: Date.now(),
+    source: 'heuristic'
   };
 }
 
@@ -1250,9 +1310,9 @@ function setupIpc() {
   ipcMain.handle('support:status', () => supportStatus());
     ipcMain.handle('support:pay-start', (e, amount, wantPremium) => startPaymentFlow(amount, wantPremium));
   ipcMain.handle('support:pay-cancel', () => { stopPaymentServer(); return true; });
-ipcMain.handle('lyrics:ai-check', (e, track, synced, durationSec) => aiCheckLyrics(track, synced, durationSec));
-  ipcMain.handle('lyrics:report', (e, track, kind, comment, synced, durationSec) => {
-    const ai = aiCheckLyrics(track, synced, durationSec);
+  ipcMain.handle('lyrics:ai-check', async (e, track, synced, durationSec) => aiCheckLyrics(track, synced, durationSec));
+  ipcMain.handle('lyrics:report', async (e, track, kind, comment, synced, durationSec) => {
+    const ai = await aiCheckLyrics(track, synced, durationSec);
     store.moderation = Array.isArray(store.moderation) ? store.moderation : [];
     const report = {
       id: crypto.randomBytes(4).toString('hex'),

@@ -1316,7 +1316,7 @@ function openAiLyricsModal(res, track) {
   m.innerHTML = `<div class="modal-box">
     <div class="picker-head"><h3>ИИ-проверка текста</h3><button class="icon-btn sm" id="ai-close" title="Закрыть">${icon('x')}</button></div>
     <div style="padding:6px 12px;font-size:13px;color:var(--dim);line-height:1.6">${esc(track?.artist || '')} — ${esc(track?.title || '')}<br>
-    Оценка: <b style="color:var(--text)">${res.score}/100</b> · вердикт: <b style="color:var(--text)">${esc(res.verdict)}</b> · уверенность: ${Math.round((res.confidence || 0) * 100)}% · строк: ${res.lines || 0}</div>
+    Оценка: <b style="color:var(--text)">${res.score}/100</b> · вердикт: <b style="color:var(--text)">${esc(res.verdict)}</b> · уверенность: ${Math.round((res.confidence || 0) * 100)}% · строк: ${res.lines || 0}${res.source ? ` · источник: ${res.source === 'local-model' ? 'локальная модель' : 'эвристика (сервер недоступен)'}` : ''}</div>
     <div style="padding:4px 12px">${issues}</div>
     <div class="room-note">Проверка выполняется в main (эвристики таймингов/текста). Для продакшена сюда подключается настоящая ИИ-модель — сигнатура та же.</div>
     <div style="display:flex;justify-content:flex-end;padding:10px 12px"><button class="btn btn-white sm" id="ai-ok">Понятно</button></div>
