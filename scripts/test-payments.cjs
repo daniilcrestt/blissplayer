@@ -18,6 +18,7 @@ async function test() {
       return worker.fetch(request,env);
     }
     assert.equal(new URL(url).origin,'https://pay.crypt.bot');
+    assert.equal(opts.redirect,'manual');
     assert.equal(opts.headers['Crypto-Pay-API-Token'],'fixture');
     if (url.endsWith('/getMe')) return Response.json({ok:true});
     const body=JSON.parse(opts.body);

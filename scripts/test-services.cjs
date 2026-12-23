@@ -30,6 +30,7 @@ async function test(){
     for(const grant of ['authorization_code','refresh_token']){
       global.fetch=async(url,opts)=>{
         assert.equal(url,TOKEN_URL[svc]);
+        assert.equal(opts.redirect,'manual');
         assert.equal(opts.body.get('client_secret'),svc+'-private');
         assert.equal(opts.body.get('client_id'),svc+'-id');
         assert.equal(opts.body.get('redirect_uri'),grant==='refresh_token' && svc==='google'?null:REDIRECT[svc]);

@@ -3,7 +3,7 @@ import policy from '../src/access-policy.js';
 const reply=(data,status=200)=>Response.json(data,{status,headers:{'Cache-Control':'no-store'}});
 async function identify(url,token) {
   if (!token) throw Error();
-  const r=await fetch(url,{headers:{Authorization:'Bearer '+token},redirect:'error',signal:AbortSignal.timeout(8000)});
+  const r=await fetch(url,{headers:{Authorization:'Bearer '+token},redirect:'manual',signal:AbortSignal.timeout(8000)});
   if (!r.ok) throw Error();
   return r.json();
 }

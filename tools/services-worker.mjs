@@ -13,7 +13,7 @@ async function oauth(request,env,svc) {
   if (!key || !input.get(key)) return reject();
   const form=new URLSearchParams({client_id,client_secret,grant_type,[key]:input.get(key)});
   if (key==='code' || svc!=='google') form.set('redirect_uri',REDIRECT[svc]);
-  const res=await fetch(TOKEN_URL[svc],{method:'POST',redirect:'error',signal:AbortSignal.timeout(15000),
+  const res=await fetch(TOKEN_URL[svc],{method:'POST',redirect:'manual',signal:AbortSignal.timeout(15000),
     headers:{Accept:'application/json','Content-Type':'application/x-www-form-urlencoded'},body:form});
   if (!res.ok) return reject(401);
   const {access_token,refresh_token,expires_in}=await res.json();
@@ -27,7 +27,7 @@ async function lyrics(request,env) {
   if (!MODELS.includes(model) || typeof user!=='string' || !user.startsWith('Трек: ') ||
       !user.includes('Строки (номер, тайминг, текст):') || user.length>30000) return reject();
   const res=await fetch('https://api.groq.com/openai/v1/chat/completions',{
-    method:'POST',redirect:'error',signal:AbortSignal.timeout(55000),
+    method:'POST',redirect:'manual',signal:AbortSignal.timeout(55000),
     headers:{Authorization:'Bearer '+env.BLISS_LOCAL_AI_KEY,'Content-Type':'application/json'},
     body:JSON.stringify({model,messages:[{role:'system',content:SYSTEM},{role:'user',content:user}],
       temperature:0.2,max_tokens:2048,response_format:{type:'json_object'}})

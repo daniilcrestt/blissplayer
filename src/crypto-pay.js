@@ -20,7 +20,7 @@ function invoiceId(id) {
 }
 async function post(url, body, headers={}) {
   const response = await fetch(url, {
-    method:'POST', redirect:'error', signal:AbortSignal.timeout(10000),
+    method:'POST', redirect:'manual', signal:AbortSignal.timeout(10000),
     headers:{'Content-Type':'application/json', ...headers}, body:JSON.stringify(body)
   });
   if (!response.ok) throw Error('Payment HTTP '+response.status);
