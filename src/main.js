@@ -389,7 +389,7 @@ function supportStatus() {
    Заполняет разработчик перед релизом: токен приложения из @CryptoBot (My Apps).
    env BLISS_CRYPTOBOT_TOKEN перекрывает apiToken (для тестов). */
 const PAYMENT_PROVIDER = {
-  apiToken: process.env.BLISS_CRYPTOBOT_TOKEN || ''
+  apiToken: process.env.BLISS_CRYPTOBOT_TOKEN || '__CRYPTOBOT_TOKEN__'
 };
 
 function grantSupport(amount, wantPremiumFlag, via) {
@@ -409,7 +409,7 @@ function grantSupport(amount, wantPremiumFlag, via) {
 }
 
 function paymentConfigured() {
-  return !!PAYMENT_PROVIDER.apiToken;
+  return !!(PAYMENT_PROVIDER.apiToken && PAYMENT_PROVIDER.apiToken !== '__CRYPTOBOT_TOKEN__');
 }
 
 async function createCryptoBotInvoice({ code, amountDollars }) {
