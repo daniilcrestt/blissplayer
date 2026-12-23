@@ -6,7 +6,6 @@ const os = require('os');
 const fsp = require('fs/promises');
 const crypto = require('crypto');
 const { Readable } = require('stream');
-const http = require('http');
 const { spawn } = require('child_process');
 const { loopbackAuth, postForm } = require('./oauth');
 const { resolveLyrics, searchGeniusCandidates, resolveLyricsByGenius } = require('./lyrics');
@@ -386,12 +385,11 @@ function supportStatus() {
   return { total: s.total || 0, donor: !!s.donor, history: (s.history || []).slice(-10), premium: premiumStatus(), hwid: computeHwid(), accountId: currentAccountId() };
 }
 
-/* Провайдер оплаты — Cryptomus (крипто + карты, регистрация физлица без ФОП).
-   Заполняет разработчик перед релизом: merchantId и apiKey из кабинета Cryptomus.
-   env BLISS_CRYPTOMUS_API_KEY перекрывает apiKey (для тестов). */
+/* Провайдер оплаты — CryptoBot (Crypto Pay, Telegram): инвойсы USDT без бизнеса и KYC.
+   Заполняет разработчик перед релизом: токен приложения из @CryptoBot (My Apps).
+   env BLISS_CRYPTOBOT_TOKEN перекрывает apiToken (для тестов). */
 const PAYMENT_PROVIDER = {
-  merchantId: '',
-  apiKey: process.env.BLISS_CRYPTOMUS_API_KEY || ''
+  apiToken: process.env.BLISS_CRYPTOBOT_TOKEN || ''
 };
 
 function grantSupport(amount, wantPremiumFlag, via) {
@@ -411,142 +409,83 @@ function grantSupport(amount, wantPremiumFlag, via) {
 }
 
 function paymentConfigured() {
-  return !!(PAYMENT_PROVIDER.merchantId && PAYMENT_PROVIDER.apiKey);
+  return !!PAYMENT_PROVIDER.apiToken;
 }
 
-function cryptoApi(path, body) {
-  const payload = JSON.stringify(body);
-  const sign = crypto.createHash('md5').update(Buffer.from(payload).toString('base64') + PAYMENT_PROVIDER.apiKey).digest('hex');
-  return fetch('https://api.cryptomus.com' + path, {
+async function createCryptoBotInvoice({ code, amountDollars }) {
+  const res = await fetch('https://pay.crypt.bot/api/createInvoice', {
     method: 'POST',
-    headers: { merchant: PAYMENT_PROVIDER.merchantId, sign, 'Content-Type': 'application/json' },
-    body: payload
-  });
-}
-
-async function createCryptoInvoice({ code, amountDollars, redirectUrl }) {
-  const res = await cryptoApi('/v1/invoices', {
-    amount: Number(amountDollars).toFixed(2),
-    currency: 'USD',
-    order_id: code,
-    url_return: redirectUrl,
-    lifetime: 3600
+    headers: { 'Content-Type': 'application/json', 'Crypto-Pay-API-Token': PAYMENT_PROVIDER.apiToken },
+    body: JSON.stringify({
+      currency_type: 'crypto',
+      asset: 'USDT',
+      amount: Number(amountDollars).toFixed(2),
+      description: 'Bliss Premium / Donation',
+      payload: code,
+      allow_comments: false
+    })
   });
   const data = await res.json().catch(() => null);
-  const result = data?.result || null;
-  if (!res.ok || !result?.url) return null;
-  return { url: result.url, uuid: result.uuid || '' };
+  const inv = data?.result || null;
+  return inv?.pay_url ? { url: inv.pay_url, id: String(inv.invoice_id || '') } : null;
 }
 
-async function findCryptoInvoicePaid(session) {
-  const body = session.cryptoUuid ? { uuid: session.cryptoUuid } : { order_id: session.code };
-  const res = await cryptoApi('/v1/invoice/info', body);
+async function findCryptoBotPaid(session) {
+  if (!session.invoiceId) return null;
+  const res = await fetch('https://pay.crypt.bot/api/getInvoices?invoice_ids=' + encodeURIComponent(session.invoiceId), {
+    headers: { 'Crypto-Pay-API-Token': PAYMENT_PROVIDER.apiToken }
+  });
   if (!res.ok) return null;
   const data = await res.json().catch(() => null);
-  const r = data?.result || null;
-  if (!r) return null;
-  if (r.status === 'paid' || r.status === 'paid_over') {
-    return { id: r.uuid || session.cryptoUuid || session.code, total: Number(r.amount) || 0 };
-  }
+  const inv = (data?.result?.items || [])[0] || null;
+  if (inv && inv.status === 'paid') return { id: String(inv.invoice_id), total: Number(inv.amount) || 0 };
   return null;
 }
 
-/* Локальный платёжный сервер: слушает 127.0.0.1 только на время оплаты.
-   Premium выдаётся лишь после подтверждения инвойса API провайдера (paid).
-   После выдачи, отмены или таймаута сервер сразу выключается. */
+/* Оплата: инвойс CryptoBot открывается в Telegram, main опрашивает статус.
+   Premium выдаётся только когда API вернёт paid по нашему invoice_id. */
 let paymentSession = null;
 
-function stopPaymentServer() {
+function stopPaymentPolling() {
   if (!paymentSession) return;
   try { clearInterval(paymentSession.pollTimer); } catch {}
   try { clearTimeout(paymentSession.timeoutTimer); } catch {}
-  try { paymentSession.server.close(); } catch {}
   paymentSession = null;
 }
+
+function stopPaymentServer() { stopPaymentPolling(); }
 
 async function pollPaymentOrder() {
   if (!paymentSession) return;
   const session = paymentSession;
   session.polls++;
   let found = null;
-  try { found = await findCryptoInvoicePaid(session); } catch {}
+  try { found = await findCryptoBotPaid(session); } catch {}
   if (!paymentSession || paymentSession !== session) return;
   if (found) {
     const amt = found.total > 0 ? found.total : session.amount;
-    const granted = grantSupport(amt, session.premium, 'cryptomus-' + found.id);
-    stopPaymentServer();
+    const granted = grantSupport(amt, session.premium, 'cryptobot-' + found.id);
+    stopPaymentPolling();
     if (win && !win.isDestroyed()) win.webContents.send('support:activated', { ok: true, premium: granted });
-    return;
   }
-  if (session.successHit && session.polls > 12) {
-    stopPaymentServer();
-    if (win && !win.isDestroyed()) win.webContents.send('support:activated', { ok: false, error: 'Провайдер не подтвердил оплату автоматически' });
-  }
-}
-
-function startPaymentServer(code) {
-  return new Promise((resolve, reject) => {
-    const server = http.createServer((req, res) => {
-      try {
-        const u = new URL(req.url, 'http://127.0.0.1');
-        if (u.pathname === '/success') {
-          if (!paymentSession || u.searchParams.get('code') !== code) {
-            res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' });
-            res.end('<h2>Код не совпал</h2><p>Закрой эту вкладку и вернись в Bliss.</p>');
-            return;
-          }
-          paymentSession.successHit = true;
-          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-          res.end('<!doctype html><meta charset="utf-8"><title>Bliss</title><body style="font-family:sans-serif;background:#0a0a0a;color:#fff;display:grid;place-items:center;height:100vh;margin:0;text-align:center"><div><h2>Оплата получена</h2><p>Можешь возвращаться в Bliss — Premium активируется автоматически.<br>Эта вкладка закроется сама.</p></div><script>setTimeout(function(){window.close()},1500)</script></body>');
-          setTimeout(() => pollPaymentOrder(), 600);
-          return;
-        }
-        if (u.pathname === '/fail') {
-          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-          res.end('<!doctype html><meta charset="utf-8"><title>Bliss</title><body style="font-family:sans-serif;background:#0a0a0a;color:#fff;display:grid;place-items:center;height:100vh;margin:0;text-align:center"><div><h2>Оплата не завершена</h2><p>Можешь возвращаться в Bliss.</p></div></body>');
-          stopPaymentServer();
-          if (win && !win.isDestroyed()) win.webContents.send('support:activated', { ok: false, error: 'Оплата отменена' });
-          return;
-        }
-        res.writeHead(404, { 'Content-Type': 'text/plain' });
-        res.end('not found');
-      } catch (e) {
-        try { res.writeHead(500); res.end(String(e?.message || e)); } catch {}
-      }
-    });
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const port = server.address().port;
-      paymentSession = { server, port, code, amount: 0, premium: false, polls: 0, successHit: false, cryptoUuid: '', pollTimer: null, timeoutTimer: null };
-      resolve(port);
-    });
-  });
 }
 
 async function startPaymentFlow(amount, wantPremium) {
   const amt = Math.round((Number(amount) || 0) * 100) / 100;
   const premium = !!(wantPremium && amt >= 5);
   if (!paymentConfigured()) {
-    return { ok: false, error: 'Оплата ещё не настроена разработчиком: крипто-провайдер (Cryptomus) не подключён к этой сборке (см. README_PAYMENTS.md)' };
+    return { ok: false, error: 'Оплата ещё не настроена разработчиком: CryptoBot не подключён к этой сборке (см. README_PAYMENTS.md)' };
   }
-  stopPaymentServer();
+  stopPaymentPolling();
   const code = crypto.randomBytes(16).toString('hex');
-  const port = await startPaymentServer(code);
-  paymentSession.amount = amt;
-  paymentSession.premium = premium;
-  const invoice = await createCryptoInvoice({
-    code,
-    amountDollars: amt,
-    redirectUrl: 'http://127.0.0.1:' + port + '/success?code=' + code
-  }).catch(() => null);
+  const invoice = await createCryptoBotInvoice({ code, amountDollars: amt }).catch(() => null);
   if (!invoice?.url) {
-    stopPaymentServer();
-    return { ok: false, error: 'Провайдер не создал страницу оплаты' };
+    return { ok: false, error: 'CryptoBot не создал счёт оплаты' };
   }
-  paymentSession.cryptoUuid = invoice.uuid || '';
+  paymentSession = { code, amount: amt, premium, invoiceId: invoice.id, polls: 0, pollTimer: null, timeoutTimer: null };
   paymentSession.pollTimer = setInterval(() => { pollPaymentOrder().catch(() => {}); }, 2500);
   paymentSession.timeoutTimer = setTimeout(() => {
-    stopPaymentServer();
+    stopPaymentPolling();
     if (win && !win.isDestroyed()) win.webContents.send('support:activated', { ok: false, error: 'Время ожидания оплаты истекло (10 минут)' });
   }, 10 * 60 * 1000);
   return { ok: true, url: invoice.url };

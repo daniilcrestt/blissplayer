@@ -1271,7 +1271,7 @@ function openSupportModal() {
       <span style="color:var(--dim)">USD</span>
     </div>
     <label style="display:flex;gap:10px;align-items:flex-start;padding:12px;font-size:13px;color:var(--text);cursor:pointer"><input type="checkbox" id="sup-premium" checked style="margin-top:2px"><span>${esc(premLabel)}</span></label>
-    <div class="room-note">Оплата — на странице провайдера (карты почти любых стран, налоги на стороне провайдера). Premium и значок донатера выдаются только после подтверждения оплаты платёжной системой.</div>
+    <div class="room-note">Оплата — криптой через CryptoBot (Telegram): счёт в USDT открывается в боте, оплатить можно из Telegram-кошелька из любой страны. Premium и значок донатера выдаются только после подтверждения оплаты платёжной системой.</div>
     <div style="display:flex;justify-content:flex-end;gap:8px;padding:10px 12px">
       <button class="btn btn-ghost sm" id="sup-cancel">Отмена</button>
       <button class="btn btn-white sm" id="sup-go">${icon('heart')}<span>Поддержать</span></button>
