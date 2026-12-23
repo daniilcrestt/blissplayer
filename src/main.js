@@ -34,7 +34,7 @@ const DEFAULT_STORE = {
   history: [],
   playlists: [],
   localFiles: [],
-  settings: { volume: 0.8, eq: { enabled: false, preset: 'flat', gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }, sources: { yt: true, sc: true }, lyricsOpen: true, autoWave: true, ytWebview: true, pulseMode: 0 },
+  settings: { volume: 0.8, eq: { enabled: false, preset: 'flat', gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }, sources: { yt: true, sc: true }, lyricsOpen: true, autoWave: true, ytWebview: true, pulseMode: 0, audioQuality: 'max', roomServerUrl: '' },
   // Аккаунты: токены хранятся только здесь, рендерер их не видит (см. publicStore)
   account: { seen: false, via: '' },   // вход в приложение: 'discord' | 'guest'
   discord: null,                       // { access, refresh, expires, user }
@@ -42,7 +42,12 @@ const DEFAULT_STORE = {
   soundcloud: null,
   remote: {},                          // { yt: { playlists: [...] }, sc: { playlists: [...] } }
   pinned: [],                          // id закреплённых плейлистов
-  trendingCache: null                  // { ts, tracks } — «Для тебя» без повторных запросов
+  trendingCache: null,                 // { ts, tracks } — «Для тебя» без повторных запросов
+  support: { total: 0, donor: false, history: [] },   // донаты (пишется только из main)
+  premium: { active: false, since: 0, accountId: '', hwid: '' }, // подписка, привязка к аккаунту+HWID
+  downloads: [],                        // явные скачивания для офлайна (id треков)
+  moderation: [],                       // очередь ИИ-проверенных жалоб на лирику/тайминги
+  room: null                            // активная комната совместного прослушивания
 };
 let store = loadStore();
 let saveTimer = null;
@@ -324,9 +329,15 @@ async function resolveTrack(track) {
   const hit = cachedFile(track);
   if (hit) return { src: mediaUrl(hit), cached: true };
   if (pending.has(track.id)) return pending.get(track.id);
+  // Качество: Free ограничено 128 кбит/с, Premium — до максимума источника (или выбор юзера)
+  const FMT_MAX = 'bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio[acodec=opus]/bestaudio/best';
+  const FMT_256 = 'bestaudio[ext=m4a][abr<=256]/bestaudio[abr<=256]/bestaudio[ext=mp3]/bestaudio';
+  const FMT_128 = 'bestaudio[ext=m4a][abr<=128]/bestaudio[abr<=128]/bestaudio[ext=mp3]/bestaudio';
+  const qpref = store.settings?.audioQuality;
+  const fmt = !isPremiumActive() ? FMT_128 : qpref === '128' ? FMT_128 : qpref === '256' ? FMT_256 : FMT_MAX;
   const job = (async () => {
     const tpl = path.join(CACHE_DIR, track.id.replace(':', '_') + '.%(ext)s');
-    const out = await runYtdlp([track.url, '-f', 'bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio[acodec=opus]/bestaudio/best',
+    const out = await runYtdlp([track.url, '-f', fmt,
       '-o', tpl, '--no-part', '--no-playlist', '--no-mtime', '--print', 'after_move:filepath'], { timeout: 180000 });
     const file = out.trim().split(/\r?\n/).pop();
     if (!file || !fs.existsSync(file)) throw new Error('Не удалось загрузить трек');
@@ -334,6 +345,134 @@ async function resolveTrack(track) {
   })();
   pending.set(track.id, job);
   try { return await job; } finally { pending.delete(track.id); }
+}
+
+/* ------------------------------------------- support / premium / rooms */
+const FREE_DOWNLOAD_LIMIT = 10;
+const PROTECTED_STORE_KEYS = new Set(['premium', 'support', 'downloads', 'moderation', 'room']);
+
+let _hwid = null;
+function computeHwid() {
+  if (_hwid) return _hwid;
+  const macs = Object.values(os.networkInterfaces()).flat()
+    .filter(i => i && !i.internal && i.mac && i.mac !== '00:00:00:00:00:00')
+    .map(i => i.mac).sort();
+  const raw = [os.hostname(), os.platform(), os.arch(), (os.cpus()[0]?.model || '').trim(), String(os.totalmem()), macs[0] || ''].join('|');
+  _hwid = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 32);
+  return _hwid;
+}
+
+function currentAccountId() {
+  const d = store.discord?.user, g = store.google?.user, sc = store.soundcloud?.user;
+  if (d?.id) return 'discord:' + d.id;
+  if (g?.sub || g?.id || g?.email) return 'google:' + (g.sub || g.id || g.email);
+  if (sc?.id) return 'soundcloud:' + sc.id;
+  return 'guest:' + computeHwid(); // без аккаунта подписка привязана только к HWID
+}
+
+function isPremiumActive() {
+  const p = store.premium;
+  return !!(p && p.active && p.hwid === computeHwid() && p.accountId === currentAccountId());
+}
+
+function premiumStatus() {
+  const p = store.premium || { active: false, since: 0, accountId: '', hwid: '' };
+  return { active: isPremiumActive(), since: p.since || 0, accountId: p.accountId || '', boundToCurrent: !!p.accountId && p.accountId === currentAccountId(), hwidMatch: p.hwid === computeHwid() };
+}
+
+function supportStatus() {
+  const s = store.support || { total: 0, donor: false, history: [] };
+  return { total: s.total || 0, donor: !!s.donor, history: (s.history || []).slice(-10), premium: premiumStatus(), hwid: computeHwid(), accountId: currentAccountId() };
+}
+
+// PRODUCTION SEAM: заменить на реального провайдера (Stripe/Boosty/ЮKassa):
+// создать платёж на сервере, верифицировать вебхук с подписью — и только потом выдавать entitlement.
+async function processPayment(amount) {
+  return { ok: true, ref: 'local_' + Date.now().toString(36) };
+}
+
+/* ИИ-проверка лирики/таймингов (эвристика v1; шов для настоящей ИИ-модели — та же сигнатура) */
+function aiCheckLyrics(track, synced, durationSec) {
+  const issues = [];
+  let score = 100;
+  const lines = Array.isArray(synced) ? synced : [];
+  const dur = Number(durationSec) || 0;
+  if (!lines.length) return { score: 0, verdict: 'fail', confidence: 0.4, issues: ['Нет синхронизированных строк'], lines: 0, checkedAt: Date.now() };
+  const flag = (cond, msg, pts) => { if (cond) { issues.push(msg); score -= pts; } };
+  let nonMono = false, outOfRange = false, emptyCount = 0, dupCount = 0, hugeGaps = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i] || {};
+    const t = Number(l.t) || 0;
+    if (!String(l.text || '').trim()) emptyCount++;
+    if (t < 0) nonMono = true;
+    if (i > 0) {
+      const prev = Number(lines[i - 1]?.t) || 0;
+      if (t < prev) nonMono = true;
+      if (t - prev > 20) hugeGaps++;
+      if (String(l.text || '') && String(l.text) === String(lines[i - 1]?.text || '')) dupCount++;
+    }
+    if (dur > 0 && t > dur + 1) outOfRange = true;
+  }
+  flag(nonMono, 'Тайминги не монотонны или уходят в минус', 25);
+  flag(outOfRange, 'Есть строки за пределами длительности трека', 15);
+  flag(lines[0] && (Number(lines[0].t) || 0) > 30, 'Поздний старт текста (больше 30с)', 10);
+  flag(emptyCount / lines.length > 0.35, 'Много пустых строк — возможно, пропущен вокал', 10);
+  flag(hugeGaps > 2, 'Большие разрывы между строками без вокала (>20с)', 5);
+  flag(dupCount >= 3, 'Много подряд дублирующихся строк', 5);
+  score = Math.max(0, Math.min(100, score));
+  return {
+    score,
+    verdict: score >= 80 ? 'ok' : score >= 50 ? 'warn' : 'fail',
+    confidence: lines.length >= 12 ? 0.85 : 0.6,
+    issues: [...new Set(issues)].slice(0, 8),
+    lines: lines.length,
+    checkedAt: Date.now()
+  };
+}
+
+/* Комнаты совместного прослушивания: локальная сессия + опциональный WS-сервер из настроек */
+let roomWs = null;
+function ensureMeId() {
+  if (!store.room) return '';
+  if (!store.room.meId) store.room.meId = crypto.randomBytes(5).toString('hex');
+  return store.room.meId;
+}
+function meMember() {
+  const u = store.discord?.user || store.google?.user || store.soundcloud?.user;
+  return { id: ensureMeId(), name: u?.name || u?.login || 'Гость', accountId: currentAccountId() };
+}
+function roomPublic() {
+  if (!store.room || !store.room.code) return null;
+  return {
+    code: store.room.code, role: store.room.role || 'guest', meId: store.room.meId || '',
+    members: store.room.members || [], serverUrl: store.settings?.roomServerUrl || '',
+    local: !roomWs, state: store.room.state || null
+  };
+}
+function connectRoomWs() {
+  try { roomWs?.close(); } catch {}
+  roomWs = null;
+  const url = store.settings?.roomServerUrl || '';
+  if (!store.room || !url || typeof WebSocket === 'undefined') return;
+  try {
+    const ws = new WebSocket(url);
+    roomWs = ws;
+    ws.onopen = () => { try { ws.send(JSON.stringify({ type: 'hello', code: store.room.code, member: meMember() })); } catch {} };
+    ws.onmessage = ev => {
+      try {
+        const msg = JSON.parse(String(ev.data));
+        if (!store.room || !win) return;
+        if (msg.type === 'state' && msg.code === store.room.code && msg.state && msg.state.from !== store.room.meId) {
+          win.webContents.send('room:state', msg.state);
+        } else if (msg.type === 'members' && msg.code === store.room.code && Array.isArray(msg.members)) {
+          store.room.members = msg.members; saveStore();
+          win.webContents.send('room:state', { __membersOnly: true });
+        }
+      } catch {}
+    };
+    ws.onclose = () => { if (roomWs === ws) roomWs = null; };
+    ws.onerror = () => { try { ws.close(); } catch {} };
+  } catch { roomWs = null; }
 }
 
 /* ---------------------------------------------------------------- lyrics */
@@ -770,7 +909,10 @@ function setupIpc() {
     else if (act === 'close') win.close();
   });
   ipcMain.handle('store:get', () => publicStore());
-  ipcMain.handle('store:set', (e, key, value) => { store[key] = value; saveStore(); return true; });
+  ipcMain.handle('store:set', (e, key, value) => {
+    if (PROTECTED_STORE_KEYS.has(key)) return false; // premium/support/downloads/moderation/room пишутся только из main
+    store[key] = value; saveStore(); return true;
+  });
   ipcMain.handle('auth:login', (e, svc) => {
     if (!['discord', 'google', 'soundcloud'].includes(svc)) throw new Error('Неизвестный сервис');
     return loginService(svc);
@@ -988,10 +1130,167 @@ function setupIpc() {
     return hit ? { src: mediaUrl(hit), cached: true } : null;
   });
   ipcMain.handle('cache:clear', async () => { for (const f of await fsp.readdir(CACHE_DIR)) await fsp.rm(path.join(CACHE_DIR, f), { force: true }); return true; });
+  ipcMain.handle('cache:download', async (e, track) => {
+    if (!track || !track.id) return { ok: false, error: 'Трек не выбран' };
+    if (track.source === 'local') return { ok: false, error: 'Локальный файл уже на диске' };
+    store.downloads = Array.isArray(store.downloads) ? store.downloads : [];
+    if (!store.downloads.includes(track.id) && !isPremiumActive() && store.downloads.length >= FREE_DOWNLOAD_LIMIT) {
+      return { ok: false, limit: true, error: `Лимит Free-версии: ${FREE_DOWNLOAD_LIMIT} скачиваний. Оформите Premium для безлимитного офлайна` };
+    }
+    try {
+      const res = await resolveTrack(track);
+      if (!res?.src) return { ok: false, error: res?.error || 'Не удалось скачать трек' };
+      if (!store.downloads.includes(track.id)) store.downloads.push(track.id);
+      saveStore();
+      return { ok: true, src: res.src, premium: isPremiumActive(), downloads: store.downloads.length, limit: isPremiumActive() ? 0 : FREE_DOWNLOAD_LIMIT };
+    } catch (err) {
+      return { ok: false, error: String(err?.message || err) };
+    }
+  });
+  ipcMain.handle('support:status', () => supportStatus());
+  ipcMain.handle('support:donate', async (e, amount, wantPremium) => {
+    const amt = Math.round((Number(amount) || 0) * 100) / 100;
+    if (!(amt > 0) || amt > 10000) return { ok: false, error: 'Некорректная сумма' };
+    const pay = await processPayment(amt);
+    if (!pay.ok) return { ok: false, error: 'Платёж не подтверждён' };
+    store.support = store.support || { total: 0, donor: false, history: [] };
+    store.support.total = Math.round(((store.support.total || 0) + amt) * 100) / 100;
+    store.support.donor = store.support.total >= 5;
+    store.support.history.push({ amount: amt, at: Date.now(), ref: pay.ref, premium: !!wantPremium });
+    store.support.history = store.support.history.slice(-50);
+    let premiumGranted = false;
+    if (wantPremium && amt >= 5) {
+      store.premium = { active: true, since: Date.now(), accountId: currentAccountId(), hwid: computeHwid() };
+      premiumGranted = true;
+    }
+    saveStore();
+    return { ok: true, premiumGranted, ...supportStatus() };
+  });
+  ipcMain.handle('lyrics:ai-check', (e, track, synced, durationSec) => aiCheckLyrics(track, synced, durationSec));
+  ipcMain.handle('lyrics:report', (e, track, kind, comment, synced, durationSec) => {
+    const ai = aiCheckLyrics(track, synced, durationSec);
+    store.moderation = Array.isArray(store.moderation) ? store.moderation : [];
+    const report = {
+      id: crypto.randomBytes(4).toString('hex'),
+      trackId: track?.id || '', title: track?.title || '', artist: track?.artist || '',
+      kind: kind === 'timing' ? 'timing' : 'text',
+      comment: String(comment || '').slice(0, 500),
+      ai, status: 'ai_checked', at: Date.now()
+    };
+    store.moderation.push(report);
+    store.moderation = store.moderation.slice(-200);
+    saveStore();
+    return { ok: true, reportId: report.id, ai };
+  });
+  ipcMain.handle('moderation:list', () => (Array.isArray(store.moderation) ? store.moderation.slice(-50).reverse() : []));
+  ipcMain.handle('moderation:decide', (e, id, decision) => {
+    const r = (store.moderation || []).find(x => x.id === id);
+    if (r) { r.status = decision === 'approved' ? 'approved' : 'rejected'; r.decidedAt = Date.now(); saveStore(); }
+    return (store.moderation || []).slice(-50).reverse();
+  });
+  ipcMain.handle('room:create', () => {
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    const code = Array.from({ length: 6 }, () => alphabet[Math.floor(Math.random() * alphabet.length)]).join('');
+    store.room = { code, role: 'host', meId: '', members: [], state: null };
+    store.room.members = [meMember()];
+    saveStore();
+    connectRoomWs();
+    return roomPublic();
+  });
+  ipcMain.handle('room:join', (e, code) => {
+    const clean = String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+    if (clean.length < 4) return { ok: false, error: 'Код комнаты — минимум 4 символа' };
+    store.room = { code: clean, role: 'guest', meId: '', members: [], state: null };
+    store.room.members = [meMember()];
+    saveStore();
+    connectRoomWs();
+    return { ok: true, room: roomPublic() };
+  });
+  ipcMain.handle('room:leave', () => {
+    try { roomWs?.send(JSON.stringify({ type: 'leave', code: store.room?.code })); } catch {}
+    try { roomWs?.close(); } catch {}
+    roomWs = null;
+    store.room = null;
+    saveStore();
+    return null;
+  });
+  ipcMain.handle('room:state-get', () => roomPublic());
+  ipcMain.handle('room:publish', (e, state) => {
+    if (!store.room) return { ok: false };
+    store.room.state = state || null;
+    saveStore();
+    if (roomWs && roomWs.readyState === 1) {
+      try { roomWs.send(JSON.stringify({ type: 'state', code: store.room.code, state })); } catch {}
+    }
+    return { ok: true };
+  });
+  ipcMain.handle('room:set-server', (e, url) => {
+    store.settings = store.settings || {};
+    store.settings.roomServerUrl = String(url || '').trim().slice(0, 300);
+    saveStore();
+    if (store.room) connectRoomWs();
+    return roomPublic();
+  });
+  ipcMain.handle('updater:check', async () => {
+    const au = getAutoUpdater();
+    if (!au) return { ok: false, current: app.getVersion(), error: 'Модуль обновлений недоступен' };
+    if (!app.isPackaged) return { ok: false, current: app.getVersion(), error: 'Автообновление работает в установленной версии Bliss (npm start — dev-режим)' };
+    try {
+      const r = await au.checkForUpdates();
+      return { ok: true, current: app.getVersion(), latest: r?.updateInfo?.version || null };
+    } catch (e) {
+      return { ok: false, current: app.getVersion(), error: String(e?.message || e) };
+    }
+  });
+  ipcMain.handle('updater:download', async () => {
+    const au = getAutoUpdater();
+    if (!au || !app.isPackaged) return { ok: false, error: 'Обновление доступно только в установленной версии' };
+    try { await au.downloadUpdate(); return { ok: true }; }
+    catch (e) { return { ok: false, error: String(e?.message || e) }; }
+  });
+  ipcMain.handle('updater:install', () => {
+    const au = getAutoUpdater();
+    if (au && app.isPackaged) au.quitAndInstall(false, true);
+    return true;
+  });
   ipcMain.handle('ytdlp:update', async () => { try { return (await runYtdlp(['-U'], { timeout: 120000 })).trim().split('\n').pop(); } catch (e) { return e.message; } });
   ipcMain.handle('ytdlp:version', async () => { try { return (await runYtdlp(['--version'])).trim(); } catch { return null; } });
   ipcMain.handle('open:external', (e, url) => { if (/^https?:\/\//.test(url)) shell.openExternal(url); });
   ipcMain.handle('open:folder', (e, dir) => shell.openPath(dir));
+}
+
+/* ------------------------------------------------------- auto-update
+   Работает только в упакованной сборке: electron-updater сверяется с
+   GitHub Releases (latest.yml), баннер в UI показывает доступность и прогресс. */
+let _autoUpdater = null;
+function getAutoUpdater() {
+  if (_autoUpdater !== null) return _autoUpdater;
+  try { _autoUpdater = require('electron-updater').autoUpdater; } catch { _autoUpdater = false; }
+  return _autoUpdater || null;
+}
+
+function setupAutoUpdater() {
+  const au = getAutoUpdater();
+  if (!au || !app.isPackaged) return;
+  au.autoDownload = false;          // сначала спрашиваем пользователя (баннер «Обновить»)
+  au.autoInstallOnAppQuit = false;  // установка — по кнопке «Перезапустить»
+  const send = (type, data = {}) => { if (win && !win.isDestroyed()) win.webContents.send('updater:event', { type, ...data }); };
+  au.on('checking-for-update', () => send('checking'));
+  au.on('update-available', info => send('available', {
+    version: info.version || '',
+    releaseNotes: String(info.releaseNotes || '').slice(0, 2000),
+    releaseDate: info.releaseDate || ''
+  }));
+  au.on('update-not-available', info => send('not-available', { version: info.version || '' }));
+  au.on('download-progress', p => send('progress', {
+    percent: Math.round(p.percent || 0),
+    transferred: p.transferred || 0,
+    total: p.total || 0
+  }));
+  au.on('update-downloaded', info => send('downloaded', { version: info.version || '' }));
+  au.on('error', err => { console.warn('[updater]', err?.message || err); send('error', { message: String(err?.message || err) }); });
+  au.checkForUpdates().catch(() => {});
+  setInterval(() => { au.checkForUpdates().catch(() => {}); }, 4 * 60 * 60 * 1000);
 }
 
 /* ---------------------------------------------------------------- window */
@@ -1068,5 +1367,6 @@ app.whenReady().then(() => {
   setupYoutubeWebviewSession();
   setupIpc();
   createWindow();
+  setupAutoUpdater();
 });
 app.on('window-all-closed', () => app.quit());

@@ -1,0 +1,27 @@
+name: Release
+
+# Релиз собирается при пуше тега вида v1.2.3 (версия в теге = version в package.json).
+# electron-builder публикует GitHub Release с latest.yml и инсталлятором;
+# установленное приложение (electron-updater) само находит обновление и показывает баннер.
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - name: Build & publish release
+        run: npx electron-builder --win --publish always
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

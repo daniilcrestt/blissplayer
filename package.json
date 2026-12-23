@@ -1,12 +1,13 @@
 {
   "name": "bliss",
   "productName": "Bliss",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Bliss — музыкальный плеер: YouTube, SoundCloud и твои файлы в одном окне",
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
-    "dist": "electron-builder --win nsis"
+    "dist": "electron-builder --win nsis",
+    "release": "electron-builder --win --publish always"
   },
   "keywords": [],
   "author": "Bliss",
@@ -19,6 +20,7 @@
   "dependencies": {
     "@fontsource/manrope": "^5.3.2",
     "@fontsource/unbounded": "^5.3.1",
+    "electron-updater": "^6.8.11",
     "music-metadata": "^13.6.2",
     "three": "^0.187.0"
   },
@@ -33,6 +35,12 @@
     ],
     "win": {
       "target": "nsis"
+    },
+    "publish": {
+      "provider": "github",
+      "owner": "daniilcrestt",
+      "repo": "blissplayer",
+      "releaseType": "release"
     },
     "nsis": {
       "oneClick": false,

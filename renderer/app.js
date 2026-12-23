@@ -126,7 +126,7 @@ const state = {
     history: [],
     playlists: [],
     localFiles: [],
-    settings: { volume: 0.8, eq: { enabled: false, preset: 'flat', gains: Array(10).fill(0) }, sources: { yt: true, sc: true }, lyricsOpen: true, autoWave: true, ytWebview: true, pulseMode: 0, offsets: {}, lyricEdits: {} }
+    settings: { volume: 0.8, eq: { enabled: false, preset: 'flat', gains: Array(10).fill(0) }, sources: { yt: true, sc: true }, lyricsOpen: true, autoWave: true, ytWebview: true, pulseMode: 0, offsets: {}, lyricEdits: {}, audioQuality: 'max', roomServerUrl: '' }
   },
   backend: 'audio', // 'audio' | 'yt'
   route: 'home',
@@ -164,6 +164,9 @@ const state = {
   activeLyricIdx: -1,
   lyricUserScrollAt: 0,
   npLyricsOpen: false,
+  roomApplying: false,
+  roomMeId: '',
+  roomBound: false,
   sleep: { mode: 0, endAt: 0, timer: null, interval: null },
   setupScene: null,
   homeScene: null,
@@ -272,6 +275,7 @@ function seekTo(sec) {
   }
   updateProgressUI();
   syncLyricTime();
+  publishRoomState();
 }
 
 function ensureAudioGraph() {
@@ -513,6 +517,7 @@ async function loadAndPlay(track) {
   highlightCurrentRows();
   if (state.panelOpen && state.panelTab === 'queue') renderPanel();
   fetchLyricsFor(track);
+  publishRoomState();
   updateMediaSession(track);
 
   try {
@@ -598,6 +603,7 @@ async function togglePlay() {
   if (state.backend === 'yt') {
     if (ytEngine.paused) ytEngine.play();
     else ytEngine.pause();
+    publishRoomState();
     return;
   }
   ensureAudioGraph();
@@ -606,6 +612,7 @@ async function togglePlay() {
   } else {
     audio.pause();
   }
+  publishRoomState();
 }
 
 async function playPrev() {
@@ -783,6 +790,7 @@ function addToQueue(track, playNextPos = false) {
     toast('Добавлено в очередь');
   }
   if (state.panelOpen && state.panelTab === 'queue') renderPanel();
+  publishRoomState();
 }
 
 function updatePlayerChrome() {
@@ -938,6 +946,66 @@ function formatGeniusPlain(plain) {
   }).join('');
 }
 
+/* ------------------------------------------------- support / premium */
+const FREE_DOWNLOAD_LIMIT = 10;
+const isPremium = () => !!state.store.premium?.active;
+const isDonor = () => !!(state.store.support?.donor || (Number(state.store.support?.total) || 0) >= 5);
+function donorBadgeHtml() {
+  return isDonor() ? '<span class="donor-badge" title="Поддерживает разработку Bliss">◆ Донатер</span>' : '';
+}
+
+/* Автообновление: баннер сверху при появлении новой версии на GitHub Releases */
+function wireUpdater() {
+  const banner = $('#update-banner');
+  if (!banner) return;
+  const title = $('#upd-title'), sub = $('#upd-sub');
+  const barWrap = $('#upd-bar-wrap'), bar = $('#upd-bar');
+  const btnDl = $('#upd-download'), btnInst = $('#upd-install'), btnLater = $('#upd-later');
+  let latestVersion = '';
+  btnDl?.addEventListener('click', async () => {
+    btnDl.disabled = true;
+    btnDl.textContent = 'Загружаю…';
+    barWrap.hidden = false;
+    if (sub) sub.textContent = 'Скачиваю обновление…';
+    const r = await bliss.updater.download().catch(() => null);
+    if (r && !r.ok) {
+      btnDl.disabled = false;
+      btnDl.textContent = 'Обновить';
+      barWrap.hidden = true;
+      toast(r.error || 'Не удалось скачать обновление', 3500);
+    }
+  });
+  btnInst?.addEventListener('click', () => bliss.updater.install());
+  btnLater?.addEventListener('click', () => { banner.hidden = true; });
+  bliss.updater.onEvent(ev => {
+    if (!ev) return;
+    if (ev.type === 'available') {
+      latestVersion = ev.version || '';
+      if (title) title.textContent = `Доступно обновление Bliss ${latestVersion}`;
+      if (sub) sub.textContent = 'Нажми «Обновить» — новая версия скачается и установится после перезапуска';
+      btnDl.hidden = false;
+      btnDl.disabled = false;
+      btnDl.textContent = 'Обновить';
+      btnInst.hidden = true;
+      barWrap.hidden = true;
+      banner.hidden = false;
+    } else if (ev.type === 'progress') {
+      barWrap.hidden = false;
+      if (bar) bar.style.width = (ev.percent || 0) + '%';
+      if (sub) sub.textContent = `Скачиваю обновление… ${ev.percent || 0}%`;
+    } else if (ev.type === 'downloaded') {
+      if (title) title.textContent = `Обновление ${ev.version || latestVersion} готово`;
+      if (sub) sub.textContent = 'Перезапусти Bliss, чтобы установить новую версию';
+      btnDl.hidden = true;
+      btnInst.hidden = false;
+      barWrap.hidden = true;
+      banner.hidden = false;
+    } else if (ev.type === 'error') {
+      if (sub && ev.message) sub.textContent = ev.message;
+    }
+  });
+}
+
 function lyricsHeaderMarkup(d) {
   const label = [d.canonicalArtist, d.canonicalTitle].filter(Boolean).join(' — ');
   const trackId = state.current?.id;
@@ -948,6 +1016,8 @@ function lyricsHeaderMarkup(d) {
       ${label ? `<span class="ly-canon">${esc(label)}</span>` : ''}
     </div>
     <div class="ly-head-acts">
+      <button class="icon-btn sm" data-action="lyrics-ai" title="Проверить текст и тайминги (ИИ)">${icon('sparkle')}</button>
+      <button class="icon-btn sm" data-action="lyrics-report" title="Пожаловаться на текст или тайминг">${icon('flag')}</button>
       <button class="icon-btn sm" data-action="lyrics-search" title="Уточнить песню на Genius">${icon('search')}</button>
       <div class="ly-offset">
         <button class="icon-btn sm xsmall" data-action="offset-minus" title="Сдвинуть текст на -0.5s">-0.5s</button>
@@ -1187,6 +1257,118 @@ function openLyricEditorModal() {
   });
 }
 
+function openSupportModal() {
+  const m = $('#modal');
+  const premLabel = isPremium()
+    ? 'Premium уже активна на этом аккаунте и устройстве'
+    : 'Оформить Premium (от $5): без лимита скачиваний, высокое качество звука, комнаты совместного прослушивания';
+  m.innerHTML = `<div class="modal-box">
+    <div class="picker-head"><h3>Поддержать Bliss</h3><button class="icon-btn sm" id="sup-close" title="Закрыть">${icon('x')}</button></div>
+    <div style="padding:4px 12px;color:var(--dim);font-size:13px;line-height:1.55">Пожертвование на создание проекта — на любую сумму. От $5 — значок донатера в профиле.</div>
+    <div class="support-chips" style="padding:0 12px" id="sup-chips">${[3, 5, 10, 25].map(v => `<button class="chip ${v === 5 ? 'active' : ''}" data-amt="${v}">$${v}</button>`).join('')}</div>
+    <div style="display:flex;gap:8px;padding:0 12px;align-items:center">
+      <input id="sup-amount" type="number" min="1" max="10000" step="1" value="5" class="set-input" style="max-width:140px">
+      <span style="color:var(--dim)">USD</span>
+    </div>
+    <label style="display:flex;gap:10px;align-items:flex-start;padding:12px;font-size:13px;color:var(--text);cursor:pointer"><input type="checkbox" id="sup-premium" checked style="margin-top:2px"><span>${esc(premLabel)}</span></label>
+    <div class="room-note">MVP: подтверждение платежа локальное. Для продакшена main интегрируется с провайдером (Stripe/Boosty) и проверяет вебхук оплаты, прежде чем выдавать Premium.</div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;padding:10px 12px">
+      <button class="btn btn-ghost sm" id="sup-cancel">Отмена</button>
+      <button class="btn btn-white sm" id="sup-go">${icon('heart')}<span>Поддержать</span></button>
+    </div>
+  </div>`;
+  m.hidden = false;
+  const inp = $('#sup-amount', m), prem = $('#sup-premium', m);
+  $$('#sup-chips .chip', m).forEach(ch => ch.onclick = () => {
+    inp.value = ch.dataset.amt;
+    $$('#sup-chips .chip', m).forEach(c => c.classList.toggle('active', c === ch));
+    if (Number(ch.dataset.amt) >= 5) prem.checked = true;
+  });
+  inp.oninput = () => $$('#sup-chips .chip', m).forEach(c => c.classList.toggle('active', Number(c.dataset.amt) === Number(inp.value)));
+  $('#sup-close').onclick = closeModal;
+  $('#sup-cancel').onclick = closeModal;
+  $('#sup-go').onclick = async () => {
+    const amt = Number(inp.value);
+    if (!(amt > 0)) { toast('Укажи сумму больше 0'); return; }
+    const btn = $('#sup-go');
+    btn.disabled = true;
+    btn.querySelector('span').textContent = 'Обрабатываю…';
+    try {
+      const res = await bliss.support.donate(amt, prem.checked);
+      if (!res?.ok) throw new Error(res?.error || 'Платёж не подтверждён');
+      state.store.support = { total: res.total, donor: res.donor, history: res.history };
+      state.store.premium = res.premium;
+      closeModal();
+      renderProfile();
+      if (state.route === 'settings') renderView();
+      toast(res.premiumGranted ? 'Спасибо! Premium активирована' : (res.donor ? 'Спасибо! Значок донатера выдан' : 'Спасибо за поддержку!'), 3200);
+    } catch (e) {
+      btn.disabled = false;
+      btn.querySelector('span').textContent = 'Поддержать';
+      toast(ipcErr(e), 3500);
+    }
+  };
+}
+
+function openAiLyricsModal(res, track) {
+  const m = $('#modal');
+  const issues = (res.issues || []).length
+    ? res.issues.map(i => `<div class="mod-row"><div class="mod-meta">${esc(i)}</div></div>`).join('')
+    : '<div class="room-note">Проблем не найдено.</div>';
+  m.innerHTML = `<div class="modal-box">
+    <div class="picker-head"><h3>ИИ-проверка текста</h3><button class="icon-btn sm" id="ai-close" title="Закрыть">${icon('x')}</button></div>
+    <div style="padding:6px 12px;font-size:13px;color:var(--dim);line-height:1.6">${esc(track?.artist || '')} — ${esc(track?.title || '')}<br>
+    Оценка: <b style="color:var(--text)">${res.score}/100</b> · вердикт: <b style="color:var(--text)">${esc(res.verdict)}</b> · уверенность: ${Math.round((res.confidence || 0) * 100)}% · строк: ${res.lines || 0}</div>
+    <div style="padding:4px 12px">${issues}</div>
+    <div class="room-note">Проверка выполняется в main (эвристики таймингов/текста). Для продакшена сюда подключается настоящая ИИ-модель — сигнатура та же.</div>
+    <div style="display:flex;justify-content:flex-end;padding:10px 12px"><button class="btn btn-white sm" id="ai-ok">Понятно</button></div>
+  </div>`;
+  m.hidden = false;
+  $('#ai-close').onclick = closeModal;
+  $('#ai-ok').onclick = closeModal;
+}
+
+function openReportModal() {
+  const track = state.current;
+  const d = state.lyricsData;
+  if (!track || !d?.synced?.length) { toast('Сначала включи трек с синхронизированным текстом'); return; }
+  const m = $('#modal');
+  m.innerHTML = `<div class="modal-box">
+    <div class="picker-head"><h3>Жалоба на текст / тайминг</h3><button class="icon-btn sm" id="rep-close" title="Закрыть">${icon('x')}</button></div>
+    <div style="padding:6px 12px;font-size:13px;color:var(--dim);line-height:1.6">${esc(track.artist || '')} — ${esc(track.title || '')}</div>
+    <div style="display:flex;gap:8px;padding:8px 12px" id="rep-kinds">
+      <button class="chip active" data-kind="text">Неверный текст</button>
+      <button class="chip" data-kind="timing">Сбитый тайминг</button>
+    </div>
+    <div style="padding:0 12px"><textarea id="rep-comment" class="set-input" rows="3" placeholder="Комментарий (необязательно): что именно не так?" style="width:100%;resize:vertical"></textarea></div>
+    <div class="room-note">Жалоба сначала уходит на автоматическую ИИ-проверку, затем — в очередь ручной модерации (Настройки → Модерация).</div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;padding:10px 12px">
+      <button class="btn btn-ghost sm" id="rep-cancel">Отмена</button>
+      <button class="btn btn-white sm" id="rep-send">${icon('flag')}<span>Отправить</span></button>
+    </div>
+  </div>`;
+  m.hidden = false;
+  let kind = 'text';
+  $$('#rep-kinds .chip', m).forEach(ch => ch.onclick = () => {
+    kind = ch.dataset.kind;
+    $$('#rep-kinds .chip', m).forEach(c => c.classList.toggle('active', c === ch));
+  });
+  $('#rep-close').onclick = closeModal;
+  $('#rep-cancel').onclick = closeModal;
+  $('#rep-send').onclick = async () => {
+    const btn = $('#rep-send');
+    btn.disabled = true;
+    try {
+      const res = await bliss.lyricsReport(track, kind, $('#rep-comment', m).value, d.synced, curDuration());
+      closeModal();
+      toast(`Жалоба принята: ИИ-оценка ${res.ai?.score}/100, дальше — ручная модерация`, 3800);
+    } catch (e) {
+      btn.disabled = false;
+      toast(ipcErr(e), 3500);
+    }
+  };
+}
+
 function renderLyricsTargets() {
   const html = lyricsMarkup();
   if (state.panelOpen && state.panelTab === 'lyrics') {
@@ -1356,8 +1538,100 @@ function setPanel(open, tab = state.panelTab) {
   saveSettings();
 }
 
+function publishRoomState() {
+  if (!state.store.room?.code || state.roomApplying) return;
+  const snap = {
+    queue: state.queue.map(stripTrack),
+    index: state.index,
+    currentId: state.current?.id || null,
+    pos: Math.round(curTime() * 10) / 10,
+    playing: !isPaused(),
+    at: Date.now(),
+    from: state.roomMeId || state.store.room.meId || ''
+  };
+  bliss.room.publish(snap).catch(() => {});
+}
+
+async function applyRemoteRoomState(snap) {
+  if (!state.store.room?.code || !snap) return;
+  if (snap.__membersOnly) {
+    await reloadStore();
+    if (state.panelOpen && state.panelTab === 'room') renderPanel();
+    return;
+  }
+  if (snap.from && snap.from === (state.roomMeId || state.store.room.meId)) return;
+  if (Date.now() - (snap.at || 0) > 20000) return;
+  state.roomApplying = true;
+  try {
+    if (Array.isArray(snap.queue) && snap.queue.length) {
+      state.queue = snap.queue.map(stripTrack);
+      state.origQueue = state.queue.slice();
+    }
+    const idx = Array.isArray(snap.queue) ? snap.queue.findIndex(t => t.id === snap.currentId) : -1;
+    if (idx >= 0 && state.current?.id !== snap.currentId) {
+      state.index = idx;
+      await loadAndPlay(state.queue[idx]);
+      if (Math.abs(curTime() - (snap.pos || 0)) > 2) seekTo(snap.pos || 0);
+    } else if (Math.abs(curTime() - (snap.pos || 0)) > 2.5) {
+      seekTo(snap.pos || 0);
+    }
+    if (snap.playing === true && isPaused()) togglePlay();
+    else if (snap.playing === false && !isPaused()) togglePlay();
+    if (state.panelOpen && state.panelTab === 'queue') renderPanel();
+  } catch {} finally {
+    setTimeout(() => { state.roomApplying = false; }, 800);
+  }
+}
+
+function renderRoomPanel(body) {
+  body.onscroll = null;
+  const room = state.store.room;
+  const serverUrl = state.store.settings?.roomServerUrl || '';
+  if (!room?.code) {
+    body.innerHTML = `<div class="ly-empty" style="padding-top:36px"><div class="glyph">${icon('users')}</div><b>Комната совместного прослушивания</b><span>Слушайте музыку вместе с общей очередью</span></div>
+    <div style="display:flex;flex-direction:column;gap:8px;padding:0 10px">
+      <button class="btn btn-white" id="room-create">Создать комнату</button>
+      <div style="display:flex;gap:8px"><input id="room-join-code" class="set-input" placeholder="Код комнаты" maxlength="8" style="text-transform:uppercase"><button class="btn btn-ghost" id="room-join">Войти</button></div>
+      <div class="room-note">${serverUrl ? 'Подключение через сервер комнат из настроек.' : 'Сервер комнат не указан — локальный режим: комната хранится на этом устройстве. Для синхронизации между устройствами укажите WebSocket-сервер комнат в Настройки → Комнаты.'}</div>
+    </div>`;
+    $('#room-create')?.addEventListener('click', async () => {
+      const r = await bliss.room.create().catch(() => null);
+      if (r) { state.store.room = r; state.roomMeId = r.meId || ''; renderPanel(); toast(`Комната ${r.code} создана`); }
+    });
+    $('#room-join')?.addEventListener('click', async () => {
+      const code = $('#room-join-code')?.value || '';
+      const r = await bliss.room.join(code).catch(() => null);
+      if (r?.ok && r.room) { state.store.room = r.room; state.roomMeId = r.room.meId || ''; renderPanel(); toast(`Вы в комнате ${r.room.code}`); }
+      else toast(r?.error || 'Не удалось войти в комнату', 3500);
+    });
+    return;
+  }
+  const members = (room.members || []).map(mb => `<div class="room-member">${icon('user')}<b>${esc(mb.name || 'Гость')}</b>${mb.id === (state.roomMeId || room.meId) ? '<span>(вы)</span>' : ''}</div>`).join('');
+  body.innerHTML = `<div class="q-label">комната · ${esc(room.role === 'host' ? 'вы создатель' : 'гость')}</div>
+  <div class="room-code">${esc(room.code)}</div>
+  <div class="room-note" style="text-align:center">${serverUrl ? 'Синхронизация через сервер комнат' : 'Локальный режим — укажите сервер комнат в Настройках для синхронизации между устройствами'}</div>
+  <div class="q-label">участники (${(room.members || []).length})</div>
+  <div class="room-members">${members || '<div class="room-note">Пока только вы</div>'}</div>
+  <div style="display:flex;gap:8px;padding:10px">
+    <button class="btn btn-ghost sm" id="room-sync-now" style="flex:1">Синхронизировать очередь</button>
+    <button class="btn btn-ghost sm" id="room-leave">Покинуть</button>
+  </div>`;
+  $('#room-sync-now')?.addEventListener('click', () => { publishRoomState(); toast('Очередь отправлена в комнату'); });
+  $('#room-leave')?.addEventListener('click', async () => {
+    await bliss.room.leave().catch(() => {});
+    state.store.room = null;
+    state.roomMeId = '';
+    renderPanel();
+    toast('Вы покинули комнату');
+  });
+}
+
 function renderPanel() {
   const body = $('#panel-body');
+  if (state.panelTab === 'room') {
+    renderRoomPanel(body);
+    return;
+  }
   if (state.panelTab === 'lyrics') {
     body.innerHTML = lyricsMarkup();
     body.onscroll = () => { state.lyricUserScrollAt = performance.now(); };
@@ -1410,13 +1684,13 @@ function renderProfile() {
     ava.className = 'pf-ava';
     ava.style.backgroundImage = d.user.avatar ? cssUrl(d.user.avatar) : '';
     ava.innerHTML = d.user.avatar ? '' : esc(String(d.user.name || '?').trim()[0] || '?').toUpperCase();
-    name.textContent = d.user.name || 'Профиль';
+    name.innerHTML = esc(d.user.name || 'Профиль') + donorBadgeHtml();
     sub.textContent = d.user.login ? '@' + d.user.login : 'Discord';
   } else {
     ava.className = 'pf-ava guest';
     ava.style.backgroundImage = '';
     ava.innerHTML = icon('user');
-    name.textContent = 'Гость';
+    name.innerHTML = 'Гость' + donorBadgeHtml();
     sub.textContent = 'Войти через Discord';
   }
 }
@@ -2194,6 +2468,18 @@ function renderSettings(root) {
     <div class="h2" style="margin-top:8px">Аккаунты</div>
     <div class="set-group" id="acct-group">${accountsHtml()}</div>
 
+    <div class="h2">Поддержка и Premium</div>
+    <div class="set-group">
+      <div class="set-row">
+        <div><b>Донатер ${donorBadgeHtml()}</b><small id="set-support-info">Загрузка…</small></div>
+        <button class="btn btn-white sm" id="set-support-open">${icon('heart')}<span>Пожертвовать на создание проекта</span></button>
+      </div>
+      <div class="set-row">
+        <div><b>Premium ${isPremium() ? '<span class="donor-badge">★ Активна</span>' : ''}</b><small id="set-premium-info">Загрузка статуса…</small></div>
+        <button class="btn btn-ghost sm" id="set-premium-open">${icon('crown')}<span>Оформить</span></button>
+      </div>
+    </div>
+
     <div class="h2">Источники</div>
     <div class="set-group">
       <div class="set-row">
@@ -2220,6 +2506,12 @@ function renderSettings(root) {
         <div><b>10-полосный эквалайзер</b><small>${s.eq?.enabled ? 'Включён' : 'Выключен'} · пресет: ${esc(EQ_PRESETS.find(p => p.id === s.eq?.preset)?.name || 'Свой')}</small></div>
         <button class="btn btn-ghost sm" data-pop="eq">Открыть</button>
       </div>
+      <div class="set-row">
+        <div><b>Качество звука</b><small id="set-quality-note">Free: до 128 кбит/с · Premium: до максимума источника</small></div>
+        <div class="seg" id="set-quality">
+          <button data-q="128">128</button><button data-q="256">256</button><button data-q="max">Макс</button>
+        </div>
+      </div>
     </div>
 
     <div class="h2">Локальные файлы</div>
@@ -2244,16 +2536,36 @@ function renderSettings(root) {
         </div>
       </div>
       <div class="set-row">
+        <div><b>Скачивания для офлайна</b><small id="set-downloads-info">—</small></div>
+      </div>
+      <div class="set-row">
         <div><b>yt-dlp</b><small id="set-ytdlp-ver">Проверяю версию…</small></div>
         <button class="btn btn-ghost sm" id="update-ytdlp">Обновить</button>
       </div>
     </div>
 
+    <div class="h2">Комнаты совместного прослушивания</div>
+    <div class="set-group">
+      <div class="set-row">
+        <div><b>Сервер комнат (WebSocket)</b><small>Пусто — локальный режим на этом устройстве. Пример: wss://your-server:8080</small></div>
+      </div>
+      <div class="set-row">
+        <input class="set-input" id="room-server-url" placeholder="wss://…" value="${esc(s.roomServerUrl || '')}">
+        <button class="btn btn-ghost sm" id="room-server-save">Сохранить</button>
+      </div>
+    </div>
+
+    <div class="h2">Модерация жалоб (ИИ → ручная очередь)</div>
+    <div class="set-group" id="set-moderation"><div class="room-note">Загружаю очередь…</div></div>
+
     <div class="h2">О программе</div>
     <div class="set-group">
       <div class="set-row">
-        <div><b>Bliss 1.0</b><small>Локальный плеер с YouTube, SoundCloud, текстами LRCLIB и 3D-визуализацией</small></div>
-        <button class="btn btn-ghost sm" id="replay-setup">Экран установки</button>
+        <div><b>Bliss <span id="set-version">v1.1.0</span></b><small>Локальный плеер с YouTube, SoundCloud, текстами LRCLIB и 3D-визуализацией. Обновления приходят с GitHub при выходе новой версии.</small></div>
+        <div class="set-actions">
+          <button class="btn btn-ghost sm" id="set-update-check">Проверить обновления</button>
+          <button class="btn btn-ghost sm" id="replay-setup">Экран установки</button>
+        </div>
       </div>
     </div>
   </div>`;
@@ -2320,6 +2632,68 @@ function renderSettings(root) {
     save('installed');
     showSetup();
   });
+
+  bliss.updater.check().then(r => { const el = $('#set-version'); if (el && r?.current) el.textContent = 'v' + r.current; }).catch(() => {});
+  $('#set-update-check')?.addEventListener('click', async () => {
+    const r = await bliss.updater.check().catch(() => null);
+    if (!r?.ok) toast(r?.error || 'Не удалось проверить обновления', 3500);
+    else if (r.latest && r.current && r.latest !== r.current) toast(`Доступно обновление ${r.latest} — смотри баннер сверху`, 3500);
+    else toast('У тебя последняя версия Bliss');
+  });
+
+  const refreshSupportInfo = async () => {
+    try {
+      const st = await bliss.support.status();
+      state.store.support = { total: st.total, donor: st.donor, history: st.history };
+      state.store.premium = st.premium;
+      const dlCount = (state.store.downloads || []).length;
+      const si = $('#set-support-info');
+      if (si) si.textContent = st.donor ? `Значок донатера выдан · всего поддержано: $${st.total}` : (st.total > 0 ? `Всего поддержано: $${st.total} (значок донатера — от $5)` : 'Ты ещё не поддерживал проект');
+      const pi = $('#set-premium-info');
+      if (pi) pi.textContent = st.premium.active ? `Активна · привязана к аккаунту и этому устройству (HWID ${String(st.hwid || '').slice(0, 8)}…)` : 'Не активна · лимит скачиваний, качество до 128 кбит/с';
+      const di = $('#set-downloads-info');
+      if (di) di.textContent = st.premium.active ? `Безлимитно (Premium) · скачано: ${dlCount}` : `Использовано: ${dlCount} / ${FREE_DOWNLOAD_LIMIT} (Free)`;
+      const qn = $('#set-quality-note');
+      if (qn) qn.textContent = st.premium.active ? 'Premium: доступно качество до максимума источника' : 'Free: максимум 128 кбит/с · в Premium — до максимума источника';
+      $$('#set-quality button').forEach(b => b.classList.toggle('active', b.dataset.q === (s.audioQuality || 'max')));
+      renderProfile();
+    } catch {}
+  };
+  refreshSupportInfo();
+
+  $('#set-support-open')?.addEventListener('click', openSupportModal);
+  $('#set-premium-open')?.addEventListener('click', openSupportModal);
+
+  $$('#set-quality button').forEach(btn => btn.addEventListener('click', () => {
+    const q = btn.dataset.q;
+    if (!isPremium() && q !== '128') {
+      toast('Высокое качество доступно в Premium');
+      openSupportModal();
+      return;
+    }
+    s.audioQuality = q;
+    saveSettings();
+    $$('#set-quality button').forEach(b => b.classList.toggle('active', b === btn));
+    toast(`Качество звука: ${q === 'max' ? 'максимальное доступное' : q + ' кбит/с'}`);
+  }));
+
+  $('#room-server-save')?.addEventListener('click', async () => {
+    const url = $('#room-server-url')?.value || '';
+    s.roomServerUrl = url;
+    saveSettings();
+    await bliss.room.setServer(url).catch(() => null);
+    toast('Сервер комнат сохранён');
+  });
+
+  const renderModeration = async () => {
+    const box = $('#set-moderation');
+    if (!box) return;
+    const list = await bliss.moderation.list().catch(() => []);
+    box.innerHTML = list.length ? list.map(r => `<div class="mod-row"><div class="mod-meta"><b>${esc(r.artist || '')} — ${esc(r.title || '')}</b><small>${r.kind === 'timing' ? 'Сбитый тайминг' : 'Неверный текст'} · ИИ ${r.ai?.score}/100 (${esc(r.ai?.verdict || '')}) · ${esc(r.status)}${r.comment ? ' · ' + esc(r.comment) : ''}</small></div>${r.status === 'ai_checked' ? `<button class="btn btn-ghost sm" data-mod-ok="${esc(r.id)}">Подтвердить</button><button class="btn btn-ghost sm" data-mod-no="${esc(r.id)}">Отклонить</button>` : ''}</div>`).join('') : '<div class="room-note">Очередь пуста. Жалобы на тексты появятся здесь после ИИ-проверки.</div>';
+    $$('[data-mod-ok]', box).forEach(b => b.onclick = async () => { await bliss.moderation.decide(b.dataset.modOk, 'approved'); renderModeration(); });
+    $$('[data-mod-no]', box).forEach(b => b.onclick = async () => { await bliss.moderation.decide(b.dataset.modNo, 'rejected'); renderModeration(); });
+  };
+  renderModeration();
 }
 
 /* --------------------------------------------------------------- import */
@@ -2752,6 +3126,9 @@ function openTrackMenu(track, anchor, opts = {}) {
   items.push(`<button data-m="queue">${icon('list')}<span>Добавить в очередь</span></button>`);
   items.push(`<button data-m="like">${icon('heart')}<span>${liked ? 'Убрать из любимого' : 'В любимое'}</span></button>`);
   items.push(`<button data-m="wave">${icon('sparkle')}<span>Волна по треку</span></button>`);
+  if (track.source !== 'local') {
+    items.push(`<button data-m="download">${icon('download')}<span>Скачать для офлайна</span></button>`);
+  }
   items.push(`<hr><div class="mlabel">В плейлист</div>`);
   items.push(`<button data-m="newpl">${icon('plus')}<span>Новый плейлист…</span></button>`);
   for (const pl of state.store.playlists) {
@@ -2787,6 +3164,23 @@ function openTrackMenu(track, anchor, opts = {}) {
     else if (act === 'queue') addToQueue(track, false);
     else if (act === 'like') toggleLike(track);
     else if (act === 'wave') startWave(track);
+    else if (act === 'download') {
+      toast('Скачиваю для офлайна…');
+      bliss.cache.download(track).then(async res => {
+        if (res?.ok) {
+          state.cachedIds.add(track.id);
+          highlightCurrentRows();
+          await reloadStore();
+          toast(isPremium() ? 'Сохранено для офлайна (Premium — без лимита)' : 'Скачано для офлайна');
+          if (state.route === 'settings') renderView();
+        } else if (res?.limit) {
+          toast(res.error, 4500);
+          openSupportModal();
+        } else {
+          toast(res?.error || 'Не удалось скачать трек', 3500);
+        }
+      }).catch(e => toast(ipcErr(e), 3500));
+    }
     else if (act === 'newpl') createPlaylistModal(track);
     else if (act === 'pl') {
       const pl = state.store.playlists.find(p => p.id === b.dataset.pl);
@@ -2829,12 +3223,18 @@ function renderProfilePop(pop) {
   const d = acct().discord;
   pop.innerHTML = d ? `
     <div class="pop-profile">
-      <div class="pp-head">${avaHtml(d.user, 'big')}<div style="min-width:0"><b>${esc(d.user?.name || 'Профиль')}</b><small>${d.user?.login ? '@' + esc(d.user.login) : 'Discord'}${d.user?.id ? ' · ' + esc(String(d.user.id)) : ''}</small></div></div>
+      <div class="pp-head">${avaHtml(d.user, 'big')}<div style="min-width:0"><b>${esc(d.user?.name || 'Профиль')}${donorBadgeHtml()}</b><small>${d.user?.login ? '@' + esc(d.user.login) : 'Discord'}${d.user?.id ? ' · ' + esc(String(d.user.id)) : ''}</small></div></div>
+      ${isDonor() ? `<div class="pp-status donor">◆ Донатер · поддержано на $${esc(String(state.store.support?.total || 0))}</div>` : ''}
+      ${isPremium() ? '<div class="pp-status premium">★ Premium активна</div>' : ''}
+      <button data-action="support-open">${icon('heart')}<span>Пожертвовать на проект</span></button>
       <button data-action="acct-settings">${icon('gear')}<span>Настройки аккаунта</span></button>
       <button class="danger" data-action="logout-discord">${icon('x')}<span>Выйти</span></button>
     </div>` : `
     <div class="pop-profile">
-      <div class="pp-head">${avaHtml(null, 'big')}<div style="min-width:0"><b>Гость</b><small>Сессия не сохранена</small></div></div>
+      <div class="pp-head">${avaHtml(null, 'big')}<div style="min-width:0"><b>Гость${donorBadgeHtml()}</b><small>Сессия не сохранена</small></div></div>
+      ${isDonor() ? `<div class="pp-status donor">◆ Донатер · поддержано на $${esc(String(state.store.support?.total || 0))}</div>` : ''}
+      ${isPremium() ? '<div class="pp-status premium">★ Premium активна</div>' : ''}
+      <button data-action="support-open">${icon('heart')}<span>Пожертвовать на проект</span></button>
       <button class="primary" data-action="login-discord">${icon('discord')}<span>Войти через Discord</span></button>
       <button data-action="acct-settings">${icon('gear')}<span>Настройки аккаунта</span></button>
     </div>`;
@@ -3466,6 +3866,13 @@ function wireEvents() {
       else if (a === 'offset-minus') setOffsetSec(-0.5);
       else if (a === 'offset-plus') setOffsetSec(0.5);
       else if (a === 'offset-edit') openLyricEditorModal();
+      else if (a === 'support-open') openSupportModal();
+      else if (a === 'lyrics-ai') {
+        const d = state.lyricsData;
+        if (!d?.synced?.length || !state.current) { toast('Нет синхронизированного текста для проверки'); return; }
+        bliss.lyricsAiCheck(state.current, d.synced, curDuration()).then(res => openAiLyricsModal(res, state.current)).catch(e => toast(ipcErr(e), 3500));
+      }
+      else if (a === 'lyrics-report') openReportModal();
       else if (a === 'acct-settings') go('settings');
       else if (a === 'login-discord') loginFromUi();
       else if (a === 'logout-discord') logoutDiscord();
@@ -3545,7 +3952,7 @@ async function init() {
   } catch {}
   if (!state.store.settings) state.store.settings = {};
   state.store.settings = Object.assign(
-    { volume: 0.8, eq: { enabled: false, preset: 'flat', gains: Array(10).fill(0) }, sources: { yt: true, sc: true }, lyricsOpen: true, autoWave: true, ytWebview: true, pulseMode: 0 },
+    { volume: 0.8, eq: { enabled: false, preset: 'flat', gains: Array(10).fill(0) }, sources: { yt: true, sc: true }, lyricsOpen: true, autoWave: true, ytWebview: true, pulseMode: 0, audioQuality: 'max', roomServerUrl: '' },
     state.store.settings
   );
   if (!state.store.settings.sources) state.store.settings.sources = { yt: true, sc: true };
@@ -3562,6 +3969,12 @@ async function init() {
   renderPulseModes();
   refreshCachedIds();
   renderProfile();
+  if (!state.roomBound) {
+    state.roomBound = true;
+    bliss.room.onState(snap => applyRemoteRoomState(snap));
+  }
+  wireUpdater();
+  if (state.store.room?.meId) state.roomMeId = state.store.room.meId;
 
   // Вход в приложение: без аккаунта (Discord) или гостя — экран логина
   if (!state.store.account || !state.store.account.seen) {

@@ -28,9 +28,35 @@ contextBridge.exposeInMainWorld('bliss', {
     info: () => ipcRenderer.invoke('cache:info'),
     list: () => ipcRenderer.invoke('cache:list'),
     clear: () => ipcRenderer.invoke('cache:clear'),
-    lookup: t => ipcRenderer.invoke('cache:lookup', t)
+    lookup: t => ipcRenderer.invoke('cache:lookup', t),
+    download: t => ipcRenderer.invoke('cache:download', t)
+  },
+  support: {
+    donate: (amount, premium) => ipcRenderer.invoke('support:donate', amount, premium),
+    status: () => ipcRenderer.invoke('support:status')
+  },
+  lyricsAiCheck: (t, synced, dur) => ipcRenderer.invoke('lyrics:ai-check', t, synced, dur),
+  lyricsReport: (t, kind, comment, synced, dur) => ipcRenderer.invoke('lyrics:report', t, kind, comment, synced, dur),
+  moderation: {
+    list: () => ipcRenderer.invoke('moderation:list'),
+    decide: (id, decision) => ipcRenderer.invoke('moderation:decide', id, decision)
+  },
+  room: {
+    create: () => ipcRenderer.invoke('room:create'),
+    join: code => ipcRenderer.invoke('room:join', code),
+    leave: () => ipcRenderer.invoke('room:leave'),
+    state: () => ipcRenderer.invoke('room:state-get'),
+    publish: s => ipcRenderer.invoke('room:publish', s),
+    setServer: url => ipcRenderer.invoke('room:set-server', url),
+    onState: cb => ipcRenderer.on('room:state', (e, s) => cb(s))
   },
   ytdlp: { update: () => ipcRenderer.invoke('ytdlp:update'), version: () => ipcRenderer.invoke('ytdlp:version') },
+  updater: {
+    check: () => ipcRenderer.invoke('updater:check'),
+    download: () => ipcRenderer.invoke('updater:download'),
+    install: () => ipcRenderer.invoke('updater:install'),
+    onEvent: cb => ipcRenderer.on('updater:event', (e, ev) => cb(ev))
+  },
   openExternal: url => ipcRenderer.invoke('open:external', url),
   openFolder: dir => ipcRenderer.invoke('open:folder', dir)
 });
