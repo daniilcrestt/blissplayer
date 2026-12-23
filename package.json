@@ -1,7 +1,7 @@
 {
   "name": "bliss",
   "productName": "Bliss",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Bliss — музыкальный плеер: YouTube, SoundCloud и твои файлы в одном окне",
   "main": "src/main.js",
   "scripts": {

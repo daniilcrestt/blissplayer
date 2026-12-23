@@ -1,0 +1,14 @@
+﻿const assert = require('node:assert/strict');
+const { roleFor } = require('../src/roles');
+const id = '123456789012345678';
+const discord = { user: { id }, access: 'test' };
+const google = { user: { id: 'google-id' }, access: 'test' };
+const support = { donor: true };
+const role = store => roleFor(store, [id]);
+assert.equal(role({}), 'user');
+assert.equal(role({ role: 'admin', google }), 'user');
+assert.equal(role({ discord, soundcloud: google, support }), 'donor');
+assert.equal(role({ discord, google }), 'admin');
+assert.equal(role({ discord, google, support }), 'admin');
+assert.equal(roleFor({ discord, google }, ['123456789012345679']), 'user');
+assert.equal(role({ discord, google: { user: google.user } }), 'user');

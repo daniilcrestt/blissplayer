@@ -950,6 +950,10 @@ function formatGeniusPlain(plain) {
 const FREE_DOWNLOAD_LIMIT = 10;
 const isPremium = () => !!state.store.premium?.active;
 const isDonor = () => !!(state.store.support?.donor || (Number(state.store.support?.total) || 0) >= 5);
+const isAdmin = () => state.store.role === 'admin';
+function profileBadges() {
+  return (isAdmin() ? '<span class="donor-badge admin-badge">Администратор</span>' : '') + donorBadgeHtml();
+}
 function donorBadgeHtml() {
   return isDonor() ? '<span class="donor-badge" title="Поддерживает разработку Bliss">◆ Донатер</span>' : '';
 }
@@ -1682,7 +1686,7 @@ function renderProfile() {
     ava.className = 'pf-ava';
     ava.style.backgroundImage = d.user.avatar ? cssUrl(d.user.avatar) : '';
     ava.innerHTML = d.user.avatar ? '' : esc(String(d.user.name || '?').trim()[0] || '?').toUpperCase();
-    name.innerHTML = esc(d.user.name || 'Профиль') + donorBadgeHtml();
+    name.innerHTML = esc(d.user.name || 'Профиль') + profileBadges();
     sub.textContent = d.user.login ? '@' + d.user.login : 'Discord';
   } else {
     ava.className = 'pf-ava guest';
@@ -2356,6 +2360,7 @@ function refreshAccountsHtml() {
   const main = $('#main');
   const scroll = main ? main.scrollTop : 0;
   g.innerHTML = accountsHtml();
+  g.dispatchEvent(new Event('accounts-updated'));
   if (main) main.scrollTop = scroll;
 }
 
@@ -2379,6 +2384,7 @@ async function loginFromUi() {
 
 async function logoutDiscord() {
   try { await bliss.auth.logout('discord'); } catch {}
+  await reloadStore();
   state.store.account = { seen: false, via: '' };
   state.store.accounts = Object.assign({}, acct(), { discord: null });
   save('account');
@@ -2553,8 +2559,8 @@ function renderSettings(root) {
       </div>
     </div>
 
-    <div class="h2">Модерация жалоб (ИИ → ручная очередь)</div>
-    <div class="set-group" id="set-moderation"><div class="room-note">Загружаю очередь…</div></div>
+    <section id="moderation-panel" hidden><div class="h2">Модерация жалоб (ИИ → ручная очередь)</div>
+    <div class="set-group" id="set-moderation"><div class="room-note">Загружаю очередь…</div></div></section>
 
     <div class="h2">О программе</div>
     <div class="set-group">
@@ -2686,11 +2692,27 @@ function renderSettings(root) {
   const renderModeration = async () => {
     const box = $('#set-moderation');
     if (!box) return;
-    const list = await bliss.moderation.list().catch(() => []);
-    box.innerHTML = list.length ? list.map(r => `<div class="mod-row"><div class="mod-meta"><b>${esc(r.artist || '')} — ${esc(r.title || '')}</b><small>${r.kind === 'timing' ? 'Сбитый тайминг' : 'Неверный текст'} · ИИ ${r.ai?.score}/100 (${esc(r.ai?.verdict || '')}) · ${esc(r.status)}${r.comment ? ' · ' + esc(r.comment) : ''}</small></div>${r.status === 'ai_checked' ? `<button class="btn btn-ghost sm" data-mod-ok="${esc(r.id)}">Подтвердить</button><button class="btn btn-ghost sm" data-mod-no="${esc(r.id)}">Отклонить</button>` : ''}</div>`).join('') : '<div class="room-note">Очередь пуста. Жалобы на тексты появятся здесь после ИИ-проверки.</div>';
-    $$('[data-mod-ok]', box).forEach(b => b.onclick = async () => { await bliss.moderation.decide(b.dataset.modOk, 'approved'); renderModeration(); });
-    $$('[data-mod-no]', box).forEach(b => b.onclick = async () => { await bliss.moderation.decide(b.dataset.modNo, 'rejected'); renderModeration(); });
+    $('#moderation-panel').hidden = !isAdmin();
+    box.replaceChildren();
+    if (!isAdmin()) return;
+    box.textContent = 'Загружаю очередь…';
+    let list;
+    try { list = await bliss.moderation.list(); }
+    catch { box.textContent = 'Не удалось открыть очередь. Проверь подключение Discord и YouTube.'; return; }
+    if (!isAdmin()) return;
+    const decide = async (id, decision) => {
+      try { list = await bliss.moderation.decide(id, decision); }
+      catch { toast('Не удалось сохранить решение. Проверь подключение Discord и YouTube.'); return; }
+      if (isAdmin()) draw();
+    };
+    function draw() {
+      box.innerHTML = list.length ? list.map(r => `<div class="mod-row"><div class="mod-meta"><b>${esc(r.artist || '')} — ${esc(r.title || '')}</b><small>${r.kind === 'timing' ? 'Сбитый тайминг' : 'Неверный текст'} · ИИ ${r.ai?.score}/100 (${esc(r.ai?.verdict || '')}) · ${esc(r.status)}${r.comment ? ' · ' + esc(r.comment) : ''}</small></div>${r.status === 'ai_checked' ? `<button class="btn btn-ghost sm" data-mod-ok="${esc(r.id)}">Подтвердить</button><button class="btn btn-ghost sm" data-mod-no="${esc(r.id)}">Отклонить</button>` : ''}</div>`).join('') : '<div class="room-note">Очередь пуста. Жалобы на тексты появятся здесь после ИИ-проверки.</div>';
+      $$('[data-mod-ok]', box).forEach(b => b.onclick = () => decide(b.dataset.modOk, 'approved'));
+      $$('[data-mod-no]', box).forEach(b => b.onclick = () => decide(b.dataset.modNo, 'rejected'));
+    }
+    draw();
   };
+  $('#acct-group').addEventListener('accounts-updated', renderModeration);
   renderModeration();
 }
 
@@ -3221,7 +3243,7 @@ function renderProfilePop(pop) {
   const d = acct().discord;
   pop.innerHTML = d ? `
     <div class="pop-profile">
-      <div class="pp-head">${avaHtml(d.user, 'big')}<div style="min-width:0"><b>${esc(d.user?.name || 'Профиль')}${donorBadgeHtml()}</b><small>${d.user?.login ? '@' + esc(d.user.login) : 'Discord'}${d.user?.id ? ' · ' + esc(String(d.user.id)) : ''}</small></div></div>
+      <div class="pp-head">${avaHtml(d.user, 'big')}<div style="min-width:0"><b>${esc(d.user?.name || 'Профиль')}${profileBadges()}</b><small>${d.user?.login ? '@' + esc(d.user.login) : 'Discord'}${d.user?.id ? ' · ' + esc(String(d.user.id)) : ''}</small></div></div>
       ${isDonor() ? `<div class="pp-status donor">◆ Донатер · поддержано на $${esc(String(state.store.support?.total || 0))}</div>` : ''}
       ${isPremium() ? '<div class="pp-status premium">★ Premium активна</div>' : ''}
       <button data-action="support-open">${icon('heart')}<span>Пожертвовать на проект</span></button>

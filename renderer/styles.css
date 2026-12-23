@@ -666,3 +666,4 @@ body.playing .np-cover { transform: scale(1.02); }
   .lib-play { display: none; }
   .acct-note { display: none; }
 }
+.donor-badge.admin-badge { background: #baafff; color: #211744; }

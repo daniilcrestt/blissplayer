@@ -349,7 +349,8 @@ async function resolveTrack(track) {
 
 /* ------------------------------------------- support / premium / rooms */
 const FREE_DOWNLOAD_LIMIT = 10;
-const PROTECTED_STORE_KEYS = new Set(['premium', 'support', 'downloads', 'moderation', 'room']);
+const PROTECTED_STORE_KEYS = new Set(['premium', 'support', 'downloads', 'moderation', 'room',
+  'discord', 'google', 'soundcloud', 'role', 'accounts', '__proto__', 'constructor', 'prototype']);
 
 let _hwid = null;
 function computeHwid() {
@@ -808,9 +809,27 @@ const noKeysMsg = svc => ({
 })[svc];
 
 const pubSession = s => (s ? { user: s.user || null, expires: s.expires || 0 } : null);
+const admins = require('./admins.json');
+const { roleFor } = require('./roles');
+
+async function requireAdmin() {
+  if (roleFor(store, admins) !== 'admin') throw new Error('Требуются права администратора');
+  const { discord, google } = store;
+  const token = await accessToken('discord');
+  const response = await fetch('https://discord.com/api/users/@me', {
+    headers: { Authorization: 'Bearer ' + token }
+  });
+  if (!response.ok || (await response.json()).id !== discord.user.id)
+    throw new Error('Не удалось подтвердить Discord');
+  await gApi('/youtube/v3/channels', { part: 'id', mine: 'true', maxResults: '1' });
+  if (discord !== store.discord || google !== store.google || roleFor(store, admins) !== 'admin')
+    throw new Error('Аккаунт изменился');
+}
+
 function publicStore() {
-  const { discord, google, soundcloud, ...rest } = store;
+  const { discord, google, soundcloud, moderation, ...rest } = store;
   return Object.assign(rest, {
+    role: roleFor(store, admins),
     accounts: { discord: pubSession(discord), google: pubSession(google), soundcloud: pubSession(soundcloud) },
     hasKeys: { discord: hasKeys('discord'), google: hasKeys('google'), soundcloud: hasKeys('soundcloud') }
   });
@@ -1074,7 +1093,7 @@ function setupIpc() {
   });
   ipcMain.handle('store:get', () => publicStore());
   ipcMain.handle('store:set', (e, key, value) => {
-    if (PROTECTED_STORE_KEYS.has(key)) return false; // premium/support/downloads/moderation/room пишутся только из main
+    if (typeof key !== 'string' || PROTECTED_STORE_KEYS.has(key)) return false;
     store[key] = value; saveStore(); return true;
   });
   ipcMain.handle('auth:login', (e, svc) => {
@@ -1330,8 +1349,12 @@ function setupIpc() {
     saveStore();
     return { ok: true, reportId: report.id, ai };
   });
-  ipcMain.handle('moderation:list', () => (Array.isArray(store.moderation) ? store.moderation.slice(-50).reverse() : []));
-  ipcMain.handle('moderation:decide', (e, id, decision) => {
+  ipcMain.handle('moderation:list', async () => {
+    await requireAdmin();
+    return Array.isArray(store.moderation) ? store.moderation.slice(-50).reverse() : [];
+  });
+  ipcMain.handle('moderation:decide', async (e, id, decision) => {
+    await requireAdmin();
     const r = (store.moderation || []).find(x => x.id === id);
     if (r) { r.status = decision === 'approved' ? 'approved' : 'rejected'; r.decidedAt = Date.now(); saveStore(); }
     return (store.moderation || []).slice(-50).reverse();
