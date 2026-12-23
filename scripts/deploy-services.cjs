@@ -14,6 +14,7 @@ function settings(env) {
   for(const svc of ['discord','google','soundcloud']){
     const prefix=svc.toUpperCase()+'_CLIENT_';
     const id=read(prefix+'ID');
+    if (svc==='soundcloud' && !env.SOUNDCLOUD_CLIENT_SECRET?.trim()) continue;
     const secret=read(prefix+'SECRET');
     if(id===secret || !/^[a-zA-Z0-9._-]+$/.test(id)) throw Error('Check '+prefix+'ID');
     services[prefix+'ID']=clients[svc]=id;
@@ -28,12 +29,12 @@ function settings(env) {
 async function deploy(env) {
   if(env.GITHUB_ACTIONS!=='true') throw Error('Run in GitHub Actions');
   const required=['DISCORD_CLIENT_ID','DISCORD_CLIENT_SECRET','GOOGLE_CLIENT_ID','GOOGLE_CLIENT_SECRET',
-    'SOUNDCLOUD_CLIENT_ID','SOUNDCLOUD_CLIENT_SECRET','BLISS_LOCAL_AI_KEY','CLOUDFLARE_API_TOKEN','CLOUDFLARE_ACCOUNT_ID'];
+    'SOUNDCLOUD_CLIENT_ID','BLISS_LOCAL_AI_KEY','CLOUDFLARE_API_TOKEN','CLOUDFLARE_ACCOUNT_ID'];
   if(!env.PAYMENT_URL) required.push('BLISS_CRYPTOBOT_TOKEN');
   const missing=required.filter(name=>!env[name]?.trim());
   if(missing.length) throw Error('::error::Missing configuration: '+missing.join(', '));
   const {services,clients,payments}=settings(env);
-  if(!env.CLOUDFLARE_API_TOKEN || !env.CLOUDFLARE_ACCOUNT_ID) throw Error('Missing Cloudflare deployment configuration');
+  if(!clients.soundcloud) console.log('SoundCloud account linking disabled for this build');
   const cli=path.join(env.RUNNER_TEMP,'bliss-cli/node_modules/wrangler/bin/wrangler.js');
   const childEnv={...env,WRANGLER_SEND_METRICS:'false',CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV:'false'};
   for(const k of [...Object.keys(services),'BLISS_CRYPTOBOT_TOKEN']) delete childEnv[k];

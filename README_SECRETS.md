@@ -6,7 +6,8 @@
 | --- | --- |
 | DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET | Discord OAuth |
 | GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET | Google OAuth и YouTube |
-| SOUNDCLOUD_CLIENT_ID, SOUNDCLOUD_CLIENT_SECRET | SoundCloud OAuth |
+| SOUNDCLOUD_CLIENT_ID | Идентификатор приложения SoundCloud |
+| SOUNDCLOUD_CLIENT_SECRET | Необязательный секрет для входа и синхронизации SoundCloud. Без него поиск и воспроизведение публичных треков остаются доступны. |
 | BLISS_LOCAL_AI_KEY | Проверка текстов через Groq |
 | CLOUDFLARE_API_TOKEN | Деплой Workers в аккаунт проекта с правом редактирования Workers Scripts |
 | BLISS_CRYPTOBOT_TOKEN | Crypto Pay. Можно пропустить, если BLISS_PAYMENT_URL указывает на уже настроенный платёжный сервер |

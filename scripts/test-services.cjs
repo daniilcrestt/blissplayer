@@ -11,6 +11,14 @@ async function test(){
   assert.throws(()=>settings({}),/DISCORD_CLIENT_ID/);
   const {clients,services}=settings(env);
   assert(!services.BLISS_CRYPTOBOT_TOKEN);
+  for(const value of [undefined,'','  ']){
+    const optional=settings({...env,SOUNDCLOUD_CLIENT_SECRET:value});
+    assert.deepEqual(optional.clients,{discord:clients.discord,google:clients.google});
+    assert(!Object.hasOwn(optional.services,'SOUNDCLOUD_CLIENT_SECRET'));
+    assert(!Object.hasOwn(optional.services,'SOUNDCLOUD_CLIENT_ID'));
+  }
+  for(const key of ['DISCORD_CLIENT_SECRET','GOOGLE_CLIENT_SECRET','SOUNDCLOUD_CLIENT_ID'])
+    assert.throws(()=>settings({...env,[key]:''}),new RegExp(key));
   const {default:worker}=await import('../tools/services-worker.mjs');
   const limit={limit:async()=>({success:true})};
   const bindings={...services,AUTH_LIMIT:limit,LYRICS_LIMIT:limit};

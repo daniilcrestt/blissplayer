@@ -13,7 +13,9 @@ for(const entry of entries){
 }
 const config=JSON.parse(asar.extractFile(file,'src/services.json'));
 assert.deepEqual(Object.keys(config).sort(),['clients','lyrics']);
-assert.deepEqual(Object.keys(config.clients).sort(),['discord','google','soundcloud']);
+const expected=['discord','google'];
+if(Object.hasOwn(config.clients,'soundcloud')) expected.push('soundcloud');
+assert.deepEqual(Object.keys(config.clients).sort(),expected);
 assert(Object.values(config.clients).every(value=>typeof value==='string' && /^[a-zA-Z0-9._-]+$/.test(value)));
 assert.equal(config.lyrics,true);
 console.log('Public client configuration and package exclusions OK');
