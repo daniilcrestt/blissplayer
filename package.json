@@ -35,7 +35,8 @@
       "node_modules/**/*"
     ],
     "win": {
-      "target": "dir"
+      "target": "dir",
+      "icon": "assets/icon.png"
     },
     "publish": {
       "provider": "github",

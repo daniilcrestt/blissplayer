@@ -8,6 +8,9 @@ const run = (exe, args) => execFileSync(exe, args, {stdio:'inherit', windowsHide
 const app = 'dist/win-unpacked';
 const name = 'Bliss-Setup-' + version + '.exe';
 const zip = 'dist/Bliss.zip';
+// Reuse the multi-resolution Windows icon produced from the window's PNG.
+const icon = path.resolve('dist/.icon-ico/icon.ico');
+if (!fs.existsSync(icon)) throw Error('Missing Bliss Windows icon');
 const { owner, repo } = build.publish;
 fs.writeFileSync(app + '/resources/app-update.yml',
   `provider: github\nowner: ${owner}\nrepo: ${repo}\nupdaterCacheDirName: bliss-updater\n`);
@@ -16,12 +19,12 @@ function compile(output, ...options) {
     '/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll',
     '/out:' + path.resolve(output), ...options, path.resolve('scripts/BlissSetup.cs')]);
 }
-compile(app + '/Uninstall.exe', '/target:winexe','/define:REMOVE');
+compile(app + '/Uninstall.exe', '/target:winexe','/define:REMOVE','/win32icon:' + icon);
 compile('dist/pack.exe','/define:PACK');
 fs.rmSync(zip, {force:true});
 try {
   run('dist/pack.exe',[app,zip]);
-  compile('dist/' + name,'/target:winexe','/resource:' + path.resolve(zip) + ',Bliss.zip');
+  compile('dist/' + name,'/target:winexe','/win32icon:' + icon,'/resource:' + path.resolve(zip) + ',Bliss.zip');
 } finally {
   fs.rmSync(zip, {force:true});
   fs.rmSync('dist/pack.exe', {force:true});
