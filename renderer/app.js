@@ -2568,9 +2568,10 @@ function accountsHtml() {
 
   const rows = [
     row('discord', 'Discord', 'Вход в Bliss: аватар, никнейм и сохранённая сессия'),
-    row('google', 'YouTube', 'Плейлисты и лайкнутые видео из Google-аккаунта'),
-    row('soundcloud', 'SoundCloud', 'Плейлисты и лайкнутые треки SoundCloud')
+    row('google', 'YouTube', 'Плейлисты и лайкнутые видео из Google-аккаунта')
   ];
+  // SoundCloud без ключей в сборке не показываем мёртвой кнопкой — строка появляется, когда сервис подключён или ключи внедрены.
+  if (a.soundcloud || keys.soundcloud) rows.push(row('soundcloud', 'SoundCloud', 'Плейлисты и лайкнутые треки SoundCloud'));
 
   const pls = remotePlaylists();
   if (pls.length) {
@@ -2603,7 +2604,7 @@ function savedProfilesHtml() {
   const list = state.store.profiles || [];
   if (!list.length) return '';
   return `<div class="pp-switch-title">Аккаунты</div><div class="pp-switches">${list.map(p => {
-    const svcs = [p.services?.discord ? 'Discord' : '', p.services?.google ? 'YouTube' : '', p.services?.soundcloud ? 'SoundCloud' : ''].filter(Boolean).join(' · ');
+    const svcs = [p.services?.discord ? 'Discord' : '', p.services?.google ? 'YouTube' : '', p.services?.soundcloud ? 'SoundCloud' : '', p.hasPin ? 'PIN' : ''].filter(Boolean).join(' · ');
     return `<div class="pp-switch${p.active ? ' active' : ''}">
       <button class="pp-switch-main" data-action="switch-profile" data-profile="${esc(p.id)}">${avaHtml(p, '')}<span><b>${esc(p.name)}</b><small>${esc(svcs || p.login || '')}</small></span>${p.active ? icon('check') : ''}</button>
       ${p.active ? '' : `<button class="pp-switch-x" data-action="remove-profile" data-profile="${esc(p.id)}" title="Убрать из списка">${icon('x')}</button>`}
@@ -2614,9 +2615,9 @@ function renderLoginProfiles() {
   const box = $('#login-profiles');
   if (box) box.innerHTML = savedProfilesHtml();
 }
-async function switchProfileFromUi(id) {
+async function switchProfileFromUi(id, pin) {
   try {
-    await bliss.auth.switchProfile(id);
+    await bliss.auth.switchProfile(id, pin);
     await reloadStore();
     renderProfile();
     renderSideLib();
@@ -2845,6 +2846,7 @@ function renderSettings(root) {
         <div><b>Bliss <span id="set-version">v${esc(appVersion)}</span></b><small>Локальный плеер с YouTube, SoundCloud, текстами LRCLIB и 3D-визуализацией. Обновления приходят с GitHub при выходе новой версии.</small></div>
         <div class="set-actions">
           <button class="btn btn-ghost sm" id="set-update-check">Проверить обновления</button>
+          <button class="btn btn-ghost sm" id="diag-copy">Скопировать диагностику</button>
           <button class="btn btn-ghost sm" id="replay-setup">Экран установки</button>
         </div>
       </div>
@@ -2924,6 +2926,13 @@ function renderSettings(root) {
   });
 
   bliss.updater.check().then(r => { const el = $('#set-version'); if (el && r?.current) el.textContent = 'v' + r.current; }).catch(() => {});
+  $('#diag-copy')?.addEventListener('click', async () => {
+    try {
+      const txt = await bliss.diag.collect();
+      await navigator.clipboard.writeText(txt);
+      toast('Диагностика скопирована');
+    } catch (e) { toast(ipcErr(e) || 'Не удалось собрать диагностику', 4000); }
+  });
   $('#set-update-check')?.addEventListener('click', async () => {
     const r = await bliss.updater.check().catch(() => null);
     if (!r?.ok) toast(r?.error || 'Не удалось проверить обновления', 3500);
@@ -3044,6 +3053,25 @@ function positionPopup(el, anchor) {
   top = Math.max(38, Math.min(window.innerHeight - er.height - 10, top));
   el.style.left = left + 'px';
   el.style.top = top + 'px';
+}
+
+function pinModal(title, okLabel, onSubmit) {
+  const m = $('#modal');
+  m.innerHTML = `<div class="modal-box">
+    <h3>${esc(title)}</h3>
+    <input id="modal-input" type="password" inputmode="numeric" maxlength="12" placeholder="PIN (пусто — снять)">
+    <div class="acts">
+      <button class="btn btn-ghost sm" id="modal-cancel">Отмена</button>
+      <button class="btn btn-white sm" id="modal-ok">${esc(okLabel)}</button>
+    </div>
+  </div>`;
+  m.hidden = false;
+  const inp = $('#modal-input');
+  inp.focus();
+  const submit = () => { const val = inp.value.trim(); closeModal(); onSubmit(val); };
+  $('#modal-ok').onclick = submit;
+  $('#modal-cancel').onclick = closeModal;
+  inp.onkeydown = e => { if (e.key === 'Enter') submit(); };
 }
 
 function promptModal(title, initial, onSubmit) {
@@ -3542,6 +3570,7 @@ function renderProfilePop(pop) {
       ${savedProfilesHtml()}
       <button data-action="support-open">${icon('heart')}<span>Пожертвовать на проект</span></button>
       <button data-action="add-profile">${icon('plus')}<span>Добавить аккаунт</span></button>
+      <button data-action="set-pin">${icon('lock')}<span>PIN профиля</span></button>
       <button data-action="acct-settings">${icon('gear')}<span>Настройки аккаунта</span></button>
       <button class="danger" data-action="logout-discord">${icon('x')}<span>Выйти</span></button>
     </div>` : `
@@ -4193,7 +4222,19 @@ function wireEvents() {
       else if (a === 'lyrics-report') openReportModal();
       else if (a === 'acct-settings') go('settings');
       else if (a === 'login-discord') loginFromUi();
-      else if (a === 'switch-profile') switchProfileFromUi(act.dataset.profile);
+      else if (a === 'switch-profile') {
+        const prof = (state.store.profiles || []).find(p => p.id === act.dataset.profile);
+        if (prof?.hasPin) pinModal('Введите PIN профиля', 'Войти', pin => switchProfileFromUi(act.dataset.profile, pin));
+        else switchProfileFromUi(act.dataset.profile);
+      }
+      else if (a === 'set-pin') pinModal('PIN текущего аккаунта', 'Сохранить', async pin => {
+        try {
+          await bliss.auth.setProfilePin(pin || null);
+          await reloadStore();
+          renderProfile();
+          toast(pin ? 'PIN установлен' : 'PIN снят');
+        } catch (e) { toast(ipcErr(e) || 'Не удалось изменить PIN', 4000); }
+      });
       else if (a === 'remove-profile') removeProfileFromUi(act.dataset.profile);
       else if (a === 'add-profile') loginFromUi();
       else if (a === 'logout-discord') logoutDiscord();

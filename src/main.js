@@ -1,5 +1,5 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, protocol, dialog, shell, net, session } = require('electron');
+const { app, BrowserWindow, ipcMain, protocol, dialog, shell, net, session, safeStorage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -56,8 +56,35 @@ const DEFAULT_STORE = {
 let store = loadStore();
 store.room = null; // Room invitations are valid only while connected.
 let saveTimer = null;
+/* Кольцевой журнал для кнопки «Скопировать диагностику» (без токенов и содержимого store). */
+const diagLog = [];
+function dlog(msg) {
+  diagLog.push({ ts: Date.now(), msg: String(msg).slice(0, 300) });
+  if (diagLog.length > 120) diagLog.shift();
+}
+/* Store на диске зашифрован (safeStorage/DPAPI): токены сессий не лежат открытым текстом.
+   Старые незашифрованные файлы читаются как есть и перешифруются при следующей записи. */
+function encryptSnapshot(json) {
+  try {
+    if (safeStorage.isEncryptionAvailable()) return 'BLISSENC1:' + safeStorage.encryptString(json).toString('base64');
+  } catch {}
+  return json;
+}
+function decryptSnapshot(raw) {
+  if (!raw.startsWith('BLISSENC1:')) return raw;
+  try { return safeStorage.decryptString(Buffer.from(raw.slice('BLISSENC1:'.length), 'base64')); }
+  catch (e) {
+    console.warn('Store decrypt failed', e?.message);
+    try { fs.copyFileSync(STORE_FILE, STORE_FILE + '.bak-' + Date.now()); } catch {}
+    return null;
+  }
+}
 function loadStore() {
-  try { return Object.assign(structuredClone(DEFAULT_STORE), JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'))); }
+  try {
+    const json = decryptSnapshot(fs.readFileSync(STORE_FILE, 'utf8'));
+    if (json == null) return structuredClone(DEFAULT_STORE);
+    return Object.assign(structuredClone(DEFAULT_STORE), JSON.parse(json));
+  }
   catch { return structuredClone(DEFAULT_STORE); }
 }
 // Serialize debounced snapshots. On exit a pending write may still be in flight.
@@ -73,12 +100,12 @@ function saveStore() {
     storeWrites = storeWrites.then(async () => {
       if (revision !== storeRevision) return;
       const temp = STORE_FILE + '.' + process.pid + '.tmp';
-      await fsp.writeFile(temp, snapshotStore());
+      await fsp.writeFile(temp, encryptSnapshot(snapshotStore()));
       if (revision === storeRevision) {
         fs.renameSync(temp, STORE_FILE);
         savedRevision = revision;
       }
-    }).catch(error => console.warn('Store write failed', error.code));
+    }).catch(error => { console.warn('Store write failed', error.code); dlog('store write failed: ' + error.code); });
   }, 300);
 }
 app.on('will-quit', () => {
@@ -87,7 +114,7 @@ app.on('will-quit', () => {
   ++storeRevision;
   const temp = STORE_FILE + '.' + process.pid + '.exit.tmp';
   try {
-    fs.writeFileSync(temp, snapshotStore());
+    fs.writeFileSync(temp, encryptSnapshot(snapshotStore()));
     fs.renameSync(temp, STORE_FILE);
   } catch (error) { console.warn('Store flush failed', error.code); }
 });
@@ -613,6 +640,7 @@ async function aiCheckLyrics(track, synced, durationSec) {
     // в «эвристика (сервер недоступен)» без причины ни в UI, ни в логах main-процесса.
     const aiError = String(e?.message || e).slice(0, 300);
     console.warn('[ai-check] ИИ недоступен, откат на эвристику:', aiError);
+    dlog('ai-check: ' + aiError);
     return { ...heuristicAiCheckLyrics(track, synced, durationSec), aiError };
   }
   return heuristicAiCheckLyrics(track, synced, durationSec);
@@ -1039,27 +1067,34 @@ function rememberProfile() {
   const id = profileIdOf();
   if (!id || !(store.discord || store.google || store.soundcloud)) return null;
   (store.profiles ||= {});
+  const prevPin = store.profiles[id]?.pinHash;
   store.profiles[id] = { savedAt: Date.now(), ...structuredClone({
     discord: store.discord, google: store.google, soundcloud: store.soundcloud,
     account: store.account, premium: store.premium, support: store.support,
-    accessRecord: store.accessRecord, remote: store.remote, pinned: store.pinned
+    accessRecord: store.accessRecord, remote: store.remote, pinned: store.pinned,
+    likes: store.likes, playlists: store.playlists, history: store.history, settings: store.settings
   })};
+  if (prevPin) store.profiles[id].pinHash = prevPin;
   return id;
+}
+function pinHashOf(id, pin) {
+  return crypto.createHash('sha256').update(id + ':' + pin).digest('hex');
 }
 function pubProfiles() {
   const activeId = profileIdOf();
   return Object.entries(store.profiles || {})
     .map(([id, b]) => {
       const user = b.discord?.user || b.google?.user || b.soundcloud?.user || {};
-      return { id, name: user.name || 'Аккаунт', login: user.login || '', avatar: user.avatar || '', active: id === activeId, savedAt: b.savedAt || 0,
+      return { id, name: user.name || 'Аккаунт', login: user.login || '', avatar: user.avatar || '', active: id === activeId, savedAt: b.savedAt || 0, hasPin: !!b.pinHash,
         services: { discord: !!b.discord, google: !!b.google, soundcloud: !!b.soundcloud } };
     })
     .sort((a, b) => b.savedAt - a.savedAt);
 }
-function switchProfile(id) {
+function switchProfile(id, pin) {
   const bundle = store.profiles?.[id];
   if (!bundle) throw new Error('Аккаунт не найден');
   if (id === profileIdOf()) return pubProfiles();
+  if (bundle.pinHash && pinHashOf(id, String(pin || '')) !== bundle.pinHash) throw new Error('Неверный PIN');
   rememberProfile(); // текущий аккаунт уезжает в сохранённые со свежими токенами
   closeRoom(); stopPaymentPolling();
   const b = structuredClone(bundle);
@@ -1072,6 +1107,10 @@ function switchProfile(id) {
   store.accessRecord = b.accessRecord;
   store.remote = b.remote || {};
   store.pinned = b.pinned || [];
+  if ('likes' in b) store.likes = b.likes;
+  if ('playlists' in b) store.playlists = b.playlists;
+  if ('history' in b) store.history = b.history;
+  if ('settings' in b) store.settings = b.settings;
   saveStore();
   if (store.discord) access.refresh().catch(() => {});
   if (win && !win.isDestroyed()) win.webContents.send('access:changed');
@@ -1079,6 +1118,14 @@ function switchProfile(id) {
 }
 function removeProfile(id) {
   if (store.profiles) delete store.profiles[id];
+  saveStore();
+  return pubProfiles();
+}
+function setProfilePin(pin) {
+  const id = rememberProfile() || profileIdOf();
+  if (!id) throw new Error('Сначала войдите в аккаунт');
+  if (pin) store.profiles[id].pinHash = pinHashOf(id, String(pin));
+  else delete store.profiles[id].pinHash;
   saveStore();
   return pubProfiles();
 }
@@ -1251,8 +1298,31 @@ function setupIpc() {
     if (!['discord', 'google', 'soundcloud'].includes(svc)) throw new Error('Неизвестный сервис');
     return logoutService(svc);
   });
-  ipcMain.handle('auth:switch-profile', (e, id) => switchProfile(id));
+  ipcMain.handle('auth:switch-profile', (e, id, pin) => switchProfile(id, pin));
   ipcMain.handle('auth:remove-profile', (e, id) => removeProfile(id));
+  ipcMain.handle('auth:set-profile-pin', (e, pin) => setProfilePin(pin));
+  ipcMain.handle('diag:collect', () => {
+    let storeBytes = null;
+    try { storeBytes = fs.statSync(STORE_FILE).size; } catch {}
+    let pending = null;
+    try {
+      const updDir = process.platform === 'win32' ? path.join(path.dirname(app.getPath('appData')), 'bliss-updater', 'pending') : null;
+      pending = updDir ? fs.readdirSync(updDir) : null;
+    } catch {}
+    let encrypted = false;
+    try { encrypted = safeStorage.isEncryptionAvailable(); } catch {}
+    const who = s => pubSession(s)?.user?.login || null;
+    return JSON.stringify({
+      app: 'Bliss', version: app.getVersion(), packaged: app.isPackaged,
+      electron: process.versions.electron, chrome: process.versions.chrome, node: process.versions.node,
+      os: `${os.platform()} ${os.arch()} ${os.release()}`, uptimeMin: Math.round(process.uptime() / 60),
+      storeBytes, storeEncrypted: encrypted,
+      accounts: { discord: who(store.discord), google: who(store.google), soundcloud: who(store.soundcloud) },
+      profiles: pubProfiles().map(p => ({ name: p.name, login: p.login, active: p.active, services: p.services, hasPin: p.hasPin })),
+      pendingUpdateFiles: pending,
+      logs: diagLog.slice(-50)
+    }, null, 2);
+  });
   ipcMain.handle('auth:sync', async (e, svc) => {
     if (svc === 'google') return syncGoogle();
     if (svc === 'soundcloud') return syncSoundCloud();
@@ -1598,7 +1668,7 @@ function setupAutoUpdater() {
     total: p.total || 0
   }));
   au.on('update-downloaded', info => send('downloaded', { version: info.version || '' }));
-  au.on('error', err => { console.warn('[updater]', err?.message || err); send('error', { message: String(err?.message || err) }); });
+  au.on('error', err => { console.warn('[updater]', err?.message || err); dlog('updater: ' + (err?.message || err)); send('error', { message: String(err?.message || err) }); });
   au.checkForUpdates().catch(() => {});
   setInterval(() => { au.checkForUpdates().catch(() => {}); }, 4 * 60 * 60 * 1000);
 }
