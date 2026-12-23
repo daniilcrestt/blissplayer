@@ -32,11 +32,9 @@ contextBridge.exposeInMainWorld('bliss', {
     download: t => ipcRenderer.invoke('cache:download', t)
   },
   support: {
-    donate: (amount, premium) => ipcRenderer.invoke('support:donate', amount, premium),
     status: () => ipcRenderer.invoke('support:status'),
-    checkoutStart: (amount, premium) => ipcRenderer.invoke('support:checkout-start', amount, premium),
-    verify: code => ipcRenderer.invoke('support:verify', code),
-    activateLicense: key => ipcRenderer.invoke('support:activate-license', key),
+    payStart: (amount, premium) => ipcRenderer.invoke('support:pay-start', amount, premium),
+    payCancel: () => ipcRenderer.invoke('support:pay-cancel'),
     onActivated: cb => ipcRenderer.on('support:activated', (e, s) => cb(s))
   },
   lyricsAiCheck: (t, synced, dur) => ipcRenderer.invoke('lyrics:ai-check', t, synced, dur),

@@ -6,6 +6,7 @@ const os = require('os');
 const fsp = require('fs/promises');
 const crypto = require('crypto');
 const { Readable } = require('stream');
+const http = require('http');
 const { spawn } = require('child_process');
 const { loopbackAuth, postForm } = require('./oauth');
 const { resolveLyrics, searchGeniusCandidates, resolveLyricsByGenius } = require('./lyrics');
@@ -34,7 +35,7 @@ const DEFAULT_STORE = {
   history: [],
   playlists: [],
   localFiles: [],
-  settings: { volume: 0.8, eq: { enabled: false, preset: 'flat', gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }, sources: { yt: true, sc: true }, lyricsOpen: true, autoWave: true, ytWebview: true, pulseMode: 0, audioQuality: 'max', roomServerUrl: '', paymentWorkerUrl: '' },
+  settings: { volume: 0.8, eq: { enabled: false, preset: 'flat', gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }, sources: { yt: true, sc: true }, lyricsOpen: true, autoWave: true, ytWebview: true, pulseMode: 0, audioQuality: 'max', roomServerUrl: '' },
   // Аккаунты: токены хранятся только здесь, рендерер их не видит (см. publicStore)
   account: { seen: false, via: '' },   // вход в приложение: 'discord' | 'guest'
   discord: null,                       // { access, refresh, expires, user }
@@ -47,7 +48,6 @@ const DEFAULT_STORE = {
   premium: { active: false, since: 0, accountId: '', hwid: '' }, // подписка, привязка к аккаунту+HWID
   downloads: [],                        // явные скачивания для офлайна (id треков)
   moderation: [],                       // очередь ИИ-проверенных жалоб на лирику/тайминги
-  pendingActivations: [],               // коды активации после оплаты (worker/deep-link)
   room: null                            // активная комната совместного прослушивания
 };
 let store = loadStore();
@@ -350,7 +350,7 @@ async function resolveTrack(track) {
 
 /* ------------------------------------------- support / premium / rooms */
 const FREE_DOWNLOAD_LIMIT = 10;
-const PROTECTED_STORE_KEYS = new Set(['premium', 'support', 'downloads', 'moderation', 'room', 'pendingActivations']);
+const PROTECTED_STORE_KEYS = new Set(['premium', 'support', 'downloads', 'moderation', 'room']);
 
 let _hwid = null;
 function computeHwid() {
@@ -386,18 +386,14 @@ function supportStatus() {
   return { total: s.total || 0, donor: !!s.donor, history: (s.history || []).slice(-10), premium: premiumStatus(), hwid: computeHwid(), accountId: currentAccountId() };
 }
 
-// PRODUCTION SEAM: заменить на реального провайдера (Stripe/Boosty/ЮKassa):
-// создать платёж на сервере, верифицировать вебхук с подписью — и только потом выдавать entitlement.
-async function processPayment(amount) {
-  return { ok: true, ref: 'local_' + Date.now().toString(36) };
-}
-
-/* Реальная оплата: провайдер (Merchant of Record: Lemon Squeezy/Paddle) + платёжный worker
-   (server/payment-worker.js). Ключи провайдера живут только на воркере, приложение ходит
-   к нему по публичному URL из настроек (settings.paymentWorkerUrl). */
-function paymentWorkerUrl() {
-  return String(store.settings?.paymentWorkerUrl || '').trim().replace(/\/+$/, '');
-}
+/* Провайдер оплаты (Merchant of Record). Заполняет разработчик перед релизом:
+   ключ и ID продуктов Lemon Squeezy. env BLISS_LS_API_KEY перекрывает apiKey (для тестов). */
+const PAYMENT_PROVIDER = {
+  apiKey: process.env.BLISS_LS_API_KEY || '',
+  storeId: '',
+  productDonate: '',
+  productPremium: ''
+};
 
 function grantSupport(amount, wantPremiumFlag, via) {
   const amt = Math.round((Number(amount) || 0) * 100) / 100;
@@ -408,96 +404,155 @@ function grantSupport(amount, wantPremiumFlag, via) {
   store.support.history = store.support.history.slice(-50);
   let premiumGranted = false;
   if (wantPremiumFlag && amt >= 5) {
-    store.premium = { active: true, since: Date.now(), accountId: currentAccountId(), hwid: computeHwid(), via: via || 'local' };
+    store.premium = { active: true, since: Date.now(), accountId: currentAccountId(), hwid: computeHwid(), via: via || 'payment' };
     premiumGranted = true;
   }
   saveStore();
   return premiumGranted;
 }
 
-function startActivation(amount, wantPremium) {
-  const amt = Math.round((Number(amount) || 0) * 100) / 100;
-  const code = crypto.randomBytes(16).toString('hex');
-  const premium = !!(wantPremium && amt >= 5);
-  store.pendingActivations = Array.isArray(store.pendingActivations) ? store.pendingActivations : [];
-  store.pendingActivations.push({ code, amount: amt, premium, accountId: currentAccountId(), hwid: computeHwid(), at: Date.now(), status: 'pending' });
-  store.pendingActivations = store.pendingActivations.slice(-20);
-  saveStore();
-  const worker = paymentWorkerUrl();
-  const url = worker ? `${worker}/checkout?code=${code}&amount=${amt}&premium=${premium ? 1 : 0}` : null;
-  return { ok: true, code, url, local: !worker };
+function paymentConfigured(premium) {
+  return !!(PAYMENT_PROVIDER.apiKey && PAYMENT_PROVIDER.storeId && (premium ? PAYMENT_PROVIDER.productPremium : PAYMENT_PROVIDER.productDonate));
 }
 
-async function verifyActivationCode(code) {
-  const pending = (Array.isArray(store.pendingActivations) ? store.pendingActivations : []).find(p => p.code === code);
-  if (!pending) return { ok: false, error: 'Код активации не найден на этом устройстве' };
-  if (pending.status === 'done') return { ok: true, already: true, ...supportStatus() };
-  const worker = paymentWorkerUrl();
-  let paidAmount = null, paidPremium = false;
-  if (worker) {
-    try {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 10000);
-      const res = await fetch(`${worker}/entitlement?code=${encodeURIComponent(code)}`, { signal: ctrl.signal });
-      clearTimeout(timer);
-      const data = await res.json().catch(() => null);
-      if (!data?.paid) return { ok: false, pending: true, error: 'Оплата ещё не подтверждена. Если уже оплатил — подожди пару секунд и проверь снова' };
-      paidAmount = Number(data.amount) || pending.amount;
-      paidPremium = data.premium !== undefined ? !!data.premium : pending.premium;
-    } catch (e) {
-      return { ok: false, error: 'Не удалось связаться с платёжным сервером: ' + (e?.message || e) };
-    }
-  } else if (pending.status === 'paid') {
-    paidAmount = pending.amount;
-    paidPremium = pending.premium;
-  } else {
-    return { ok: false, pending: true, error: 'Оплата ещё не подтверждена' };
+async function createLsCheckout({ code, amountCents, premium, redirectUrl }) {
+  const res = await fetch('https://api.lemonsqueezy.com/v1/checkouts', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + PAYMENT_PROVIDER.apiKey, Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      data: {
+        type: 'checkouts',
+        attributes: {
+          custom_price: amountCents,
+          product_options: { name: premium ? 'Bliss Premium' : 'Bliss Donation' },
+          checkout_data: { custom: { activation_code: code, premium: premium ? '1' : '0' } },
+          redirect_url: redirectUrl
+        },
+        relationships: {
+          store: { data: { type: 'stores', id: String(PAYMENT_PROVIDER.storeId) } },
+          product: { data: { type: 'products', id: String(premium ? PAYMENT_PROVIDER.productPremium : PAYMENT_PROVIDER.productDonate) } }
+        }
+      }
+    })
+  });
+  const data = await res.json().catch(() => null);
+  return data?.data?.attributes?.url || null;
+}
+
+async function findLsOrderByCode(code) {
+  const res = await fetch('https://api.lemonsqueezy.com/v1/orders?filter[store_id]=' + encodeURIComponent(PAYMENT_PROVIDER.storeId) + '&sort=-created_at&page[size]=10', {
+    headers: { Authorization: 'Bearer ' + PAYMENT_PROVIDER.apiKey, Accept: 'application/json' }
+  });
+  if (!res.ok) return null;
+  const data = await res.json().catch(() => null);
+  for (const o of (data?.data || [])) {
+    const od = o.attributes || {};
+    if (od.status !== 'paid') continue;
+    const custom = o.meta?.custom_data || od.custom_data || {};
+    if (custom.activation_code === code) return { id: o.id, total: (Number(od.total) || 0) / 100 };
   }
-  pending.status = 'done';
-  const premiumGranted = grantSupport(paidAmount, paidPremium, 'worker');
-  return { ok: true, premiumGranted, ...supportStatus() };
+  return null;
 }
 
-async function activateLicenseKey(key) {
-  const apiKey = process.env.BLISS_LS_API_KEY || '';
-  if (!apiKey) return { ok: false, error: 'На стороне сборки не настроен ключ провайдера (BLISS_LS_API_KEY). Надёжный путь — активация через платёжный worker (см. README_PAYMENTS.md)' };
-  const licenseKey = String(key || '').trim();
-  if (!licenseKey) return { ok: false, error: 'Введи license-ключ из письма после оплаты' };
-  try {
-    const res = await fetch('https://api.lemonsqueezy.com/v1/licenses/activate', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ license_key: licenseKey, instance_name: computeHwid() })
+/* Локальный платёжный сервер: слушает 127.0.0.1 только на время оплаты.
+   Premium выдаётся лишь после подтверждения заказа API провайдера.
+   После выдачи, отмены или таймаута сервер сразу выключается. */
+let paymentSession = null;
+
+function stopPaymentServer() {
+  if (!paymentSession) return;
+  try { clearInterval(paymentSession.pollTimer); } catch {}
+  try { clearTimeout(paymentSession.timeoutTimer); } catch {}
+  try { paymentSession.server.close(); } catch {}
+  paymentSession = null;
+}
+
+async function pollPaymentOrder() {
+  if (!paymentSession) return;
+  const session = paymentSession;
+  session.polls++;
+  let found = null;
+  try { found = await findLsOrderByCode(session.code); } catch {}
+  if (!paymentSession || paymentSession !== session) return;
+  if (found) {
+    const amt = found.total > 0 ? found.total : session.amount;
+    const granted = grantSupport(amt, session.premium, 'lemonsqueezy-order-' + found.id);
+    stopPaymentServer();
+    if (win && !win.isDestroyed()) win.webContents.send('support:activated', { ok: true, premium: granted });
+    return;
+  }
+  if (session.successHit && session.polls > 12) {
+    stopPaymentServer();
+    if (win && !win.isDestroyed()) win.webContents.send('support:activated', { ok: false, error: 'Провайдер не подтвердил оплату автоматически' });
+  }
+}
+
+function startPaymentServer(code) {
+  return new Promise((resolve, reject) => {
+    const server = http.createServer((req, res) => {
+      try {
+        const u = new URL(req.url, 'http://127.0.0.1');
+        if (u.pathname === '/success') {
+          if (!paymentSession || u.searchParams.get('code') !== code) {
+            res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' });
+            res.end('<h2>Код не совпал</h2><p>Закрой эту вкладку и вернись в Bliss.</p>');
+            return;
+          }
+          paymentSession.successHit = true;
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end('<!doctype html><meta charset="utf-8"><title>Bliss</title><body style="font-family:sans-serif;background:#0a0a0a;color:#fff;display:grid;place-items:center;height:100vh;margin:0;text-align:center"><div><h2>Оплата получена</h2><p>Можешь возвращаться в Bliss — Premium активируется автоматически.<br>Эта вкладка закроется сама.</p></div><script>setTimeout(function(){window.close()},1500)</script></body>');
+          setTimeout(() => pollPaymentOrder(), 600);
+          return;
+        }
+        if (u.pathname === '/fail') {
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end('<!doctype html><meta charset="utf-8"><title>Bliss</title><body style="font-family:sans-serif;background:#0a0a0a;color:#fff;display:grid;place-items:center;height:100vh;margin:0;text-align:center"><div><h2>Оплата не завершена</h2><p>Можешь возвращаться в Bliss.</p></div></body>');
+          stopPaymentServer();
+          if (win && !win.isDestroyed()) win.webContents.send('support:activated', { ok: false, error: 'Оплата отменена' });
+          return;
+        }
+        res.writeHead(404, { 'Content-Type': 'text/plain' });
+        res.end('not found');
+      } catch (e) {
+        try { res.writeHead(500); res.end(String(e?.message || e)); } catch {}
+      }
     });
-    const data = await res.json().catch(() => null);
-    if (!res.ok || data?.error || !data?.data) {
-      return { ok: false, error: data?.error || data?.message || ('Провайдер отклонил ключ (HTTP ' + res.status + ')') };
-    }
-    store.support = store.support || { total: 0, donor: false, history: [] };
-    store.support.donor = true;
-    store.support.total = Math.max(Number(store.support.total) || 0, 5);
-    store.premium = {
-      active: true, since: Date.now(), accountId: currentAccountId(), hwid: computeHwid(),
-      via: 'license', licenseKey, instanceId: data.data.id || ''
-    };
-    saveStore();
-    return { ok: true, premiumGranted: true, ...supportStatus() };
-  } catch (e) {
-    return { ok: false, error: 'Ошибка проверки ключа: ' + (e?.message || e) };
-  }
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const port = server.address().port;
+      paymentSession = { server, port, code, amount: 0, premium: false, polls: 0, successHit: false, pollTimer: null, timeoutTimer: null };
+      resolve(port);
+    });
+  });
 }
 
-async function handleActivationUrl(raw) {
-  try {
-    const u = new URL(String(raw || ''));
-    if (u.protocol !== 'blissapp:') return;
-    const code = u.searchParams.get('code') || '';
-    if (!code) return;
-    const pending = (store.pendingActivations || []).find(p => p.code === code);
-    if (pending && pending.status === 'pending') pending.status = 'paid';
-    const res = await verifyActivationCode(code);
-    if (win && !win.isDestroyed()) win.webContents.send('support:activated', { ok: !!res.ok, premium: !!res.premium?.active });
-  } catch {}
+async function startPaymentFlow(amount, wantPremium) {
+  const amt = Math.round((Number(amount) || 0) * 100) / 100;
+  const premium = !!(wantPremium && amt >= 5);
+  if (!paymentConfigured(premium)) {
+    return { ok: false, error: 'Оплата ещё не настроена разработчиком: провайдер не подключён к этой сборке (см. README_PAYMENTS.md)' };
+  }
+  stopPaymentServer();
+  const code = crypto.randomBytes(16).toString('hex');
+  const port = await startPaymentServer(code);
+  paymentSession.amount = amt;
+  paymentSession.premium = premium;
+  const checkoutUrl = await createLsCheckout({
+    code,
+    amountCents: Math.round(amt * 100),
+    premium,
+    redirectUrl: 'http://127.0.0.1:' + port + '/success?code=' + code
+  }).catch(() => null);
+  if (!checkoutUrl) {
+    stopPaymentServer();
+    return { ok: false, error: 'Провайдер не создал страницу оплаты' };
+  }
+  paymentSession.pollTimer = setInterval(() => { pollPaymentOrder().catch(() => {}); }, 2500);
+  paymentSession.timeoutTimer = setTimeout(() => {
+    stopPaymentServer();
+    if (win && !win.isDestroyed()) win.webContents.send('support:activated', { ok: false, error: 'Время ожидания оплаты истекло (10 минут)' });
+  }, 10 * 60 * 1000);
+  return { ok: true, url: checkoutUrl };
 }
 
 /* ИИ-проверка лирики/таймингов (эвристика v1; шов для настоящей ИИ-модели — та же сигнатура) */
@@ -1257,32 +1312,9 @@ function setupIpc() {
     }
   });
   ipcMain.handle('support:status', () => supportStatus());
-  ipcMain.handle('support:donate', async (e, amount, wantPremium) => {
-    const amt = Math.round((Number(amount) || 0) * 100) / 100;
-    if (!(amt > 0) || amt > 10000) return { ok: false, error: 'Некорректная сумма' };
-    const pay = await processPayment(amt);
-    if (!pay.ok) return { ok: false, error: 'Платёж не подтверждён' };
-    store.support = store.support || { total: 0, donor: false, history: [] };
-    store.support.total = Math.round(((store.support.total || 0) + amt) * 100) / 100;
-    store.support.donor = store.support.total >= 5;
-    store.support.history.push({ amount: amt, at: Date.now(), ref: pay.ref, premium: !!wantPremium });
-    store.support.history = store.support.history.slice(-50);
-    let premiumGranted = false;
-    if (wantPremium && amt >= 5) {
-      store.premium = { active: true, since: Date.now(), accountId: currentAccountId(), hwid: computeHwid() };
-      premiumGranted = true;
-    }
-    saveStore();
-    return { ok: true, premiumGranted, ...supportStatus() };
-  });
-  ipcMain.handle('support:checkout-start', (e, amount, wantPremium) => {
-    const amt = Math.round((Number(amount) || 0) * 100) / 100;
-    if (!(amt > 0) || amt > 10000) return { ok: false, error: 'Некорректная сумма' };
-    return startActivation(amt, wantPremium);
-  });
-  ipcMain.handle('support:verify', (e, code) => verifyActivationCode(String(code || '')));
-  ipcMain.handle('support:activate-license', (e, key) => activateLicenseKey(key));
-  ipcMain.handle('lyrics:ai-check', (e, track, synced, durationSec) => aiCheckLyrics(track, synced, durationSec));
+    ipcMain.handle('support:pay-start', (e, amount, wantPremium) => startPaymentFlow(amount, wantPremium));
+  ipcMain.handle('support:pay-cancel', () => { stopPaymentServer(); return true; });
+ipcMain.handle('lyrics:ai-check', (e, track, synced, durationSec) => aiCheckLyrics(track, synced, durationSec));
   ipcMain.handle('lyrics:report', (e, track, kind, comment, synced, durationSec) => {
     const ai = aiCheckLyrics(track, synced, durationSec);
     store.moderation = Array.isArray(store.moderation) ? store.moderation : [];
@@ -1478,22 +1510,11 @@ app.on('web-contents-created', (event, contents) => {
 });
 
 app.setAppUserModelId('app.bliss.player');
-try {
-  if (process.defaultApp) app.setAsDefaultProtocolClient('blissapp', process.execPath, [path.resolve(process.argv[1])]);
-  else app.setAsDefaultProtocolClient('blissapp');
-} catch {}
-app.on('second-instance', (event, argv) => {
-  const arg = (argv || []).find(a => typeof a === 'string' && a.startsWith('blissapp://'));
-  if (arg) handleActivationUrl(arg);
-});
-app.on('open-url', (event, url) => { event.preventDefault(); handleActivationUrl(url); });
 app.whenReady().then(() => {
   setupProtocol();
   setupYoutubeWebviewSession();
   setupIpc();
   createWindow();
   setupAutoUpdater();
-  const deepArg = process.argv.find(a => typeof a === 'string' && a.startsWith('blissapp://'));
-  if (deepArg) setTimeout(() => handleActivationUrl(deepArg), 1500);
 });
 app.on('window-all-closed', () => app.quit());
