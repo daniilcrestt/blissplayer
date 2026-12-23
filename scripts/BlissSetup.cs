@@ -33,7 +33,38 @@ class BlissSetup {
     }
     static void RemoveApp(string dir) {
         if (!File.Exists(Path.Combine(dir, ".bliss-install"))) throw new IOException("Unknown application directory");
-        Directory.Delete(dir, true);
+        for (int i = 0; ; i++) {
+            try { Directory.Delete(dir, true); return; }
+            catch (Exception e) {
+                if (i >= 9 || !(e is IOException || e is UnauthorizedAccessException)) throw;
+                System.Threading.Thread.Sleep(500);
+            }
+        }
+    }
+    static bool IsBlissFromTarget(Process p) {
+        try {
+            string path = p.MainModule.FileName;
+            return path != null && path.StartsWith(Target + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+        } catch { return false; }
+    }
+    static Process[] RunningBliss() {
+        return Array.FindAll(Process.GetProcessesByName("Bliss"), IsBlissFromTarget);
+    }
+    static void StopRunningBliss() {
+        // Даём приложению завершиться самому (обновление через quitAndInstall), затем останавливаем силой:
+        // иначе Directory.Move/Delete папки установки падает с «файл занят другим процессом».
+        for (int i = 0; i < 20 && RunningBliss().Length > 0; i++) System.Threading.Thread.Sleep(500);
+        foreach (var p in RunningBliss()) { try { p.Kill(); } catch { } }
+        for (int i = 0; i < 20 && RunningBliss().Length > 0; i++) System.Threading.Thread.Sleep(250);
+    }
+    static void MoveDir(string from, string to) {
+        for (int i = 0; ; i++) {
+            try { Directory.Move(from, to); return; }
+            catch (Exception e) {
+                if (i >= 9 || !(e is IOException || e is UnauthorizedAccessException)) throw;
+                System.Threading.Thread.Sleep(500);
+            }
+        }
     }
     [STAThread]
     static int Main(string[] args) {
@@ -50,7 +81,7 @@ class BlissSetup {
                 return 0;
             }
             if (Array.IndexOf(args,"--remove") < 0) return 1;
-            System.Threading.Thread.Sleep(800);
+            StopRunningBliss();
             RemoveApp(Target);
             foreach (var folder in new[]{Environment.SpecialFolder.Programs, Environment.SpecialFolder.DesktopDirectory}) {
                 var link = Link(folder);
@@ -74,12 +105,13 @@ class BlissSetup {
                         if (ui.ExitCode != 42) return ui.ExitCode;
                     }
                 }
+                StopRunningBliss();
                 if (Directory.Exists(Target)) {
                     if (!File.Exists(Path.Combine(Target,".bliss-install"))) throw new IOException("Папка установки занята.");
-                    Directory.Move(Target, backup);
+                    MoveDir(Target, backup);
                 }
                 try {
-                    Directory.Move(stage,Target);
+                    MoveDir(stage,Target);
                     Register();
                     Process.Start(new ProcessStartInfo(Path.Combine(Target,"Bliss.exe")) { WorkingDirectory = Target });
                 } catch {
