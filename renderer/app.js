@@ -2395,8 +2395,11 @@ function accountsHtml() {
         ${svc !== 'discord' ? `<button class="btn btn-ghost sm" data-acct-sync="${svc}">Синхронизировать</button>` : ''}
         <button class="btn btn-ghost sm" data-acct-out="${svc}">${svc === 'discord' ? 'Выйти' : 'Отключить'}</button>
       </div>`;
+    else if (!keys[svc]) {
+      // Ключей сервиса в этой сборке нет (main их не внедрил) — не ведём пользователя в ошибку «Ключи … не внедрены в сборку»
+      right = `<button class="btn btn-ghost sm" disabled title="Ключи ${esc(title)} не внедрены в эту сборку">Недоступно в этой сборке</button>`;
+    }
     else {
-      // Ключи отсутствуют — показываем кнопку входа, при клике пытаемся авторизоваться
       right = `<button class="btn btn-white sm" data-acct-in="${svc}">${svc === 'discord' ? 'Войти через Discord' : 'Подключить'}</button>`;
     }
 

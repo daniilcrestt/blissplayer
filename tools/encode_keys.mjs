@@ -2,9 +2,11 @@
    Запуск (ключи берутся из окружения, наружу не печатаются):
      $env:DISCORD_CLIENT_ID='...'; $env:DISCORD_CLIENT_SECRET='...';
      node tools/encode_keys.mjs
-   Пустые значения кодируются в пустую строку — позже можно перегенерировать. */
+   Незаданные в окружении ключи сохраняют значения, уже лежащие в registry.js,
+   а не затираются пустой строкой. В релизе окружение заполняет CI из GitHub Secrets. */
 import fs from 'fs';
 import path from 'path';
+import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -28,7 +30,9 @@ function enc(plain) {
   return out.toString('base64');
 }
 
-const values = Object.fromEntries(NAMES.map(n => [n, (process.env[n] || '').trim()]));
+let existing = {};
+try { existing = createRequire(import.meta.url)(OUT); } catch { /* первого запуска ещё нет */ }
+const values = Object.fromEntries(NAMES.map(n => [n, (process.env[n] || '').trim() || (existing[n] || '').trim()]));
 const filled = NAMES.filter(n => values[n]);
 if (!filled.length) console.log('внимание: ни один ключ не задан — все слоты будут пустыми');
 

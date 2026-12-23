@@ -48,6 +48,23 @@ jobs:
           } else {
             Write-Host 'BLISS_LOCAL_AI_KEY secret not set - local AI checks use not-needed auth'
           }
+      - name: Inject OAuth keys from secrets (not committed to git)
+        shell: pwsh
+        env:
+          DISCORD_CLIENT_ID: ${{ secrets.DISCORD_CLIENT_ID }}
+          DISCORD_CLIENT_SECRET: ${{ secrets.DISCORD_CLIENT_SECRET }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          SOUNDCLOUD_CLIENT_ID: ${{ secrets.SOUNDCLOUD_CLIENT_ID }}
+          SOUNDCLOUD_CLIENT_SECRET: ${{ secrets.SOUNDCLOUD_CLIENT_SECRET }}
+        run: |
+          node tools/encode_keys.mjs
+          $missing = node -e "const r=require('./src/internal/registry'); const pairs=[['GOOGLE_CLIENT_ID','GOOGLE_CLIENT_SECRET'],['DISCORD_CLIENT_ID','DISCORD_CLIENT_SECRET'],['SOUNDCLOUD_CLIENT_ID','SOUNDCLOUD_CLIENT_SECRET']]; const out=[]; for (const p of pairs) for (const k of p) if (!r[k]) out.push(k); console.log(out.join(','))"
+          if ($missing) { throw "Missing OAuth keys in release build: $missing. Add them in Settings > Secrets > Actions - without them Discord/Google/SoundCloud connect fails with 'keys not embedded'." }
+          Write-Host 'OAuth keys present for Discord, Google and SoundCloud (values not printed)'
+          $optional = node -e "const r=require('./src/internal/registry'); const out=[]; if (!r.GOOGLE_API_KEY) out.push('GOOGLE_API_KEY'); console.log(out.join(', '))"
+          if ($optional) { Write-Host "::warning::Optional keys missing, related features stay disabled in this build: $optional (YouTube still works via OAuth token, GOOGLE_API_KEY only adds quota key)" }
       - name: Build Windows installer
         run: npm run dist
       - name: Publish and verify Windows release
