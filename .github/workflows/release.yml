@@ -4,7 +4,10 @@ name: Release
 # electron-builder публикует GitHub Release с latest.yml и инсталлятором;
 # установленное приложение (electron-updater) само находит обновление и показывает баннер.
 on:
+  workflow_dispatch:
   push:
+    branches:
+      - 'release/v*'
     tags:
       - 'v*'
 
@@ -47,7 +50,30 @@ jobs:
           } else {
             Write-Host 'BLISS_LOCAL_AI_KEY secret not set - local AI checks use not-needed auth'
           }
-      - name: Build & publish release
-        run: npx electron-builder --win --publish always
+      - name: Build Windows installer
+        run: npx electron-builder --win --publish never
+      - name: Publish and verify Windows release
+        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $tag = "v$version"
+          if ($env:GITHUB_REF_TYPE -eq 'branch' -and $env:GITHUB_REF_NAME -ne "release/$tag") { throw 'Use the matching release branch' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne $tag) { throw 'Version mismatch' }
+          $files = @("dist/Bliss Setup $version.exe", "dist/Bliss Setup $version.exe.blockmap", "dist/latest.yml")
+          foreach ($file in $files) {
+            if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing $file" }
+          }
+          gh release view $tag --json tagName
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --verify-tag --title "Bliss $version" --generate-notes @files
+          } else {
+            gh release upload $tag @files --clobber
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'Upload failed' }
+          $assets = gh release view $tag --json assets --jq '.assets[].name'
+          foreach ($file in $files) {
+            $name = (Split-Path $file -Leaf).Replace(' ', '-')
+            if ($name -notin $assets) { throw "Missing release asset $name" }
+          }
