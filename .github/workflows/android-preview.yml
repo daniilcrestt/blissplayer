@@ -1,0 +1,60 @@
+name: Android preview APK
+on:
+  push:
+    branches:
+      - android/preview-v0.1.0
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            bliss-android/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+      - run: npm ci --ignore-scripts --omit=dev
+      - name: Bundle web dependencies and check JS
+        run: |
+          mkdir -p bliss-android/www/node_modules/@fontsource
+          cp -R node_modules/@fontsource/manrope node_modules/@fontsource/unbounded bliss-android/www/node_modules/@fontsource/
+          cp -R node_modules/three bliss-android/www/node_modules/
+          for file in bliss-android/www/*.js; do node --check --input-type=module < "$file"; done
+          test -f bliss-android/www/node_modules/three/build/three.module.js
+          test -f bliss-android/www/node_modules/@fontsource/manrope/400.css
+      - name: Sync Android assets
+        working-directory: bliss-android
+        run: |
+          npm ci
+          npx cap sync android
+      - name: Assemble and test APK
+        working-directory: bliss-android/android
+        run: bash gradlew --no-daemon assembleDebug testDebugUnitTest
+      - name: Verify installable package
+        run: |
+          apk=bliss-android/android/app/build/outputs/apk/debug/app-debug.apk
+          test -s "$apk"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk" | head -n 6
+          cp "$apk" Bliss-Android-0.1.0-preview.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Bliss-Android-preview
+          path: Bliss-Android-0.1.0-preview.apk
+      - name: Publish Android preview
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create android-v0.1.0 Bliss-Android-0.1.0-preview.apk --target "$GITHUB_SHA" --title "Bliss Android 0.1.0 Preview" --notes "Installable debug-signed Android preview. Separate from the Windows release. Device playback and UI still need manual validation." --prerelease --latest=false
+          gh release view android-v0.1.0 --json assets --jq '.assets[].name'
