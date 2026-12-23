@@ -25,7 +25,7 @@ jobs:
       - name: Inject CryptoBot token from secrets (not committed to git)
         shell: pwsh
         env:
-          CRYPTOPAY_TOKEN: ${{ secrets.CRYPTOPAY_TOKEN }}
+          CRYPTOPAY_TOKEN: ${{ secrets.BLISS_CRYPTOBOT_TOKEN }}
         run: |
           if ($env:CRYPTOPAY_TOKEN) {
             $content = Get-Content 'src/main.js' -Raw -Encoding UTF8
