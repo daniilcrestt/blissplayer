@@ -386,13 +386,12 @@ function supportStatus() {
   return { total: s.total || 0, donor: !!s.donor, history: (s.history || []).slice(-10), premium: premiumStatus(), hwid: computeHwid(), accountId: currentAccountId() };
 }
 
-/* Провайдер оплаты (Merchant of Record). Заполняет разработчик перед релизом:
-   ключ и ID продуктов Lemon Squeezy. env BLISS_LS_API_KEY перекрывает apiKey (для тестов). */
+/* Провайдер оплаты — Cryptomus (крипто + карты, регистрация физлица без ФОП).
+   Заполняет разработчик перед релизом: merchantId и apiKey из кабинета Cryptomus.
+   env BLISS_CRYPTOMUS_API_KEY перекрывает apiKey (для тестов). */
 const PAYMENT_PROVIDER = {
-  apiKey: process.env.BLISS_LS_API_KEY || '',
-  storeId: '',
-  productDonate: '',
-  productPremium: ''
+  merchantId: '',
+  apiKey: process.env.BLISS_CRYPTOMUS_API_KEY || ''
 };
 
 function grantSupport(amount, wantPremiumFlag, via) {
@@ -400,7 +399,7 @@ function grantSupport(amount, wantPremiumFlag, via) {
   store.support = store.support || { total: 0, donor: false, history: [] };
   store.support.total = Math.round(((store.support.total || 0) + amt) * 100) / 100;
   store.support.donor = store.support.total >= 5;
-  (store.support.history = store.support.history || []).push({ amount: amt, at: Date.now(), ref: via || 'local', premium: !!wantPremiumFlag });
+  (store.support.history = store.support.history || []).push({ amount: amt, at: Date.now(), ref: via || 'payment', premium: !!wantPremiumFlag });
   store.support.history = store.support.history.slice(-50);
   let premiumGranted = false;
   if (wantPremiumFlag && amt >= 5) {
@@ -411,51 +410,49 @@ function grantSupport(amount, wantPremiumFlag, via) {
   return premiumGranted;
 }
 
-function paymentConfigured(premium) {
-  return !!(PAYMENT_PROVIDER.apiKey && PAYMENT_PROVIDER.storeId && (premium ? PAYMENT_PROVIDER.productPremium : PAYMENT_PROVIDER.productDonate));
+function paymentConfigured() {
+  return !!(PAYMENT_PROVIDER.merchantId && PAYMENT_PROVIDER.apiKey);
 }
 
-async function createLsCheckout({ code, amountCents, premium, redirectUrl }) {
-  const res = await fetch('https://api.lemonsqueezy.com/v1/checkouts', {
+function cryptoApi(path, body) {
+  const payload = JSON.stringify(body);
+  const sign = crypto.createHash('md5').update(Buffer.from(payload).toString('base64') + PAYMENT_PROVIDER.apiKey).digest('hex');
+  return fetch('https://api.cryptomus.com' + path, {
     method: 'POST',
-    headers: { Authorization: 'Bearer ' + PAYMENT_PROVIDER.apiKey, Accept: 'application/json', 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      data: {
-        type: 'checkouts',
-        attributes: {
-          custom_price: amountCents,
-          product_options: { name: premium ? 'Bliss Premium' : 'Bliss Donation' },
-          checkout_data: { custom: { activation_code: code, premium: premium ? '1' : '0' } },
-          redirect_url: redirectUrl
-        },
-        relationships: {
-          store: { data: { type: 'stores', id: String(PAYMENT_PROVIDER.storeId) } },
-          product: { data: { type: 'products', id: String(premium ? PAYMENT_PROVIDER.productPremium : PAYMENT_PROVIDER.productDonate) } }
-        }
-      }
-    })
+    headers: { merchant: PAYMENT_PROVIDER.merchantId, sign, 'Content-Type': 'application/json' },
+    body: payload
+  });
+}
+
+async function createCryptoInvoice({ code, amountDollars, redirectUrl }) {
+  const res = await cryptoApi('/v1/invoices', {
+    amount: Number(amountDollars).toFixed(2),
+    currency: 'USD',
+    order_id: code,
+    url_return: redirectUrl,
+    lifetime: 3600
   });
   const data = await res.json().catch(() => null);
-  return data?.data?.attributes?.url || null;
+  const result = data?.result || null;
+  if (!res.ok || !result?.url) return null;
+  return { url: result.url, uuid: result.uuid || '' };
 }
 
-async function findLsOrderByCode(code) {
-  const res = await fetch('https://api.lemonsqueezy.com/v1/orders?filter[store_id]=' + encodeURIComponent(PAYMENT_PROVIDER.storeId) + '&sort=-created_at&page[size]=10', {
-    headers: { Authorization: 'Bearer ' + PAYMENT_PROVIDER.apiKey, Accept: 'application/json' }
-  });
+async function findCryptoInvoicePaid(session) {
+  const body = session.cryptoUuid ? { uuid: session.cryptoUuid } : { order_id: session.code };
+  const res = await cryptoApi('/v1/invoice/info', body);
   if (!res.ok) return null;
   const data = await res.json().catch(() => null);
-  for (const o of (data?.data || [])) {
-    const od = o.attributes || {};
-    if (od.status !== 'paid') continue;
-    const custom = o.meta?.custom_data || od.custom_data || {};
-    if (custom.activation_code === code) return { id: o.id, total: (Number(od.total) || 0) / 100 };
+  const r = data?.result || null;
+  if (!r) return null;
+  if (r.status === 'paid' || r.status === 'paid_over') {
+    return { id: r.uuid || session.cryptoUuid || session.code, total: Number(r.amount) || 0 };
   }
   return null;
 }
 
 /* Локальный платёжный сервер: слушает 127.0.0.1 только на время оплаты.
-   Premium выдаётся лишь после подтверждения заказа API провайдера.
+   Premium выдаётся лишь после подтверждения инвойса API провайдера (paid).
    После выдачи, отмены или таймаута сервер сразу выключается. */
 let paymentSession = null;
 
@@ -472,11 +469,11 @@ async function pollPaymentOrder() {
   const session = paymentSession;
   session.polls++;
   let found = null;
-  try { found = await findLsOrderByCode(session.code); } catch {}
+  try { found = await findCryptoInvoicePaid(session); } catch {}
   if (!paymentSession || paymentSession !== session) return;
   if (found) {
     const amt = found.total > 0 ? found.total : session.amount;
-    const granted = grantSupport(amt, session.premium, 'lemonsqueezy-order-' + found.id);
+    const granted = grantSupport(amt, session.premium, 'cryptomus-' + found.id);
     stopPaymentServer();
     if (win && !win.isDestroyed()) win.webContents.send('support:activated', { ok: true, premium: granted });
     return;
@@ -520,7 +517,7 @@ function startPaymentServer(code) {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', () => {
       const port = server.address().port;
-      paymentSession = { server, port, code, amount: 0, premium: false, polls: 0, successHit: false, pollTimer: null, timeoutTimer: null };
+      paymentSession = { server, port, code, amount: 0, premium: false, polls: 0, successHit: false, cryptoUuid: '', pollTimer: null, timeoutTimer: null };
       resolve(port);
     });
   });
@@ -529,30 +526,30 @@ function startPaymentServer(code) {
 async function startPaymentFlow(amount, wantPremium) {
   const amt = Math.round((Number(amount) || 0) * 100) / 100;
   const premium = !!(wantPremium && amt >= 5);
-  if (!paymentConfigured(premium)) {
-    return { ok: false, error: 'Оплата ещё не настроена разработчиком: провайдер не подключён к этой сборке (см. README_PAYMENTS.md)' };
+  if (!paymentConfigured()) {
+    return { ok: false, error: 'Оплата ещё не настроена разработчиком: крипто-провайдер (Cryptomus) не подключён к этой сборке (см. README_PAYMENTS.md)' };
   }
   stopPaymentServer();
   const code = crypto.randomBytes(16).toString('hex');
   const port = await startPaymentServer(code);
   paymentSession.amount = amt;
   paymentSession.premium = premium;
-  const checkoutUrl = await createLsCheckout({
+  const invoice = await createCryptoInvoice({
     code,
-    amountCents: Math.round(amt * 100),
-    premium,
+    amountDollars: amt,
     redirectUrl: 'http://127.0.0.1:' + port + '/success?code=' + code
   }).catch(() => null);
-  if (!checkoutUrl) {
+  if (!invoice?.url) {
     stopPaymentServer();
     return { ok: false, error: 'Провайдер не создал страницу оплаты' };
   }
+  paymentSession.cryptoUuid = invoice.uuid || '';
   paymentSession.pollTimer = setInterval(() => { pollPaymentOrder().catch(() => {}); }, 2500);
   paymentSession.timeoutTimer = setTimeout(() => {
     stopPaymentServer();
     if (win && !win.isDestroyed()) win.webContents.send('support:activated', { ok: false, error: 'Время ожидания оплаты истекло (10 минут)' });
   }, 10 * 60 * 1000);
-  return { ok: true, url: checkoutUrl };
+  return { ok: true, url: invoice.url };
 }
 
 /* ИИ-проверка лирики/таймингов (эвристика v1; шов для настоящей ИИ-модели — та же сигнатура) */
