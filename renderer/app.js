@@ -1619,11 +1619,16 @@ function openLyricEditorModal() {
     seek.value = String(Math.min(Number(seek.max), Math.round(now * 10)));
     playBtn.textContent = isPaused() ? '▶' : 'Ⅱ';
   };
-  const playerTimer = setInterval(refreshPlayer, 150);
+  let playerFrame = 0;
+  const animatePlayerTime = () => {
+    refreshPlayer();
+    playerFrame = requestAnimationFrame(animatePlayerTime);
+  };
+  playerFrame = requestAnimationFrame(animatePlayerTime);
   playBtn.onclick = async () => { await togglePlay(); refreshPlayer(); };
   seek.oninput = () => seekTo(Number(seek.value) / 10);
   refreshPlayer();
-  const closeEditor = () => { clearInterval(playerTimer); closeModal(); };
+  const closeEditor = () => { cancelAnimationFrame(playerFrame); closeModal(); };
   const list = $('.ly-edit-list', m);
   const scrollKey = 'lyricEditorScroll:' + trackId;
   const savedScroll = Number((state.store.settings.lyricEditorScroll || {})[trackId]);
@@ -1670,7 +1675,7 @@ function openLyricEditorModal() {
     toast('Тайминги сохранены');
     // Оставляем редактор открытым, чтобы можно было сразу проверить следующую строку.
     const keepScroll = list.scrollTop;
-    clearInterval(playerTimer);
+    cancelAnimationFrame(playerFrame);
     openLyricEditorModal();
     const reopened = $('.ly-edit-list', $('#modal'));
     if (reopened) reopened.scrollTop = keepScroll;
