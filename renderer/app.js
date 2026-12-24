@@ -1403,6 +1403,7 @@ function openGeniusSearchModal() {
   </div>`;
 
   m.hidden = false;
+  state.lyricAiIssues?.forEach(i => m.querySelector(`.ly-edit-t[data-idx="${i}"]`)?.closest('.ly-edit-row')?.classList.add('ai-flagged'));
   $('#g-lyrics-close', m).onclick = closeModal;
   const inp = $('#g-lyrics-q', m);
   const clr = $('#g-lyrics-clear', m);
@@ -1619,7 +1620,7 @@ function openAiLyricsModal(res, track) {
   $('#ai-fix-timing').onclick = () => {
     const d=state.lyricsData; if (!d?.synced?.length || !state.current) return;
     const arr=d.synced.map(x=>Number(x.t)||0);
-    for (const i of state.lyricAiIssues) if (i>0 && i<arr.length) arr[i]=Math.max(arr[i-1]+0.05,arr[i]);
+    for (const i of state.lyricAiIssues) if (i>=0 && i<arr.length) { const prev=i>0?arr[i-1]:0, next=i+1<arr.length?arr[i+1]:prev+1; arr[i]=+(Math.max(prev+0.05,Math.min(next-0.05,(prev+next)/2))).toFixed(2); }
     state.store.settings.lyricEdits=state.store.settings.lyricEdits||{}; state.store.settings.lyricEdits[state.current.id]=arr;
     saveSettings(); d.synced.forEach((x,i)=>x.t=arr[i]); d.aligned=true; renderLyricsTargets(); toast('Тайминги исправлены. Проверьте и закрепите текст галочкой.');
   };
