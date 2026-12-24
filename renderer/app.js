@@ -1606,7 +1606,10 @@ function openLyricEditorModal() {
     </div>
   </div>`;
   m.hidden = false;
-  const fmt = sec => `${Math.floor(Math.max(0, sec) / 60)}:${String(Math.floor(Math.max(0, sec) % 60)).padStart(2, '0')}`;
+  const fmt = sec => {
+    const ms = Math.round(Math.max(0, Number(sec) || 0) * 1000);
+    return `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}.${String(ms % 1000).padStart(3, '0')}`;
+  };
   const playBtn = $('#ly-edit-play', m), seek = $('#ly-edit-seek', m);
   const refreshPlayer = () => {
     const now = curTime(), duration = curDuration() || 0;
