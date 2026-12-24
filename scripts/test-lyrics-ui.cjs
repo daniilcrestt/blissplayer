@@ -21,11 +21,21 @@ app.whenReady().then(async()=>{
     let admin=false;
     const isAdmin=()=>admin;
     ${section('function lyricKey()', 'function fitAutoSyncedDuration')}
+    ${section('const accents=', 'let wasInstalled')}
     ${section('function getOffsetSec()', '/* ------------------------------------------------- pulse')}
     document.querySelector('main').innerHTML=lyricsHeaderMarkup(state.lyricsData);
     admin=true;
     document.querySelector('aside').innerHTML=lyricsHeaderMarkup(state.lyricsData);
     if(!document.querySelector('main [data-action=lyrics-report]') || !document.querySelector('aside [data-action=lyrics-pin]')) throw Error('roles');
+    refreshLyricActions();
+    if($$('[data-action=lyrics-pin]').length!==2) throw Error('role refresh');
+    for(const accent of Object.keys(accents)) {
+      state.store.settings.accent=accent;
+      for(const theme of ['light','dark']) {
+        applyTheme(theme);
+        if(document.documentElement.style.getPropertyValue('--accent')!==accents[accent][theme==='light'?2:1]) throw Error('accent');
+      }
+    }
     document.addEventListener('click',e=>{
       const a=e.target.dataset.action;
       if(false){}

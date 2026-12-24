@@ -12,3 +12,4 @@ assert.equal(role({ discord, google }), 'admin');
 assert.equal(role({ discord, google, support }), 'admin');
 assert.equal(roleFor({ discord, google }, ['123456789012345679']), 'user');
 assert.equal(role({ discord, google: { user: google.user } }), 'user');
+assert.equal(role({ discord, google: { user: google.user, refresh:'test' } }), 'admin');

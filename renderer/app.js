@@ -61,6 +61,8 @@ async function reloadStore() {
     // The open equalizer edits this same object during asynchronous library refreshes.
     if (winEq && fresh.settings && state.store.settings?.eq) fresh.settings.eq = state.store.settings.eq;
     Object.assign(state.store, fresh);
+    applyTheme(state.store.settings?.theme);
+    refreshLyricActions();
     applyPerformanceMode();
     applyRate(state.store.settings?.playbackRate || 1, false);
   } catch {}
@@ -1254,6 +1256,10 @@ function confirmLyrics() {
     } catch(e) { toast(ipcErr(e),4500); }
   });
 }
+function refreshLyricActions() {
+  if (!state.lyricsData) return;
+  for(const header of $$('.ly-head')) header.outerHTML=lyricsHeaderMarkup(state.lyricsData);
+}
 function lyricsHeaderMarkup(d) {
   const label = [d.canonicalArtist, d.canonicalTitle].filter(Boolean).join(' — ');
   const curOffset = getOffsetSec().toFixed(1);
@@ -1264,7 +1270,7 @@ function lyricsHeaderMarkup(d) {
     </div>
     <div class="ly-head-acts">
       <button class="icon-btn sm" data-action="lyrics-ai" title="Проверить текст и тайминги (ИИ)">${icon('sparkle')}</button>
-      ${isAdmin() && !state.current?.path && d.synced?.length
+      ${isAdmin()
         ? '<button class="icon-btn sm" data-action="lyrics-pin" title="Подтвердить и закрепить текст для всех">'+icon('check')+'</button>'
         : '<button class="icon-btn sm" data-action="lyrics-report" title="Пожаловаться на текст или тайминг">'+icon('flag')+'</button>'}
       <button class="icon-btn sm" data-action="lyrics-search" title="Уточнить песню на Genius">${icon('search')}</button>
@@ -3207,6 +3213,11 @@ function renderSettings(root) {
         </div>
       </div>
     </div>
+    <div class="set-group"><div class="set-row accent-row"><b>Акцентный цвет</b>
+      <div class="accent-options" role="group" aria-label="Акцентный цвет">
+        ${Object.entries(accents).map(([key,[name,dark,light]])=>`<button data-accent-choice="${key}" title="${name}" aria-label="${name}" style="--dark:${dark};--light:${light}"></button>`).join('')}
+      </div>
+    </div></div>
     <div class="h2">Источники</div>
     <div class="set-group">
       <div class="set-row">
@@ -3314,6 +3325,12 @@ function renderSettings(root) {
   bindAccounts();
 
   applyTheme(s.theme);
+  $$('[data-accent-choice]').forEach(btn=>btn.onclick=()=>{
+    s.accent=btn.dataset.accentChoice;
+    state.store.settings.accent=s.accent;
+    applyTheme(s.theme);
+    saveSettings();
+  });
   $$('[data-theme-choice]').forEach(btn => btn.addEventListener('click', () => {
     s.theme = btn.dataset.themeChoice;
     applyTheme(s.theme);
@@ -4818,8 +4835,11 @@ function wireEvents() {
           if(state.current===track && state.lyricsData===d) openAiLyricsModal(res, track);
         }).catch(e => toast(ipcErr(e), 3500)).finally(()=>{act.disabled=false;});
       }
-      else if (a === 'lyrics-pin') confirmLyrics();
-      else if (a === 'lyrics-report') openReportModal();
+      else if (a === 'lyrics-pin' || a === 'lyrics-report') {
+        if (!isAdmin()) openReportModal();
+        else if(state.current?.path || !state.lyricsData?.synced?.length) toast('Для закрепления нужен текст с таймингами YouTube или SoundCloud');
+        else confirmLyrics();
+      }
       else if (a === 'acct-settings') go('settings');
       else if (a === 'login-discord') loginFromUi();
       else if (a === 'switch-profile') {
@@ -4907,8 +4927,18 @@ function wireEvents() {
 }
 
 /* ------------------------------------------------------------------ boot */
+const accents={
+  mono:['Монохром','#ffffff','#000000'], violet:['Фиолетовый','#c1a4ff','#6836bd'],
+  blue:['Синий','#82c4ff','#105fba'],mint:['Мята','#62e4bc','#007458'],
+  amber:['Янтарный','#ffca68','#974900'],rose:['Розовый','#ff9cc9','#ae2264']
+};
 function applyTheme(value) {
   const theme = value === 'light' ? 'light' : 'dark';
+  const root=document.documentElement;
+  const key=Object.hasOwn(accents,state.store.settings?.accent)?state.store.settings.accent:'mono';
+  root.toggleAttribute('data-colored',key!=='mono');
+  root.style.setProperty('--accent',accents[key][theme==='light'?2:1]);
+  $$('[data-accent-choice]').forEach(btn=>btn.setAttribute('aria-pressed',String(btn.dataset.accentChoice===key)));
   document.documentElement.dataset.theme = theme;
   $$('[data-theme-choice]').forEach(button => {
     const active = button.dataset.themeChoice === theme;
