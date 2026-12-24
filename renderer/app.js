@@ -1583,6 +1583,7 @@ function openLyricEditorModal() {
       <span style="width:24px;color:var(--dimmer);">${i + 1}</span>
       <div style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text);">${esc(l.text || '')}</div>
       <input type="text" class="ly-edit-t" data-idx="${i}" value="${Number(curT || 0).toFixed(3)}" style="width:88px;padding:4px 6px;background:var(--surface-2);border:1px solid var(--line);border-radius:6px;color:var(--text);font-size:12px;">
+      <button class="icon-btn sm ly-copy-time" data-time="${Number(curT || 0).toFixed(3)}" title="Скопировать время">⧉</button>
       <span class="ly-edit-sec" style="color:var(--dimmer);font-size:11px;">с</span>
     </div>`;
   }).join('');
@@ -1635,6 +1636,14 @@ function openLyricEditorModal() {
     seekTo(Number(row.dataset.seek));
     $$('.ly-edit-row', list).forEach(item => item.classList.remove('active'));
     row.classList.add('active');
+  }));
+  $$('.ly-copy-time', list).forEach(button => button.addEventListener('click', async e => {
+    e.stopPropagation();
+    const seconds = Number(button.dataset.time) || 0;
+    const ms = Math.round(seconds * 1000);
+    const value = `${String(Math.floor(ms / 60000)).padStart(2, '0')}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}.${String(ms % 1000).padStart(3, '0')}`;
+    try { await navigator.clipboard.writeText(value); toast(`Скопировано: ${value}`, 1800); }
+    catch { toast('Не удалось скопировать время'); }
   }));
   $('#ly-edit-close').onclick = closeEditor;
   $('#ly-edit-cancel').onclick = closeEditor;
