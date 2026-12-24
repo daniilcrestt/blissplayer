@@ -309,7 +309,20 @@ function modeGalaxy() {
 
 // Полотно в логических пикселях, детализация не зависит от масштаба Windows.
 function modeLandscape(relief) {
+  // Предрасчитанное звёздное поле «Рельефа» (раньше считалось заново каждый кадр).
+  const STARS = 219;
+  const starX = new Float32Array(STARS), starY = new Float32Array(STARS), starP = new Float32Array(STARS);
+  let seed = 1234567;
+  const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+  for (let i = 0; i < STARS; i++) { starX[i] = rnd() - .5; starY[i] = rnd() - .5; starP[i] = rnd() * 6.2832; }
+  const alphaCache = [];
+  const alphaStr = a => { const k = Math.max(0, Math.min(20, Math.round(a * 20))); return alphaCache[k] || (alphaCache[k] = 'rgba(237,232,255,' + (k / 20) + ')'); };
+  let glowCache = null, glowW = 0, lightCache = null, lightW = 0, lightH = 0;
+  // Адаптивное качество: если кадр стабильно длиннее бюджета, сетка грубеет (и восстанавливается, когда полегчает).
+  const QS = [1, .72, .52, .38];
+  let q = 1, emaMs = 0, cool = 0;
   return { draw(g, width, height, dpr, A) {
+    const tStart = performance.now();
     clear(g,width,height);
     g.save();
     g.translate(width/2,height/2);
@@ -318,42 +331,63 @@ function modeLandscape(relief) {
     const w=width/dpr,h=height/dpr,r=Math.min(w,h)*.45;
     const t=A.t,p=Math.min(1,.32+A.level*.8+A.mid*.3),beat=A.beat*.6+A.bass*.4;
     if(relief){
-      const glow=g.createRadialGradient(0,0,0,0,0,w*.52);
-      glow.addColorStop(0,'#393d52');glow.addColorStop(1,'#030303');
-      g.fillStyle=glow;g.fillRect(-w/2,-h/2,w,h);
-      for(let i=1;i<220;i++){
-        g.fillStyle='rgba(255,255,255,'+(.36+.28*sin(i*13+t))+')';
-        g.fillRect(w*.5*sin(i*721),h*.5*cos(i*39),1,1);
+      if (!glowCache || glowW !== w) {
+        glowCache = g.createRadialGradient(0,0,0,0,0,w*.52);
+        glowCache.addColorStop(0,'#393d52');glowCache.addColorStop(1,'#030303');
+        glowW = w;
       }
-      const light=g.createLinearGradient(0,-h*.43,0,h*.46);
-      light.addColorStop(0,'white');light.addColorStop(.45,'#cddaff');light.addColorStop(1,'#151521');
-      g.fillStyle='#040408';g.strokeStyle=light;
-      for(let i=0;i<79;i++){
-        const z=(i+(t*9)%1)/78,v=z*9-t*.8;
+      g.fillStyle=glowCache;g.fillRect(-w/2,-h/2,w,h);
+      const sPaths=[new Path2D(),new Path2D(),new Path2D(),new Path2D()];
+      for(let i=0;i<STARS;i++){
+        const b=Math.max(0,Math.min(3,((.36+.28*sin(starP[i]+t)-.08)/.56*3)|0));
+        sPaths[b].rect(starX[i]*w,starY[i]*h,1,1);
+      }
+      const sAlphas=[.18,.32,.46,.64];
+      for(let b=0;b<4;b++){ g.fillStyle='rgba(255,255,255,'+sAlphas[b]+')'; g.fill(sPaths[b]); }
+      if (!lightCache || lightW !== w || lightH !== h) {
+        lightCache = g.createLinearGradient(0,-h*.43,0,h*.46);
+        lightCache.addColorStop(0,'white');lightCache.addColorStop(.45,'#cddaff');lightCache.addColorStop(1,'#151521');
+        lightW = w; lightH = h;
+      }
+      g.fillStyle='#040408';g.strokeStyle=lightCache;
+      const ROWS=Math.max(28,Math.round(79*q)), COLS=Math.max(70,Math.round(240*q));
+      const colS=new Float32Array(COLS+1);
+      for(let j=0;j<=COLS;j++) colS[j]=A.S[Math.floor(j*95/COLS)];
+      for(let i=0;i<ROWS;i++){
+        const z=(i+(t*9)%1)/(ROWS-1),v=z*9-t*.8;
+        const rowPow=Math.pow(Math.sin(PI*Math.min(z,1)),.65);
         g.beginPath();
-        for(let j=0;j<=240;j++){
-          const x=j/120-1,u=x*5/(.65+z)+.45*sin(t*.3);
+        for(let j=0;j<=COLS;j++){
+          const x=j/(COLS/2)-1,u=x*5/(.65+z)+.45*sin(t*.3);
           const ridge=1-Math.abs(sin(u+.57*sin(1.9*u+v)+.3*cos(v*2)));
           const detail=.1*cos(8*u+v)+.04*sin(19*u-3*v)+.018*cos(47*u+v);
           const a=(.26+.74*ridge+detail)*(.65+.35*cos(u*.7-v*.5));
-          const height=a*(.44+p*.35+beat*.09+A.S[Math.floor(j*95/240)]*.13)*Math.sin(PI*Math.min(z,1))**.65;
+          const height=a*(.44+p*.35+beat*.09+colS[j]*.13)*rowPow;
           g.lineTo(x*w*.51,h*(z*z*.88-.05)-r*height*1.68);
         }
         g.lineTo(w*.51,h);g.lineTo(-w*.51,h);g.fill();
         g.globalAlpha=Math.min(1,z*6);g.lineWidth=.65+z*.6;g.stroke();g.globalAlpha=1;
       }
     }else{
-      for(let i=0;i<82;i++){
-        const z=i/81;g.beginPath();
-        for(let j=0;j<=220;j++){
-          const x=j/110-1,v=x*5+t-z*4;
+      const ROWS=Math.max(28,Math.round(82*q)), COLS=Math.max(70,Math.round(220*q));
+      for(let i=0;i<ROWS;i++){
+        const z=i/(ROWS-1);g.beginPath();
+        for(let j=0;j<=COLS;j++){
+          const x=j/(COLS/2)-1,v=x*5+t-z*4;
           const y=(z-.5)*1.11+(.22+p*.32+beat*.09+A.S[i]*.12)*sin(v+sin(2*x+t*.38))*cos(x*2+z*3-t*.4)+.08*sin(3*v+t);
           g.lineTo(x*w*.51,y*r);
         }
-        g.strokeStyle='rgba(237,232,255,'+(.18+.8*Math.pow(cos(7*z-t),4))+')';g.lineWidth=.8+z;g.stroke();
+        g.strokeStyle=alphaStr(.18+.8*Math.pow(cos(7*z-t),4));g.lineWidth=.8+z;g.stroke();
       }
     }
     g.restore();
+    const dur = performance.now() - tStart;
+    emaMs = emaMs ? emaMs * .92 + dur * .08 : dur;
+    if (--cool <= 0) {
+      const qi = QS.indexOf(q);
+      if (emaMs > 26 && qi < QS.length - 1) { q = QS[qi + 1]; emaMs = 0; cool = 45; }
+      else if (emaMs < 11 && qi > 0) { q = QS[qi - 1]; emaMs = 0; cool = 90; }
+    }
   }};
 }
 
