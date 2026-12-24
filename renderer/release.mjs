@@ -33,7 +33,9 @@ export function showRelease(version, installed) {
     dialog.className = 'release-news';
     dialog.innerHTML = '<small>ОБНОВЛЕНИЕ УСТАНОВЛЕНО</small><h2></h2><p></p><button autofocus>Понятно</button>';
     dialog.querySelector('h2').textContent = 'Что нового в Bliss ' + version;
-    dialog.querySelector('p').textContent = version === '1.2.12'
+    dialog.querySelector('p').textContent = version === '1.2.17'
+      ? '• В светлой теме «Пульса» спетые слова теперь выделяются чёрным.\n• Установщик Windows освобождает папку плеера перед обновлением и защищает от одновременного запуска двух обновлений.'
+      : version === '1.2.12'
       ? '• Светлая и тёмная темы в настройках оформления.\n• В «Пульсе» теперь пять визуалов. «Рельеф» заменил «Тор», добавлен «Каскад».\n• После обновления Bliss показывает список изменений.'
       : localStorage.getItem('bliss.notes.' + version) || (!previous
         ? 'После обновления Bliss теперь показывает установленную версию и список изменений. Это окно появится один раз для каждой новой версии.'

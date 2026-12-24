@@ -581,13 +581,13 @@ body.playing .np-cover { transform: scale(1.02); }
 .ply { position: relative; height: var(--ply-slot); flex: none; display: flex; align-items: center; justify-content: center; font-family: var(--display); font-size: clamp(19px, 2.8vw, 27px); font-weight: 650; color: rgb(var(--tone-255) / 0.62); text-shadow: 0 1px 2px rgb(var(--tone-0) / 0.45); max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; line-height: 1.15; transition: transform var(--ply-dur, .7s) var(--ply-ease, cubic-bezier(.83, 0, .17, 1)), color var(--ply-dur, .7s) var(--ply-ease, cubic-bezier(.83, 0, .17, 1)), opacity var(--ply-dur, .7s) var(--ply-ease, cubic-bezier(.83, 0, .17, 1)); }
 .ply.slot-prev { color: rgb(var(--tone-255) / 0.42); opacity: .9; }
 /* Текущая строка (стиль Spotify): крупнее за счёт transform-scale (композитор, без layout),
-   спетая часть залита белым через clip-path (.ply-now-fill). */
+   спетая часть выделена цветом текста темы через clip-path (.ply-fill). */
 .ply.slot-now { transform: scale(1.28); font-weight: 800; opacity: 1; }
 .ply.slot-next { color: rgb(var(--tone-255) / 0.62); opacity: .9; }
 /* Дальняя строка за краем wrap: входит в кадр, растворяясь из прозрачности. */
 .ply.slot-far { color: rgb(var(--tone-255) / 0.42); opacity: 0; }
 .ply-base { position: relative; }
-.ply-fill { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #fff; clip-path: inset(0 100% 0 0); pointer-events: none; }
+.ply-fill { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: rgb(var(--tone-255)); clip-path: inset(0 100% 0 0); pointer-events: none; }
 .ply-ellipsis { position: absolute; left: 0; right: 0; top: var(--ply-slot); height: var(--ply-slot); display: flex; align-items: center; justify-content: center; font-family: var(--display); font-size: clamp(20px, 3vw, 30px); font-weight: 700; color: rgb(var(--tone-255) / 0.5); text-shadow: 0 1px 2px rgb(var(--tone-0) / 0.45); opacity: 0; pointer-events: none; transition: opacity .3s var(--ease); }
 .ply-ellipsis.show { opacity: 1; animation: ellipsisPulse 1.6s ease-in-out infinite; }
 @keyframes ellipsisPulse { 0%, 100% { color: rgb(var(--tone-255) / 0.35); opacity: .5; } 50% { color: rgb(var(--tone-255)); opacity: 1; } }

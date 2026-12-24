@@ -56,6 +56,8 @@ class BlissSetup {
         for (int i = 0; i < 20 && RunningBliss().Length > 0; i++) System.Threading.Thread.Sleep(500);
         foreach (var p in RunningBliss()) { try { p.Kill(); } catch { } }
         for (int i = 0; i < 40 && RunningBliss().Length > 0; i++) System.Threading.Thread.Sleep(250);
+        if (RunningBliss().Length != 0)
+            throw new IOException("Bliss ещё работает. Закройте плеер и повторите установку.");
     }
     static void MoveDir(string from, string to) {
         for (int i = 0; ; i++) {
@@ -109,6 +111,11 @@ class BlissSetup {
             }
             Registry.CurrentUser.DeleteSubKeyTree(Key,false);
 #else
+            // Release the inherited app directory before swapping the installation.
+            Directory.CreateDirectory(Root);
+            Directory.SetCurrentDirectory(Root);
+            using (var updateLock = new FileStream(Path.Combine(Root, ".update.lock"),
+                FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose)) {
             bool update = Array.IndexOf(args, "--updated") >= 0;
             string stage = Path.Combine(Root, Guid.NewGuid().ToString());
             string backup = stage + ".old";
@@ -139,13 +146,14 @@ class BlissSetup {
                     Register();
                     Process.Start(new ProcessStartInfo(Path.Combine(Target,"Bliss.exe")) { WorkingDirectory = Target });
                 } catch {
-                    if (Directory.Exists(Target)) Directory.Move(Target,stage);
-                    if (Directory.Exists(backup)) Directory.Move(backup,Target);
+                    if (Directory.Exists(Target) && !Directory.Exists(stage)) MoveDir(Target,stage);
+                    if (Directory.Exists(backup)) MoveDir(backup,Target);
                     throw;
                 }
                 if (Directory.Exists(backup)) { try { RemoveApp(backup); } catch { } } // установка уже успешна — чистка бэкапа не должна пугать ошибкой
             } finally {
                 if (Directory.Exists(stage)) Directory.Delete(stage,true);
+            }
             }
 #endif
             return 0;
