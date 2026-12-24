@@ -36,7 +36,7 @@ class BlissSetup {
         for (int i = 0; ; i++) {
             try { Directory.Delete(dir, true); return; }
             catch (Exception e) {
-                if (i >= 23 || !(e is IOException || e is UnauthorizedAccessException)) throw;
+                if (i >= 59 || !(e is IOException || e is UnauthorizedAccessException)) throw;
                 System.Threading.Thread.Sleep(500);
             }
         }
@@ -61,8 +61,27 @@ class BlissSetup {
         for (int i = 0; ; i++) {
             try { Directory.Move(from, to); return; }
             catch (Exception e) {
-                if (i >= 23 || !(e is IOException || e is UnauthorizedAccessException)) throw;
+                if (i >= 59 || !(e is IOException || e is UnauthorizedAccessException)) throw;
                 System.Threading.Thread.Sleep(500);
+            }
+        }
+    }
+    static void ExtractWithRetry(ZipArchive zip, string dest) {
+        // Антивирус/индексатор может держать только что записанные файлы — повторяем каждый файл отдельно,
+        // а не падаем всей распаковкой (ExtractToDirectory сдаётся на первом же локе).
+        foreach (var entry in zip.Entries) {
+            var path = Path.Combine(dest, entry.FullName);
+            if (entry.FullName.EndsWith("/") || string.IsNullOrEmpty(entry.Name)) { Directory.CreateDirectory(path); continue; }
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            for (int i = 0; ; i++) {
+                try {
+                    using (var input = entry.Open())
+                    using (var output = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None)) input.CopyTo(output);
+                    break;
+                } catch (Exception e) {
+                    if (i >= 59 || !(e is IOException || e is UnauthorizedAccessException)) throw;
+                    System.Threading.Thread.Sleep(500);
+                }
             }
         }
     }
@@ -101,7 +120,7 @@ class BlissSetup {
             Directory.CreateDirectory(stage);
             try {
                 using (var data = Assembly.GetExecutingAssembly().GetManifestResourceStream("Bliss.zip"))
-                using (var zip = new ZipArchive(data, ZipArchiveMode.Read)) zip.ExtractToDirectory(stage);
+                using (var zip = new ZipArchive(data, ZipArchiveMode.Read)) ExtractWithRetry(zip, stage);
                 File.WriteAllText(Path.Combine(stage,".bliss-install"), "Bliss");
                 if (!update) {
                     var start = new ProcessStartInfo(Path.Combine(stage,"Bliss.exe"), "--bliss-setup") { WorkingDirectory = stage, UseShellExecute = false };
