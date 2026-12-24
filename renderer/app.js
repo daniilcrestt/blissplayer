@@ -2097,7 +2097,9 @@ function updatePlyFill(idx) {
   if (!fill || !d || !d.synced || idx < 0 || idx >= d.synced.length) return;
   const start = Number(d.synced[idx]?.t) || 0;
   const end = idx + 1 < d.synced.length ? Number(d.synced[idx + 1]?.t) : start + 4;
-  const t = curTime() + 0.15 + getOffsetSec();
+  // Синхронизация начинается с фактического первого слова строки. Ранний
+  // запас в 150 мс показывал следующую строку до начала вокала.
+  const t = curTime() + getOffsetSec();
   const pr = end > start ? Math.max(0, Math.min(1, (t - start) / (end - start))) : 1;
   const clip = `inset(0 ${(1 - pr) * 100}% 0 0)`;
   if (clip !== plyFillLast) { plyFillLast = clip; fill.style.clipPath = clip; }
@@ -2122,7 +2124,8 @@ function syncLyricTime() {
     edits.forEach((tv, i) => { if (d.synced[i]) d.synced[i].t = Number(tv) || 0; });
   }
   const offset = getOffsetSec();
-  const t = curTime() + 0.15 + offset;
+  // Не опережаем аудио: строка переключается ровно на своём тайминге.
+  const t = curTime() + offset;
   if (d.autoSynced && !d.aligned && !edits && !$('#ai-fix')?.disabled) sampleVocalEnergy(d, t);
   let idx = -1;
   for (let i = 0; i < d.synced.length; i++) {
