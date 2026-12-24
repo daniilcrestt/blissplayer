@@ -1,12 +1,12 @@
 {
   "name": "bliss",
   "productName": "Bliss",
-  "version": "1.2.21",
+  "version": "1.3.1",
   "description": "Bliss — музыкальный плеер: YouTube, SoundCloud и твои файлы в одном окне",
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
-    "test": "node --check src/main.js && node --input-type=module --check < renderer/app.js && node scripts/test-payments.cjs && node scripts/test-roles.cjs && node scripts/test-access.cjs && node scripts/test-login.cjs && node scripts/test-services.cjs && node scripts/test-player.cjs && node scripts/test-rooms.cjs",
+    "test": "node --check src/main.js && node --input-type=module --check < renderer/app.js && node scripts/test-payments.cjs && node scripts/test-roles.cjs && node scripts/test-access.cjs && node scripts/test-login.cjs && node scripts/test-services.cjs && node scripts/test-player.cjs && node scripts/test-131.cjs && node scripts/test-rooms.cjs",
     "dist": "electron-builder --win --dir && node scripts/build-windows.cjs",
     "release": "npm run dist && gh release create v%npm_package_version% --verify-tag --generate-notes dist/Bliss-Setup-%npm_package_version%.exe dist/latest.yml"
   },

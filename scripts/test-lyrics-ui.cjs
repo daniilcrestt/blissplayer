@@ -19,6 +19,7 @@ app.whenReady().then(async()=>{
     const state={current:{id:'yt:abcdefghijk'},lyricsData:{synced:[{t:1,text:'Test'}]},store:{settings:{}}};
     const $$=s=>document.querySelectorAll(s), esc=s=>s, icon=()=>'', saveSettings=()=>{},syncLyricTime=()=>{};
     let admin=false;
+    const backdrop=()=>{},artwork=()=>{},accountKey=()=>'guest';
     const isAdmin=()=>admin;
     ${section('function lyricKey()', 'function fitAutoSyncedDuration')}
     ${section('const accents=', 'let wasInstalled')}

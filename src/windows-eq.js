@@ -116,7 +116,24 @@
       }
       if (isPlaying?.()) resume();
     }
-    return {attach,set,resume,recover};
+    const levels=new WeakMap();
+    function level(media,value,seconds=0) {
+      if(!context || !graph) return;
+      let node=levels.get(media);
+      if(!node){
+        const source=sources.get(media);
+        if(!source) return;
+        node=context.createGain();
+        source.disconnect();
+        source.connect(node);
+        node.connect(graph.input);
+        levels.set(media,node);
+      }
+      const t=context.currentTime;
+      node.gain.cancelAndHoldAtTime(t);
+      node.gain.linearRampToValueAtTime(value,t+Math.max(.005,seconds));
+    }
+    return {attach,set,resume,recover,level};
   }
   const api = Object.freeze({normalize, build, create});
   if (typeof module === 'object' && module.exports) module.exports = api;

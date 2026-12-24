@@ -60,6 +60,14 @@ async function test(){
   bindings.BLISS_LOCAL_AI_KEY='fixture';
   global.fetch=async()=>Response.json({choices:[{message:{content:JSON.stringify(result)}}]});
   assert.equal((await call('lyrics',body)).status,200);
+  const cache=new Map();
+  global.caches={default:{match:async k=>cache.get(k)?.clone(),put:async(k,v)=>cache.set(k,v)}};
+  let calls=0;
+  bindings.AI.run=async()=>{calls++;return {response:{lines:['Один','Два']}};};
+  const lines=JSON.stringify({lines:['One','Two']});
+  for(let i=0;i<2;i++)assert.deepEqual(await (await call('translate',lines)).json(),{translations:['Один','Два']});
+  assert.equal(calls,1);
+  assert.equal((await call('translate',JSON.stringify({lines:['One']}))).status,502);
   console.log('Server-only credentials, OAuth exchange and refresh OK');
 }
 test().catch(e=>{console.error(e);process.exitCode=1;});

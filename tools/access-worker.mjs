@@ -29,13 +29,14 @@ export default {
     if (!success) return reply({},429);
     try {
       const size=Number(request.headers.get('Content-Length')||Infinity);
-      if (size>96000) return reply({},413);
+      if (size>1048576) return reply({},413);
       const input=await request.json();
-      if(size>2048 && input.action!=='pinLyrics') return reply({},413);
+      const library=['libraryRead','libraryWrite'].includes(input.action);
+      if(size>(input.action==='pinLyrics'?96000:2048) && input.action!=='libraryWrite') return reply({},413);
       const discord=await identify('https://discord.com/api/users/@me',request.headers.get('X-Discord'));
       const actor=discord.id;
       if (!policy.validId(actor)) return reply({},403);
-      if (input.action!=='self') {
+      if (input.action!=='self' && !library) {
         const yt=await identify('https://www.googleapis.com/youtube/v3/channels?part=id&mine=true&maxResults=1',request.headers.get('X-YouTube'));
         if (!yt.items?.[0]?.id) return reply({},403);
       }
@@ -58,6 +59,21 @@ export class Access {
       return reply(await this.storage.get('lyrics:'+id) || null);
     }
     const {actor,input}=await request.json();
+    if(['libraryRead','libraryWrite'].includes(input.action)){
+      const key='library:'+actor;
+      const result=await this.storage.transaction(async tx=>{
+        if(policy.blocked(await tx.get(actor))) return {status:403};
+        const version=await tx.get(key)||0;
+        if(input.action==='libraryRead') return {version,data:version?await tx.get(key+':data'):null};
+        if(input.version!==version) return {status:409};
+        const d=input.data;
+        if(!d?.settings || !['likes','history','playlists'].every(k=>Array.isArray(d[k]))) return {status:400};
+        await tx.put(key+':data',d);
+        await tx.put(key,version+1);
+        return {version:version+1};
+      });
+      return reply(result,result.status||200);
+    }
     if(input.action==='pinLyrics') {
       try {
         const synced=pins.validate(input.track,input.lines);

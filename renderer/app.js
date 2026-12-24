@@ -2,6 +2,7 @@ import { createTorusScene } from './scene.js';
 import { createCoverRing, createPulse, PULSE_MODES } from './visualizer.js';
 import { rememberRelease, showRelease } from './release.mjs';
 import { createYtEngine } from './yt-engine.js';
+import { controls, bindExtras, artwork, backdrop } from './extras.mjs';
 
 const bliss = window.bliss;
 const $ = (s, root = document) => root.querySelector(s);
@@ -46,6 +47,7 @@ function avaHtml(user, cls = '') {
   return `<span class="pf-ava ${cls} guest">${icon('user')}</span>`;
 }
 const acct = () => state.store.accounts || {};
+const accountKey=()=>acct().discord?.user?.id||'guest';
 const pinnedIds = () => (Array.isArray(state.store.pinned) ? state.store.pinned : []);
 function remotePlaylists() {
   const remote = state.store.remote || {};
@@ -129,7 +131,7 @@ function parseTimeInput(raw) {
 }
 
 /* ------------------------------------------------------------------ state */
-const audio = $('#audio');
+let audio = $('#audio');
 const state = {
   store: {
     installed: false,
@@ -203,7 +205,7 @@ let freqBuf = null, waveBuf = null, smoothLevel = 0;
 
 const winEq = globalThis.BlissWindowsEQ;
 let lastEqWarning = -Infinity;
-const desktopGraph = winEq?.create({
+const makeGraph = () => winEq?.create({
   isPlaying: () => state.backend === 'audio' && !audio.paused,
   onError(error) {
     console.warn('Bliss EQ', error);
@@ -294,6 +296,7 @@ const ytEngine = createYtEngine($('#yt-webview'), {
   }
 });
 
+let desktopGraph=makeGraph(), spareGraph, spareAudio, mix, preparing, tags={};
 function curTime() {
   return state.backend === 'yt' ? ytEngine.currentTime : (audio.currentTime || 0);
 }
@@ -315,6 +318,7 @@ function pausePlayback() {
 }
 
 function seekTo(sec) {
+  stopMix();
   const dur = curDuration();
   if (!state.current || dur <= 0) return;
   const target = Math.max(0, Math.min(dur, Number(sec) || 0));
@@ -496,7 +500,7 @@ function notifyPresence() {
 
 /* ----------------------------------------------------------- persistence */
 function save(key) {
-  bliss.store.set(key, state.store[key]).catch(() => {});
+  bliss.store.set(key, state.store[key],accountKey()).catch(() => {});
 }
 function saveSettings() { save('settings'); }
 
@@ -692,6 +696,9 @@ async function loadAudioSource(src, roomStart) {
 
 async function loadAndPlay(track, roomStart = null) {
   if (!track) return;
+  stopMix();
+  tags={};
+  desktopGraph?.level(audio,1);
   const token = ++state.loadToken;
   // Don't leave the previous track playing behind the new title during a download.
   pausePlayback();
@@ -777,6 +784,83 @@ async function loadAndPlay(track, roomStart = null) {
   }
 }
 
+function levelFor(meta){
+  if(!state.store.settings.djLevel || !Number.isFinite(meta.db)) return 1;
+  return Math.min(4,10**(meta.db/20),meta.peak>0?1/meta.peak:1);
+}
+function readLevel(){
+  const track=state.current, token=state.loadToken;
+  if(!track || !desktopGraph) return;
+  desktopGraph.level(audio,levelFor(tags),.08);
+  if(!state.store.settings.djLevel && !state.store.settings.djTempo) return;
+  bliss.djTags(track).then(info=>{
+    if(token!==state.loadToken || mix) return;
+    tags=info;
+    desktopGraph.level(audio,levelFor(tags),.2);
+  }).catch(()=>{});
+}
+function stopMix(){
+  preparing=null;
+  if(!mix) return;
+  mix=null;
+  spareAudio.pause();
+  spareAudio.removeAttribute('src');
+  spareAudio.load();
+  desktopGraph.level(audio,levelFor(tags),.06);
+}
+function mixAllowed(next){
+  return next && state.queue[state.index+1]===next && state.backend==='audio' &&
+    state.repeat!=='one' && !state.store.room && state.sleep.mode!=='track' &&
+    state.store.settings.djFade>0;
+}
+async function prepareMix(){
+  if(mix){ if(!mixAllowed(mix.next)) stopMix(); return; }
+  const next=state.queue[state.index+1],fade=Number(state.store.settings.djFade);
+  const left=()=> (audio.duration-audio.currentTime)/audio.playbackRate;
+  if(!spareGraph || preparing || audio.paused || !mixAllowed(next) ||
+      !Number.isFinite(left()) || left()>fade || left()<.25 || audio.duration<fade*2) return;
+  const job=preparing={};
+  try{
+    const [hit,meta]=await Promise.all([bliss.cache.lookup(next),bliss.djTags(next).catch(()=>({}))]);
+    if(preparing!==job || !hit?.src || audio.paused || !mixAllowed(next) || left()<.2) return;
+    mix={next,meta,job};
+    spareAudio.src=hit.src;
+    spareAudio.volume=audio.volume;
+    spareGraph.set(state.store.settings.eq);
+    if(!spareGraph.attach(spareAudio)) return stopMix();
+    spareGraph.level(spareAudio,0);
+    const ratio=state.store.settings.djTempo && tags.bpm && meta.bpm ? tags.bpm/meta.bpm : 1;
+    spareAudio.playbackRate=audio.playbackRate*Math.max(.92,Math.min(1.08,ratio));
+    await spareAudio.play();
+    if(mix?.job!==job) return;
+    if(!mixAllowed(next) || spareAudio.duration<fade*2) return stopMix();
+    const seconds=Math.max(.02,left());
+    desktopGraph.level(audio,0,seconds);
+    spareGraph.level(spareAudio,levelFor(meta),seconds);
+  } catch { if(mix?.job===job) stopMix(); }
+  finally { if(preparing===job) preparing=null; }
+}
+function finishMix(){
+  if(!mix || !mixAllowed(mix.next) || spareAudio.paused || spareAudio.readyState<2){
+    stopMix();return false;
+  }
+  const {next,meta}=mix;
+  mix=preparing=null;
+  [audio,spareAudio]=[spareAudio,audio];
+  [desktopGraph,spareGraph]=[spareGraph,desktopGraph];
+  tags=meta;
+  state.current=next;
+  state.index++;
+  state.loadToken++;
+  state.currentTracksMap.set(next.id,next);
+  audio.playbackRate=state.playbackRate||1;
+  ensureAudioGraph();
+  desktopGraph.level(audio,levelFor(tags),.05);
+  updatePlayerChrome();highlightCurrentRows();fetchLyricsFor(next);
+  if(state.panelOpen && state.panelTab!=='lyrics') renderPanel();
+  updateMediaSession(next);notifyPresence();pushHistory(next);captureSessionSoon();prefetchNext();
+  return true;
+}
 function prefetchNext() {
   const next = state.queue[state.index + 1];
   if (!next || next.source === 'local' || isCached(next.id) || state.lastPrefetchId === next.id) return;
@@ -1007,6 +1091,7 @@ function addToQueue(track, playNextPos = false) {
 }
 
 function updatePlayerChrome() {
+  artwork(state.store.settings,state.current?.cover);
   const t = state.current;
   $('#pl-title').textContent = t ? t.title : 'Ничего не играет';
   $('#pl-title').title = t?.title || '';
@@ -1106,6 +1191,7 @@ function bindSlider(el, onChange, onEnd, tipFormatter = null) {
 function setVolume(v) {
   v = Math.max(0, Math.min(1, v));
   audio.volume = v;
+  if(mix) spareAudio.volume=v;
   state.muted = v === 0;
   ytEngine.setVolume(v, state.muted);
   state.store.settings.volume = v;
@@ -1260,6 +1346,21 @@ function refreshLyricActions() {
   if (!state.lyricsData) return;
   for(const header of $$('.ly-head')) header.outerHTML=lyricsHeaderMarkup(state.lyricsData);
 }
+async function toggleTranslation(){
+  const d=state.lyricsData;
+  if(!d?.synced?.length || d.translating) return;
+  if(d.translations){d.showRu=!d.showRu;renderLyricsTargets();return;}
+  const unique=[...new Set(d.synced.map(l=>l.text).filter(s=>s?.trim()))];
+  if(!unique.length) return;
+  d.translating=true;refreshLyricActions();
+  try{
+    const translated=await bliss.translate(unique);
+    d.translations=d.synced.map(l=>translated[unique.indexOf(l.text)]||'');
+    d.showRu=true;
+    if(d===state.lyricsData) renderLyricsTargets();
+  }catch(e){if(d===state.lyricsData) toast(ipcErr(e),4500);}
+  finally{d.translating=false;if(d===state.lyricsData) refreshLyricActions();}
+}
 function lyricsHeaderMarkup(d) {
   const label = [d.canonicalArtist, d.canonicalTitle].filter(Boolean).join(' — ');
   const curOffset = getOffsetSec().toFixed(1);
@@ -1269,6 +1370,7 @@ function lyricsHeaderMarkup(d) {
       ${label ? `<span class="ly-canon">${esc(label)}</span>` : ''}
     </div>
     <div class="ly-head-acts">
+      ${d.synced?.length?'<button class="btn btn-ghost sm" data-action="lyrics-ru" title="Отправить текст в Bliss для перевода на русский">'+(d.translating?'Перевожу…':d.showRu?'Скрыть перевод':'Перевести')+'</button>':''}
       <button class="icon-btn sm" data-action="lyrics-ai" title="Проверить текст и тайминги (ИИ)">${icon('sparkle')}</button>
       ${isAdmin()
         ? '<button class="icon-btn sm" data-action="lyrics-pin" title="Подтвердить и закрепить текст для всех">'+icon('check')+'</button>'
@@ -1332,7 +1434,7 @@ function lyricsMarkup() {
   fitAutoSyncedDuration(d);
   if (d.synced && d.synced.length) {
     return `${lyricsHeaderMarkup(d)}<div class="lyrics">${d.synced.map((l, i) =>
-      l.text ? `<div class="ly ${state.lyricAiIssues?.includes(i) ? 'ai-flagged' : ''}" data-ly="${i}" data-t="${l.t}">${esc(l.text)}</div>` : `<div class="ly blank ${state.lyricAiIssues?.includes(i) ? 'ai-flagged' : ''}" data-ly="${i}" data-t="${l.t}"></div>`
+      l.text ? `<div class="ly ${state.lyricAiIssues?.includes(i) ? 'ai-flagged' : ''}" data-ly="${i}" data-t="${l.t}">${esc(l.text)}${d.showRu?`<small class="translation">${esc(d.translations[i])}</small>`:""}</div>` : `<div class="ly blank ${state.lyricAiIssues?.includes(i) ? 'ai-flagged' : ''}" data-ly="${i}" data-t="${l.t}"></div>`
     ).join('')}</div>`;
   }
   if (d.plain) {
@@ -3183,6 +3285,19 @@ function eqSummary(eq) {
   return 'Включён · ' + (EQ_PRESETS.find(p => p.id === eq.preset)?.name || 'Свои настройки');
 }
 
+async function syncLibrary(mode){
+  const id=accountKey();
+  if(id==='guest' || (mode==='auto'&&!state.store.cloudEnabled)) return;
+  try{
+    const message=await bliss.library.sync(mode,id);
+    if(!message || id!==accountKey()) return;
+    await reloadStore();
+    if(id!==accountKey()) return;
+    if(mode!=='auto'||state.route==='settings'||state.route==='library'||state.route==='playlist') renderView();
+    renderSideLib();
+    if(mode!=='auto'||!state.store.cloudEnabled) toast(message,4000);
+  }catch(e){if(mode!=='auto') toast(ipcErr(e),5000);}
+}
 function renderSettings(root) {
   const s = state.store.settings;
   root.innerHTML = `<div class="view">
@@ -3218,6 +3333,7 @@ function renderSettings(root) {
         ${Object.entries(accents).map(([key,[name,dark,light]])=>`<button data-accent-choice="${key}" title="${name}" aria-label="${name}" style="--dark:${dark};--light:${light}"></button>`).join('')}
       </div>
     </div></div>
+    ${controls(s,accountKey(),state.store.cloudEnabled)}
     <div class="h2">Источники</div>
     <div class="set-group">
       <div class="set-row">
@@ -3325,6 +3441,11 @@ function renderSettings(root) {
   bindAccounts();
 
   applyTheme(s.theme);
+  bindExtras(root,{settings:()=>state.store.settings,account:accountKey,save:saveSettings,sync:syncLibrary,
+    confirm:confirmModal,notify:toast,refresh:k=>{
+      if(k==='coverAccent') artwork(state.store.settings,state.current?.cover,true);
+      else {stopMix();readLevel();}
+    }});
   $$('[data-accent-choice]').forEach(btn=>btn.onclick=()=>{
     s.accent=btn.dataset.accentChoice;
     state.store.settings.accent=s.accent;
@@ -4548,8 +4669,12 @@ function wireEvents() {
     btn.addEventListener('click', () => bliss.win(btn.dataset.win));
   });
 
-  // Audio events
-  audio.addEventListener('play', () => {
+  wireAudio(audio);
+  function wireAudio(deck) {
+  const listen=(name,handler)=>deck.addEventListener(name,event=>{
+    if(deck===audio) handler(event);
+  });
+  listen('play', () => {
     if (desktopGraph && state.backend === 'audio') ensureAudioGraph();
     publishRoomState();
     notifyPresence();
@@ -4558,7 +4683,8 @@ function wireEvents() {
     updateHeroWaveLabel();
     if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
   });
-  audio.addEventListener('pause', () => {
+  listen('pause', () => {
+    if(!deck.ended) stopMix();
     publishRoomState();
     notifyPresence();
     captureSession();
@@ -4567,19 +4693,25 @@ function wireEvents() {
     updateHeroWaveLabel();
     if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
   });
-  audio.addEventListener('waiting', () => { if (state.backend === 'audio') document.body.classList.add('loading'); });
-  audio.addEventListener('playing', () => { if (state.backend === 'audio') { document.body.classList.remove('loading'); highlightCurrentRows(); } });
-  audio.addEventListener('canplay', () => { if (state.backend === 'audio') document.body.classList.remove('loading'); });
-  audio.addEventListener('timeupdate', () => { if (state.backend === 'audio') { updateProgressUI(); syncLyricTime(); } });
-  audio.addEventListener('loadedmetadata', () => { if (state.backend === 'audio') updateProgressUI(); });
-  audio.addEventListener('ended', () => { if (state.backend === 'audio') playNext(true); });
-  audio.addEventListener('error', () => {
-    if (state.backend !== 'audio' || !audio.src) return;
+  listen('waiting', () => { if (state.backend === 'audio') document.body.classList.add('loading'); });
+  listen('playing', () => { if (state.backend === 'audio') { document.body.classList.remove('loading'); highlightCurrentRows(); } });
+  listen('canplay', () => { if (state.backend === 'audio') document.body.classList.remove('loading'); });
+  listen('timeupdate', () => { if (state.backend === 'audio') { updateProgressUI(); syncLyricTime(); prepareMix(); } });
+  listen('loadedmetadata', () => { if (state.backend === 'audio') {readLevel();updateProgressUI();} });
+  listen('ended', () => { if (state.backend === 'audio' && !finishMix()) playNext(true); });
+  listen('error', () => {
+    if (state.backend !== 'audio' || !deck.src) return;
     document.body.classList.remove('loading');
     document.body.classList.remove('playing');
     toast('Ошибка декодирования аудио');
   });
 
+  }
+  if(winEq){
+    spareAudio=new Audio();
+    spareGraph=makeGraph();
+    wireAudio(spareAudio);
+  }
   // Sliders
   bindSlider($('#seek'), v => {
     state.seeking = true;
@@ -4825,6 +4957,7 @@ function wireEvents() {
       else if (a === 'offset-plus') setOffsetSec(0.5);
       else if (a === 'offset-edit') openLyricEditorModal();
       else if (a === 'support-open') openSupportModal();
+      else if (a === 'lyrics-ru') toggleTranslation();
       else if (a === 'lyrics-ai') {
         const d = state.lyricsData;
         if (!d?.synced?.length || !state.current) { toast('Нет синхронизированного текста для проверки'); return; }
@@ -4940,6 +5073,8 @@ function applyTheme(value) {
   root.style.setProperty('--accent',accents[key][theme==='light'?2:1]);
   $$('[data-accent-choice]').forEach(btn=>btn.setAttribute('aria-pressed',String(btn.dataset.accentChoice===key)));
   document.documentElement.dataset.theme = theme;
+  backdrop(state.store.settings,accountKey());
+  artwork(state.store.settings,state.current?.cover,true);
   $$('[data-theme-choice]').forEach(button => {
     const active = button.dataset.themeChoice === theme;
     button.classList.toggle('active', active);
@@ -4985,6 +5120,8 @@ async function init() {
   $('#setup-version').textContent = appVersion;
   if (setup.setupMode) return showSetup();
   wireUpdater();
+  setInterval(()=>syncLibrary('auto'),60000);
+  setTimeout(()=>syncLibrary('auto'),4000);
   bliss.access?.onChange(async () => {
     await reloadStore();
     if (!isAdmin() && $('#ac-id')) closeModal();

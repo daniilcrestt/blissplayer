@@ -413,7 +413,7 @@ async function resolveTrack(track) {
 
 /* ------------------------------------------- support / premium / rooms */
 const FREE_DOWNLOAD_LIMIT = 10;
-const PROTECTED_STORE_KEYS = new Set(['accessRecord','premium', 'support', 'downloads', 'moderation', 'room',
+const PROTECTED_STORE_KEYS = new Set(['cloudState','librarySlots','accessRecord','premium', 'support', 'downloads', 'moderation', 'room',
   'discord', 'google', 'soundcloud', 'profiles', 'role', 'accounts', '__proto__', 'constructor', 'prototype']);
 
 let _hwid = null;
@@ -915,6 +915,7 @@ const admins = require('./admins.json');
 const { roleFor } = require('./roles');
 const accessPolicy = require('./access-policy');
 const access = require('./access-client').createClient(store,accessToken,saveStore,accessChanged);
+const cloud=require('./library-sync').createSync(store,access.request,saveStore);
 const donorStatus = () => access.row().donor ?? !!(store.support?.donor || Number(store.support?.total)>=5);
 function currentRole() {
   if (access.banned()) return 'user';
@@ -951,10 +952,11 @@ async function requireAdmin() {
 }
 
 function publicStore() {
-  const { discord, google, soundcloud, moderation, accessRecord, ...rest } = store;
+  const { discord, google, soundcloud, moderation, accessRecord, cloudState, librarySlots, ...rest } = store;
   return Object.assign(rest, {
     premium: premiumStatus(), premiumPlans: subscription.plans,
     role: currentRole(),
+    cloudEnabled:cloud.enabled(),
     support:{...store.support,donor:donorStatus()},
     accessConfigured:access.configured, accessOwner:admins.includes(discord?.user?.id),
     restriction:access.banned()?{banUntil:access.row().banUntil, reason:access.row().reason}:null,
@@ -1030,6 +1032,8 @@ async function loginService(svc) {
     }
 
     rememberProfile(); // сохранить профиль уходящего аккаунта со свежими токенами
+    if(svc==='discord' && typeof cloud!=='undefined' && cloud.id()!==session.user.id)
+      cloud.select(session.user.id,DEFAULT_STORE);
     store[svc] = session;
     if (svc==='discord') await access.refresh().catch(()=>{});
     if (svc === 'discord') store.account = { seen: true, via: 'discord' }; // вход в приложение
@@ -1063,6 +1067,7 @@ async function accessToken(svc) {
 }
 
 function logoutService(svc) {
+  if(svc==='discord') cloud.select('guest',DEFAULT_STORE);
   const pid = svc === 'discord' ? profileIdOf() : null;
   store[svc] = null;
   if (svc==='discord') accessChanged();
@@ -1120,6 +1125,7 @@ function switchProfile(id, pin) {
   rememberProfile(); // текущий аккаунт уезжает в сохранённые со свежими токенами
   closeRoom(); stopPaymentPolling();
   const b = structuredClone(bundle);
+  cloud.select(b.discord?.user?.id||'guest',DEFAULT_STORE);
   store.discord = b.discord || null;
   store.google = b.google || null;
   store.soundcloud = b.soundcloud || null;
@@ -1129,10 +1135,6 @@ function switchProfile(id, pin) {
   store.accessRecord = b.accessRecord;
   store.remote = b.remote || {};
   store.pinned = b.pinned || [];
-  if ('likes' in b) store.likes = b.likes;
-  if ('playlists' in b) store.playlists = b.playlists;
-  if ('history' in b) store.history = b.history;
-  if ('settings' in b) store.settings = b.settings;
   saveStore();
   if (store.discord) access.refresh().catch(() => {});
   if (win && !win.isDestroyed()) win.webContents.send('access:changed');
@@ -1290,6 +1292,7 @@ function mergeLikes(tracks) {
 }
 
 async function syncGoogle() {
+  const {discord,google}=store;
   const list = [];
   let pageToken = '';
   do {
@@ -1310,6 +1313,7 @@ async function syncGoogle() {
     });
   }
   const likeTracks = await ytPlaylistItems('LL', 120);
+  if(discord!==store.discord || google!==store.google) throw Error('Аккаунт изменился');
   const added = mergeLikes(likeTracks);
   store.remote = store.remote || {};
   store.remote.yt = { playlists, at: Date.now() };
@@ -1345,6 +1349,7 @@ function scTrack(t) {
 }
 
 async function syncSoundCloud() {
+  const {discord,soundcloud}=store;
   const rawList = await scApi('/me/playlists', { limit: 60 });
   const raw = Array.isArray(rawList) ? rawList : (rawList?.collection || []);
   const playlists = [];
@@ -1365,6 +1370,7 @@ async function syncSoundCloud() {
     });
   }
   const likesRaw = await scApi('/me/track_likes', { limit: 200 });
+  if(discord!==store.discord || soundcloud!==store.soundcloud) throw Error('Аккаунт изменился');
   const likeTracks = (Array.isArray(likesRaw) ? likesRaw : likesRaw?.collection || [])
     .map(x => scTrack(x && (x.track || x))).filter(Boolean);
   const added = mergeLikes(likeTracks);
@@ -1382,6 +1388,17 @@ function setupIpc() {
     else if (act === 'close') win.close();
   });
   ipcMain.handle('store:get', () => publicStore());
+  ipcMain.handle('dj:tags',async(_,track)=>{
+    const file=track.source==='local'?store.localFiles.find(t=>t.id===track.id)?.path:cachedFile(track);
+    if(!file) return {};
+    const {common}=await (await import('music-metadata')).parseFile(file,{skipCovers:true});
+    return {bpm:Number(common.bpm)||0,db:common.replayGainTrackGain?.dB,peak:common.replayGainTrackPeak?.ratio};
+  });
+  ipcMain.handle('cloud:sync',(_,mode,id)=>{
+    access.guard();
+    if(id!==cloud.id() || !['upload','download','auto','off'].includes(mode)) throw Error('Проверьте аккаунт');
+    return cloud.sync(mode);
+  });
   ipcMain.handle('access:manage', async (event,input) => {
     if (event.sender!==win?.webContents || event.senderFrame!==win.webContents.mainFrame ||
         !accessPolicy.validId(input?.target) || input.action==='self') throw Error('Проверьте Discord ID');
@@ -1390,7 +1407,8 @@ function setupIpc() {
     const {target,action,minutes,reason}=input;
     return access.request({target,action,minutes,reason});
   });
-  ipcMain.handle('store:set', (e, key, value) => {
+  ipcMain.handle('store:set', (e, key, value,account) => {
+    if(['likes','playlists','history','settings'].includes(key) && account!==cloud.id()) return false;
     if (typeof key !== 'string' || PROTECTED_STORE_KEYS.has(key)) return false;
     store[key] = value; saveStore(); return true;
   });
@@ -1432,6 +1450,7 @@ function setupIpc() {
     const { canceled, filePath } = await dialog.showSaveDialog(win, { title: 'Экспорт библиотеки Bliss', defaultPath: 'bliss-library.json', filters: [{ name: 'Bliss library', extensions: ['json'] }] });
     if (canceled || !filePath) return { ok: false };
     const data = JSON.parse(snapshotStore());
+    delete data.librarySlots;delete data.cloudState;
     data.discord = null; data.google = null; data.soundcloud = null;
     data.profiles = {}; data.premium = { active: false, since: 0, accountId: '', hwid: '' }; delete data.accessRecord; delete data.room;
     const payload = { app: 'Bliss', kind: 'bliss-library', version: app.getVersion(), exportedAt: new Date().toISOString(), store: data };
@@ -1508,6 +1527,15 @@ function setupIpc() {
     return access.request({action:'pinLyrics',track:id,lines:require('./lyric-pin').validate(id,lines)});
   });
   ipcMain.handle('lyrics:search', (e, q) => searchGeniusCandidates(q));
+  ipcMain.handle('lyrics:translate',async(_,lines)=>{
+    access.guard();
+    const res=await fetch(SERVICES_URL+'/translate',{method:'POST',redirect:'error',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({lines}),signal:AbortSignal.timeout(110000)});
+    if(!res.ok) throw Error(res.status===429?'Слишком много запросов. Повторите через минуту':'Перевод недоступен ('+res.status+')');
+    const data=await res.json();
+    if(data.translations?.length!==lines.length) throw Error('Перевод неполный');
+    return data.translations;
+  });
   ipcMain.handle('lyrics:pick', (e, choice, t) => resolveLyricsByGenius(choice, t));
   ipcMain.handle('trending', async (e, force) => {
     // Кэш на 45 минут: повторные запуски и рестарты не гоняют yt-dlp заново

@@ -4,7 +4,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('bliss', {
   win: act => ipcRenderer.send('win', act),
   onWinState: cb => ipcRenderer.on('win:state', (e, s) => cb(s)),
-  store: { get: () => ipcRenderer.invoke('store:get'), set: (k, v) => ipcRenderer.invoke('store:set', k, v) },
+  store: { get: () => ipcRenderer.invoke('store:get'), set: (k, v,id) => ipcRenderer.invoke('store:set', k, v,id) },
   auth: {
     login: svc => ipcRenderer.invoke('auth:login', svc),
     logout: svc => ipcRenderer.invoke('auth:logout', svc),
@@ -23,7 +23,9 @@ contextBridge.exposeInMainWorld('bliss', {
   search: (q, src) => ipcRenderer.invoke('search', q, src),
   related: t => ipcRenderer.invoke('related', t),
   resolve: t => ipcRenderer.invoke('resolve', t),
+  djTags:t=>ipcRenderer.invoke('dj:tags',t),
   lyrics: t => ipcRenderer.invoke('lyrics', t),
+  translate:lines=>ipcRenderer.invoke('lyrics:translate',lines),
   pinLyrics: (id,lines) => ipcRenderer.invoke('lyrics:pin', id,lines),
   lyricsSearch: q => ipcRenderer.invoke('lyrics:search', q),
   lyricsPick: (choice, t) => ipcRenderer.invoke('lyrics:pick', choice, t),
@@ -71,6 +73,7 @@ contextBridge.exposeInMainWorld('bliss', {
   diag: { collect: () => ipcRenderer.invoke('diag:collect') },
   presence: { update: p => ipcRenderer.send('presence:update', p) },
   library: {
+    sync:(mode,id)=>ipcRenderer.invoke('cloud:sync',mode,id),
     export: () => ipcRenderer.invoke('library:export'),
     import: () => ipcRenderer.invoke('library:import')
   },

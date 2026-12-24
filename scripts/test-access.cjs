@@ -57,6 +57,13 @@ async function test() {
     return createClient({discord:{user:{id}}},async svc=>svc==='discord'?id:yt,()=>{},()=>{});
   }
   const root=client(owner),other=client(user);
+  const blank={likes:[],history:[],playlists:[],settings:{}};
+  const read={action:'libraryRead'};
+  assert.equal((await client(user,'unlinked').request(read)).version,0);
+  await root.request({action:'libraryWrite',version:0,data:blank});
+  assert.deepEqual((await root.request(read)).data,blank);
+  assert.equal((await other.request({...read,actor:owner})).version,0);
+  await assert.rejects(root.request({action:'libraryWrite',version:0,data:blank}));
   const pin={action:'pinLyrics',track:'yt:abcdefghijk',lines:[{t:1,text:'Тест'},{t:2,text:'Проверка'}]};
   assert.equal(await other.pinned(pin.track),null);
   await assert.rejects(other.request({...pin,actor:owner}));

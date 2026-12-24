@@ -9,23 +9,27 @@ function createClient(store,accessToken,save,notify) {
   const row=()=>id() && store.accessRecord?.id===id() ? store.accessRecord.row : {};
   const banned=()=>policy.blocked(row());
   const delegated=()=>!!url && checkedId===id() && Date.now()-lastCheck<90000 && row().admin===true && !banned();
-  async function request(input) {
+  async function request(input,signal) {
     if (!url) throw Error('Сервер прав не подключён к сборке');
     const endpoint=new URL(url);
     if (endpoint.protocol!=='https:' || endpoint.pathname!=='/access') throw Error('Неверный адрес сервера');
     const discord=store.discord, google=store.google;
     if (!discord) throw Error('Войдите через Discord');
     const headers={'Content-Type':'application/json','X-Discord':await accessToken('discord')};
-    if (input.action!=='self') headers['X-YouTube']=await accessToken('google');
+    const library=['libraryRead','libraryWrite'].includes(input.action);
+    if (input.action!=='self' && !library) headers['X-YouTube']=await accessToken('google');
     const check=()=>{
       if (discord!==store.discord || google!==store.google) throw Error('Аккаунт изменился');
     };
     check();
     const res=await fetch(endpoint,{method:'POST',headers,body:JSON.stringify(input),
-      redirect:'error',signal:AbortSignal.timeout(12000)});
+      redirect:'error',signal:signal?AbortSignal.any([signal,AbortSignal.timeout(15000)]):AbortSignal.timeout(12000)});
+    if(res.status===413) throw Error('Библиотека превышает 1 МБ');
+    if(res.status===409) throw Error('Библиотека изменена на другом устройстве');
     const result=await res.json();
     check();
     if (!res.ok) throw Error(result.error||'Сервер отклонил запрос');
+    if(library && Number.isSafeInteger(result.version)) return result;
     if(input.action==='pinLyrics' && Number.isSafeInteger(result.revision)) return result;
     if (result.id!==(input.action==='self'?id():input.target) || !result.row)
       throw Error('Несовпадение Discord ID');
