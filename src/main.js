@@ -1527,6 +1527,13 @@ function setupIpc() {
     return access.request({action:'pinLyrics',track:id,lines:require('./lyric-pin').validate(id,lines)});
   });
   ipcMain.handle('lyrics:search', (e, q) => searchGeniusCandidates(q));
+  ipcMain.handle('lyrics:repair',async(_,payload)=>{
+    access.guard();
+    const res=await fetch(SERVICES_URL+'/repair',{method:'POST',redirect:'error',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:AbortSignal.timeout(90000)});
+    if(!res.ok) throw Error(res.status===429?'Лимит ИИ. Повторите через минуту':'Не удалось исправить тайминги ('+res.status+')');
+    return (await res.json()).changes;
+  });
   ipcMain.handle('lyrics:translate',async(_,lines)=>{
     access.guard();
     const res=await fetch(SERVICES_URL+'/translate',{method:'POST',redirect:'error',

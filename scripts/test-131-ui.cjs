@@ -9,7 +9,25 @@ app.whenReady().then(async()=>{
     if(url.pathname==='/renderer/app.js'){
       const src=fs.readFileSync(file,'utf8').replace('const bliss = window.bliss;', 'const empty=async()=>({});const api=new Proxy({}, {get:()=>empty}); const bliss=new Proxy({},{get:()=>api});')
         .replace(/\ninit\(\);\s*$/, '\nwindow.runTest=()=>{wireEvents();state.store.accounts={discord:{user:{id:"111111111111111111"}}};renderSettings($("#view"));showRelease("1.3.1",true);};');
-      return new Response(src,{headers:{'Content-Type':'text/javascript'}});
+      return new Response(src.replace('get:()=>api','get:(o,k)=>k==="repairTiming"?async()=>[{line:2,seconds:4.215}]:api')+`
+        window.testTiming=async()=>{
+          state.current={id:"sc:98",duration:10,title:"Fixture"};
+          state.lyricsData={revision:12,synced:[{t:1,text:"A"},{t:1,text:"B"},{t:7,text:"C"}]};
+          openAiLyricsModal({issues:["между строками 1 и 2"],score:60},state.current);
+          await $('#ai-fix').onclick();
+          const summary=$('.time-change')?.textContent;
+          if(!summary?.includes("0:01.000 → 0:04.215") || state.store.settings.lyricEdits["sc:98@12"][1]!==4.215) throw Error('diff '+summary);
+          $('#diff-edit').click();
+          if($$('.ly-edit-row.ai-flagged').length!==2 || $$('.ly-edit-t')[1].value!=="4.215") throw Error('editor');
+          $('#ly-edit-save').click();
+          openLyricEditorModal();
+          if($$('.ly-edit-row.ai-flagged').length!==2) throw Error('lost highlight');
+          closeModal();
+          openAiLyricsModal({issues:[],score:100},state.current);
+          await $('#ai-fix').onclick();
+          if($('.time-change')||!$('#ai-fix')) throw Error('unchanged result');
+        };
+      `,{headers:{'Content-Type':'text/javascript'}});
     }
     if(file.endsWith('.mjs'))return new Response(fs.readFileSync(file),{headers:{'Content-Type':'text/javascript'}});
     return net.fetch(pathToFileURL(file).href);
@@ -21,6 +39,8 @@ app.whenReady().then(async()=>{
   await w.webContents.executeJavaScript('runTest()');
   const res=await w.webContents.executeJavaScript('(()=>{const news=document.querySelector(".release-news");if(!news || news.getBoundingClientRect().bottom>innerHeight) throw Error("dialog");news.close();document.querySelector("[data-fade=\\"6\\"]").click();document.querySelector("[data-pref=djLevel]").click();return [document.querySelectorAll("[data-cloud]").length,document.querySelector("[data-fade].active").textContent,document.querySelector("[data-pref=djLevel]").classList.contains("on")];})()');
   console.log(res);
+  await w.webContents.executeJavaScript('testTiming()');
+  console.log('Timing changes, persistence, editor and unchanged response OK');
   if(res[0]!==2 || res[1]!=='6 с'||!res[2])throw Error('Settings');
   app.exit(0);
 }).catch(e=>{console.error(e);app.exit(1);});

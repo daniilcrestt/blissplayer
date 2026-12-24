@@ -2,6 +2,7 @@ import { createTorusScene } from './scene.js';
 import { createCoverRing, createPulse, PULSE_MODES } from './visualizer.js';
 import { rememberRelease, showRelease } from './release.mjs';
 import { createYtEngine } from './yt-engine.js';
+import {problemRows,planTiming,stamp} from './timing.mjs';
 import { controls, bindExtras, artwork, backdrop } from './extras.mjs';
 
 const bliss = window.bliss;
@@ -1327,11 +1328,17 @@ function confirmLyrics() {
   const track=state.current, data=state.lyricsData;
   if(!isAdmin() || !track || track.path || !data?.synced?.length) return;
   const lines=adjustedLines(data);
+  const confirmedKey=lyricKey(),confirmedOwner=accountKey();
   confirmModal('Закрепить текст для всех?', [track.artist,track.title].filter(Boolean).join(' — ')+
     '. Текущий текст и тайминги с учётом сдвига заменят общую версию.', 'Закрепить', async()=>{
     if(state.current!==track || state.lyricsData!==data || !isAdmin()) return toast('Трек или аккаунт изменился');
     try {
       const {revision}=await bliss.pinLyrics(track.id,lines);
+      if(accountKey()!==confirmedOwner) return;
+      if(state.store.settings.timingFlags){
+        delete state.store.settings.timingFlags[confirmedKey];
+        saveSettings();
+      }
       const pinned={source:'Закреплено',synced:lines,revision,checkedAt:Date.now()};
       state.lyricsCache.set(track.id,pinned);
       if(state.lyricsData===data && state.current===track) {
@@ -1434,7 +1441,7 @@ function lyricsMarkup() {
   fitAutoSyncedDuration(d);
   if (d.synced && d.synced.length) {
     return `${lyricsHeaderMarkup(d)}<div class="lyrics">${d.synced.map((l, i) =>
-      l.text ? `<div class="ly ${state.lyricAiIssues?.includes(i) ? 'ai-flagged' : ''}" data-ly="${i}" data-t="${l.t}">${esc(l.text)}${d.showRu?`<small class="translation">${esc(d.translations[i])}</small>`:""}</div>` : `<div class="ly blank ${state.lyricAiIssues?.includes(i) ? 'ai-flagged' : ''}" data-ly="${i}" data-t="${l.t}"></div>`
+      l.text ? `<div class="ly" data-ly="${i}" data-t="${l.t}">${esc(l.text)}${d.showRu?`<small class="translation">${esc(d.translations[i])}</small>`:""}</div>` : `<div class="ly blank" data-ly="${i}" data-t="${l.t}"></div>`
     ).join('')}</div>`;
   }
   if (d.plain) {
@@ -1511,7 +1518,6 @@ function openGeniusSearchModal() {
   </div>`;
 
   m.hidden = false;
-  state.lyricAiIssues?.forEach(i => m.querySelector(`.ly-edit-t[data-idx="${i}"]`)?.closest('.ly-edit-row')?.classList.add('ai-flagged'));
   $('#g-lyrics-close', m).onclick = closeModal;
   const inp = $('#g-lyrics-q', m);
   const clr = $('#g-lyrics-clear', m);
@@ -1569,13 +1575,14 @@ function openLyricEditorModal() {
   if (!d || !d.synced?.length) return;
   const trackId = lyricKey();
   const edits = (state.store.settings.lyricEdits || {})[trackId] || [];
+  const flagged=new Set(state.store.settings.timingFlags?.[trackId]||[]);
   const m = $('#modal');
   const rows = d.synced.map((l, i) => {
     const curT = (edits[i] !== undefined) ? edits[i] : l.t;
-    return `<div class="ly-edit-row" style="display:flex;align-items:center;gap:10px;padding:6px 8px;border-bottom:1px solid var(--line);font-size:13px;">
+    return `<div class="ly-edit-row ${flagged.has(i)?'ai-flagged':''}" style="display:flex;align-items:center;gap:10px;padding:6px 8px;border-bottom:1px solid var(--line);font-size:13px;">
       <span style="width:24px;color:var(--dimmer);">${i + 1}</span>
       <div style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text);">${esc(l.text || '')}</div>
-      <input type="text" class="ly-edit-t" data-idx="${i}" value="${Number(curT || 0).toFixed(1)}" style="width:70px;padding:4px 6px;background:var(--surface-2);border:1px solid var(--line);border-radius:6px;color:var(--text);font-size:12px;">
+      <input type="text" class="ly-edit-t" data-idx="${i}" value="${Number(curT || 0).toFixed(3)}" style="width:88px;padding:4px 6px;background:var(--surface-2);border:1px solid var(--line);border-radius:6px;color:var(--text);font-size:12px;">
       <span class="ly-edit-sec" style="color:var(--dimmer);font-size:11px;">с</span>
     </div>`;
   }).join('');
@@ -1595,13 +1602,16 @@ function openLyricEditorModal() {
   $('#ly-edit-close').onclick = closeModal;
   $('#ly-edit-cancel').onclick = closeModal;
   $('#ly-edit-save').onclick = () => {
+    if(d!==state.lyricsData || trackId!==lyricKey()) return closeModal();
     const inputs = $$('.ly-edit-t', m);
     const newEdits = [];
     inputs.forEach(inp => {
       const idx = Number(inp.dataset.idx);
-      const val = parseFloat(inp.value) || 0;
-      newEdits[idx] = +val.toFixed(2);
+      const val = inp.value.trim()?Number(inp.value.replace(',','.')):NaN;
+      newEdits[idx] = +val.toFixed(3);
     });
+    if(newEdits.some((t,i)=>!Number.isFinite(t)||t<0||t<newEdits[i-1])) return toast('Проверьте время и порядок строк');
+    d.aligned=true;
     const offs = state.store.settings.lyricEdits || {};
     offs[trackId] = newEdits;
     state.store.settings.lyricEdits = offs;
@@ -1692,15 +1702,33 @@ function openCheckout(premium) {
   };
 }
 
+function markTiming(indices){
+  const settings=state.store.settings;
+  const flags=settings.timingFlags??={};
+  const key=lyricKey();
+  flags[key]=[...new Set([...(flags[key]||[]),...indices])];
+  saveSettings();
+}
+function openTimingChanges(track,data,changes){
+  const m=$('#modal');
+  m.innerHTML=`<div class="modal-box lyrics-ai-box">
+    <div class="picker-head"><h3>Изменения таймингов</h3><button class="icon-btn sm" id="diff-close" title="Закрыть">${icon('x')}</button></div>
+    <div class="lyrics-ai-scroll">
+      <p class="room-note">${esc(track.title)} · Изменено строк — ${changes.length}. Черновик сохранён на этом устройстве.</p>
+      ${changes.map(c=>`<div class="time-change"><b>№ ${c.i+1} · ${esc(c.text||'Пауза')}</b>
+      <div>${stamp(c.from)} → <strong>${stamp(c.to)}</strong> · ${c.local?'Разделение наложения':'ИИ'}</div></div>`).join('')}
+    </div>
+    <div class="lyrics-ai-actions"><button id="diff-edit" class="btn btn-white sm">Проверить в редакторе</button></div>
+  </div>`;
+  m.hidden=false;
+  $('#diff-close').onclick=closeModal;
+  $('#diff-edit').onclick=()=>{closeModal();if(state.current===track && state.lyricsData===data) openLyricEditorModal();};
+}
 function openAiLyricsModal(res, track) {
-  const m = $('#modal');
-  const issueText = (res.issues || []).join(' ');
-  const flagged = new Set();
-  for (const match of issueText.matchAll(/строк[аи]?\s+(\d+)(?:\s+и\s+(\d+))?/gi)) {
-    flagged.add(Number(match[1])-1); if (match[2]) flagged.add(Number(match[2])-1);
-  }
-  state.lyricAiIssues = [...flagged].filter(Number.isInteger);
-  renderLyricsTargets();
+  const m=$('#modal'),data=state.lyricsData,key=lyricKey(),owner=accountKey();
+  const current=()=>state.current===track && state.lyricsData===data && lyricKey()===key && accountKey()===owner;
+  const flags=problemRows(res.issues||[],data.synced);
+  if(flags.length) markTiming(flags);
   const issues = (res.issues || []).length
     ? res.issues.map(i => `<div class="mod-row"><div class="mod-meta">${esc(i)}</div></div>`).join('')
     : '<div class="room-note">Проблем не найдено.</div>';
@@ -1712,27 +1740,49 @@ function openAiLyricsModal(res, track) {
   const note = isModel
     ? 'ИИ проверил текст и метки времени без прослушивания аудио.'
     : `ИИ-сервер сейчас недоступен, поэтому показана локальная эвристическая проверка таймингов/текста.${res.aiError ? '<br>Причина: ' + esc(res.aiError) : ''}`;
-  m.innerHTML = `<div class="modal-box">
+  m.innerHTML = `<div class="modal-box lyrics-ai-box">
     <div class="picker-head"><h3>ИИ-проверка текста</h3><button class="icon-btn sm" id="ai-close" title="Закрыть">${icon('x')}</button></div>
-    <div style="padding:6px 12px;font-size:13px;color:var(--dim);line-height:1.6">${esc(track?.artist || '')} — ${esc(track?.title || '')}<br>
+    <div class="lyrics-ai-scroll"><div style="padding:6px 12px;font-size:13px;color:var(--dim);line-height:1.6">${esc(track?.artist || '')} — ${esc(track?.title || '')}<br>
     Оценка: <b style="color:var(--text)">${res.score}/100</b> · вердикт: <b style="color:var(--text)">${esc(res.verdict)}</b> · уверенность: ${Math.round((res.confidence || 0) * 100)}% · строк: ${res.lines || 0}${res.source ? ` · источник: ${source}` : ''}</div>
     <div style="padding:4px 12px">${issues}${suggestions}</div>
-    <div class="room-note">${note}</div>
-    <div style="display:flex;justify-content:flex-end;padding:10px 12px"><button class="btn btn-white sm" id="ai-ok">Понятно</button></div>
+    <div class="room-note">${note}</div></div>
+    <div class="lyrics-ai-actions"><button class="btn btn-ghost sm" id="ai-manual">Исправить вручную</button><button class="btn btn-white sm" id="ai-fix">Исправить с помощью ИИ</button><button class="btn btn-ghost sm" id="ai-ok">Понятно</button></div>
   </div>`;
   m.hidden = false;
   m.querySelector('.modal-box')?.classList.add('lyrics-ai-box');
   $('#ai-close').onclick = closeModal;
   $('#ai-ok').onclick = closeModal;
-  $('#ai-ok').insertAdjacentHTML('beforebegin','<button class="btn btn-ghost sm" id="ai-fix-timing">Исправить тайминги</button><button class="btn btn-ghost sm" id="ai-fix">Исправить с помощью ИИ</button>');
-  $('#ai-fix-timing').onclick = () => {
-    const d=state.lyricsData; if (!d?.synced?.length || !state.current) return;
-    const arr=d.synced.map(x=>Number(x.t)||0);
-    for (const i of state.lyricAiIssues) if (i>=0 && i<arr.length) { const prev=i>0?arr[i-1]:0, next=i+1<arr.length?arr[i+1]:prev+1; arr[i]=+(Math.max(prev+0.05,Math.min(next-0.05,(prev+next)/2))).toFixed(2); }
-    state.store.settings.lyricEdits=state.store.settings.lyricEdits||{}; state.store.settings.lyricEdits[state.current.id]=arr;
-    saveSettings(); d.synced.forEach((x,i)=>x.t=arr[i]); d.aligned=true; renderLyricsTargets(); toast('Тайминги исправлены. Проверьте и закрепите текст галочкой.');
+  $('#ai-manual').onclick=()=>{closeModal();if(current()) openLyricEditorModal();};
+  const fix=$('#ai-fix');
+  fix.onclick=async()=>{
+    if(!current()) return closeModal();
+    const lines=adjustedLines(data),offset=getOffsetSec(),duration=curDuration()||0;
+    const onsets=[];
+    if(vocalAlign?.trackId===track.id){
+      const samples=vocalAlign.samples, threshold=Math.max(...samples.map(s=>s.e))*.35;
+      for(let i=1;i<samples.length;i++) if(samples[i-1].e<threshold && samples[i].e>=threshold)
+        onsets.push(+(samples[i].t-offset-.15).toFixed(2));
+    }
+    fix.disabled=true;fix.textContent='Исправляю…';
+    try{
+      const proposals=await bliss.repairTiming({lines,duration,onsets,issues:res.issues||[]});
+      if(!fix.isConnected || m.hidden) return;
+      if(!current() || offset!==getOffsetSec() || JSON.stringify(lines)!==JSON.stringify(adjustedLines(data)))
+        return toast('Трек или тайминги изменились. Повторите проверку',4500);
+      const changes=planTiming(lines,proposals,duration);
+      if(!changes.length) return toast('ИИ не предложил изменений. Тайминги остались прежними',5000);
+      const times=data.synced.map(l=>l.t);
+      for(const c of changes) times[c.i]=+(c.to+offset).toFixed(3);
+      if(times.some((t,i)=>t<0||t<times[i-1])) throw Error('Сбросьте сдвиг и повторите проверку');
+      (state.store.settings.lyricEdits??={})[key]=times;
+      data.aligned=true;
+      data.synced.forEach((l,i)=>l.t=times[i]);
+      markTiming(changes.map(c=>c.i));
+      renderLyricsTargets();
+      openTimingChanges(track,data,changes);
+    }catch(e){if(fix.isConnected) toast(ipcErr(e),5000);}
+    finally{fix.disabled=false;fix.textContent='Исправить с помощью ИИ';}
   };
-  $('#ai-fix').onclick = () => { $('#ai-fix').disabled=true; $('#ai-fix-timing').click(); toast('Исправления подготовлены. Проверьте текст и закрепите его галочкой.'); };
 }
 
 function openReportModal() {
@@ -2073,7 +2123,7 @@ function syncLyricTime() {
   }
   const offset = getOffsetSec();
   const t = curTime() + 0.15 + offset;
-  if (d.autoSynced && !d.aligned) sampleVocalEnergy(d, t);
+  if (d.autoSynced && !d.aligned && !edits && !$('#ai-fix')?.disabled) sampleVocalEnergy(d, t);
   let idx = -1;
   for (let i = 0; i < d.synced.length; i++) {
     if (d.synced[i].t <= t) idx = i;

@@ -26,6 +26,7 @@ contextBridge.exposeInMainWorld('bliss', {
   djTags:t=>ipcRenderer.invoke('dj:tags',t),
   lyrics: t => ipcRenderer.invoke('lyrics', t),
   translate:lines=>ipcRenderer.invoke('lyrics:translate',lines),
+  repairTiming:payload=>ipcRenderer.invoke('lyrics:repair',payload),
   pinLyrics: (id,lines) => ipcRenderer.invoke('lyrics:pin', id,lines),
   lyricsSearch: q => ipcRenderer.invoke('lyrics:search', q),
   lyricsPick: (choice, t) => ipcRenderer.invoke('lyrics:pick', choice, t),

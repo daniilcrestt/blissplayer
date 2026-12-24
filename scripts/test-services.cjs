@@ -68,6 +68,17 @@ async function test(){
   for(let i=0;i<2;i++)assert.deepEqual(await (await call('translate',lines)).json(),{translations:['Один','Два']});
   assert.equal(calls,1);
   assert.equal((await call('translate',JSON.stringify({lines:['One']}))).status,502);
+  const {planTiming,problemRows}=await import('../renderer/timing.mjs');
+  const rows=[{t:1,text:'A'},{t:1,text:'B'},{t:7,text:'C'}];
+  bindings.AI.run=async(_,opts)=>{
+    assert.equal(JSON.parse(opts.messages[1].content).lines[1][0],2);
+    return {response:{changes:[{line:2,seconds:3.125}]}};
+  };
+  const repair=await (await call('repair',JSON.stringify({lines:rows,duration:10}))).json();
+  assert.equal(planTiming(rows,repair.changes,10)[0].to,3.125);
+  assert.equal(planTiming(rows,[],10)[0].to,4);
+  assert.deepEqual(problemRows(['наложение между строками 1 и 2'],rows),[0,1]);
+  for(const seconds of [-1,11,9,NaN]) assert.throws(()=>planTiming(rows,[{line:2,seconds}],10));
   console.log('Server-only credentials, OAuth exchange and refresh OK');
 }
 test().catch(e=>{console.error(e);process.exitCode=1;});
