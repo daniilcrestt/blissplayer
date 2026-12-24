@@ -36,32 +36,32 @@ class BlissSetup {
         for (int i = 0; ; i++) {
             try { Directory.Delete(dir, true); return; }
             catch (Exception e) {
-                if (i >= 9 || !(e is IOException || e is UnauthorizedAccessException)) throw;
+                if (i >= 23 || !(e is IOException || e is UnauthorizedAccessException)) throw;
                 System.Threading.Thread.Sleep(500);
             }
         }
     }
-    static bool IsBlissFromTarget(Process p) {
+    static bool IsBlissFromRoot(Process p) {
         try {
             string path = p.MainModule.FileName;
-            return path != null && path.StartsWith(Target + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+            return path != null && path.StartsWith(Root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
         } catch { return false; }
     }
     static Process[] RunningBliss() {
-        return Array.FindAll(Process.GetProcessesByName("Bliss"), IsBlissFromTarget);
+        return Array.FindAll(Process.GetProcessesByName("Bliss"), IsBlissFromRoot);
     }
     static void StopRunningBliss() {
         // Даём приложению завершиться самому (обновление через quitAndInstall), затем останавливаем силой:
         // иначе Directory.Move/Delete папки установки падает с «файл занят другим процессом».
         for (int i = 0; i < 20 && RunningBliss().Length > 0; i++) System.Threading.Thread.Sleep(500);
         foreach (var p in RunningBliss()) { try { p.Kill(); } catch { } }
-        for (int i = 0; i < 20 && RunningBliss().Length > 0; i++) System.Threading.Thread.Sleep(250);
+        for (int i = 0; i < 40 && RunningBliss().Length > 0; i++) System.Threading.Thread.Sleep(250);
     }
     static void MoveDir(string from, string to) {
         for (int i = 0; ; i++) {
             try { Directory.Move(from, to); return; }
             catch (Exception e) {
-                if (i >= 9 || !(e is IOException || e is UnauthorizedAccessException)) throw;
+                if (i >= 23 || !(e is IOException || e is UnauthorizedAccessException)) throw;
                 System.Threading.Thread.Sleep(500);
             }
         }
@@ -93,6 +93,11 @@ class BlissSetup {
             bool update = Array.IndexOf(args, "--updated") >= 0;
             string stage = Path.Combine(Root, Guid.NewGuid().ToString());
             string backup = stage + ".old";
+            if (Directory.Exists(Root)) {
+                foreach (var d in Directory.GetDirectories(Root)) {
+                    if (Path.GetFileName(d).EndsWith(".old", StringComparison.OrdinalIgnoreCase)) { try { Directory.Delete(d, true); } catch { } }
+                }
+            }
             Directory.CreateDirectory(stage);
             try {
                 using (var data = Assembly.GetExecutingAssembly().GetManifestResourceStream("Bliss.zip"))
@@ -119,7 +124,7 @@ class BlissSetup {
                     if (Directory.Exists(backup)) Directory.Move(backup,Target);
                     throw;
                 }
-                if (Directory.Exists(backup)) RemoveApp(backup);
+                if (Directory.Exists(backup)) { try { RemoveApp(backup); } catch { } } // установка уже успешна — чистка бэкапа не должна пугать ошибкой
             } finally {
                 if (Directory.Exists(stage)) Directory.Delete(stage,true);
             }
