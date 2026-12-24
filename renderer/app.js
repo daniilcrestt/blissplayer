@@ -1608,7 +1608,7 @@ function openLyricEditorModal() {
   m.hidden = false;
   const fmt = sec => {
     const ms = Math.round(Math.max(0, Number(sec) || 0) * 1000);
-    return `${String(Math.floor(ms / 60000)).padStart(2, '0')}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}.${String(ms % 1000).padStart(3, '0')}`;
+    return `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}.${String(ms % 1000).padStart(3, '0')}`;
   };
   const playBtn = $('#ly-edit-play', m), seek = $('#ly-edit-seek', m);
   const refreshPlayer = () => {
@@ -1664,7 +1664,12 @@ function openLyricEditorModal() {
       const val = inp.value.trim()?Number(inp.value.replace(',','.')):NaN;
       newEdits[idx] = +val.toFixed(3);
     });
-    if(newEdits.some((t,i)=>!Number.isFinite(t)||t<0||t<newEdits[i-1])) return toast('Проверьте время и порядок строк');
+    const badIndex = newEdits.findIndex((t,i) => !Number.isFinite(t) || t < 0 || (i > 0 && t < newEdits[i-1]));
+    if (badIndex >= 0) {
+      const previous = badIndex > 0 ? newEdits[badIndex - 1].toFixed(3) : '0.000';
+      const current = Number.isFinite(newEdits[badIndex]) ? newEdits[badIndex].toFixed(3) : 'неверное значение';
+      return toast(`Строка ${badIndex + 1}: ${current} раньше предыдущей отметки ${previous}`, 4200);
+    }
     d.aligned=true;
     const offs = state.store.settings.lyricEdits || {};
     offs[trackId] = newEdits;
