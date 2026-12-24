@@ -1595,9 +1595,9 @@ function openLyricEditorModal() {
     <div style="padding:12px;color:var(--dim);font-size:12px;">Правильте время старта каждой строки (в секундах). Изменения применяются мгновенно.</div>
     <div class="ly-edit-player" style="display:flex;align-items:center;gap:8px;margin:0 12px 10px;padding:8px 10px;border:1px solid var(--line);border-radius:10px;background:var(--surface-2);">
       <button class="btn btn-white sm" id="ly-edit-play">${isPaused() ? '▶' : 'Ⅱ'}</button>
-      <span id="ly-edit-now" style="font-variant-numeric:tabular-nums;color:var(--dim);font-size:12px;min-width:42px">0:00</span>
+      <span id="ly-edit-now" style="font-variant-numeric:tabular-nums;color:var(--text);font-size:12px;min-width:76px;white-space:nowrap">00:00.000</span>
       <input id="ly-edit-seek" type="range" min="0" max="1000" value="0" style="flex:1;accent-color:var(--accent);">
-      <span id="ly-edit-duration" style="font-variant-numeric:tabular-nums;color:var(--dim);font-size:12px;min-width:42px;text-align:right">0:00</span>
+      <span id="ly-edit-duration" style="font-variant-numeric:tabular-nums;color:var(--text);font-size:12px;min-width:76px;text-align:right;white-space:nowrap">00:00.000</span>
     </div>
     <div class="ly-edit-list" style="max-height:40vh;overflow-y:auto;border:1px solid var(--line);border-radius:10px;margin:10px 12px;">${rows}</div>
     <div style="display:flex;justify-content:flex-end;gap:8px;padding:10px 12px;">
@@ -1608,7 +1608,7 @@ function openLyricEditorModal() {
   m.hidden = false;
   const fmt = sec => {
     const ms = Math.round(Math.max(0, Number(sec) || 0) * 1000);
-    return `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}.${String(ms % 1000).padStart(3, '0')}`;
+    return `${String(Math.floor(ms / 60000)).padStart(2, '0')}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}.${String(ms % 1000).padStart(3, '0')}`;
   };
   const playBtn = $('#ly-edit-play', m), seek = $('#ly-edit-seek', m);
   const refreshPlayer = () => {
