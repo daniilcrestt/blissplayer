@@ -1061,7 +1061,7 @@ function logoutService(svc) {
 /* ------------------------------------------- быстрый свап аккаунтов (Steam-style) */
 function profileIdOf() {
   const id = currentAccountId();
-  return id.startsWith('guest:') ? null : id;
+  return !id || id.startsWith('guest:') ? null : id;
 }
 function rememberProfile() {
   const id = profileIdOf();

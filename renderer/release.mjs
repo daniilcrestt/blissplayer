@@ -1,0 +1,48 @@
+const key = 'bliss.lastVersion';
+const valid = v => /^\d+\.\d+\.\d+$/.test(v);
+export function shouldShow(previous, current, installed) {
+  if (!valid(current)) return false;
+  if (!previous) return installed;
+  if (!valid(previous)) return false;
+  const parts = previous.split('.');
+  for (const [i, part] of current.split('.').entries()) {
+    const delta = Number(part) - Number(parts[i]);
+    if (delta) return delta > 0;
+  }
+  return false;
+}
+
+export function rememberRelease({version, releaseNotes}) {
+  if (!valid(version) || typeof releaseNotes !== 'string') return;
+  const notes = releaseNotes.replace(/<br\s*\/?>|<\/li>|<\/p>/gi,'\n')
+    .replace(/<[^>]*>/g,'').replace(/^.*Full Changelog.*$/gim,'').trim();
+  try {
+    if (notes) localStorage.setItem('bliss.notes.' + version, notes.slice(0,2000));
+  } catch { /* Storage can be disabled. */ }
+}
+
+export function showRelease(version, installed) {
+  try {
+    const previous = localStorage.getItem(key);
+    if (!valid(version) || previous === version) return;
+    if (!shouldShow(previous, version, installed)) {
+      if (!previous) localStorage.setItem(key, version);
+      return;
+    }
+    const dialog = document.createElement('dialog');
+    dialog.className = 'release-news';
+    dialog.innerHTML = '<small>ОБНОВЛЕНИЕ УСТАНОВЛЕНО</small><h2></h2><p></p><button autofocus>Понятно</button>';
+    dialog.querySelector('h2').textContent = 'Что нового в Bliss ' + version;
+    dialog.querySelector('p').textContent = version === '1.2.12'
+      ? '• Светлая и тёмная темы в настройках оформления.\n• В «Пульсе» теперь пять визуалов. «Рельеф» заменил «Тор», добавлен «Каскад».\n• После обновления Bliss показывает список изменений.'
+      : localStorage.getItem('bliss.notes.' + version) || (!previous
+        ? 'После обновления Bliss теперь показывает установленную версию и список изменений. Это окно появится один раз для каждой новой версии.'
+        : 'Версия обновлена с ' + previous + ' до ' + version + '. Подробное описание изменений в обновлении отсутствует.');
+    dialog.querySelector('button').onclick = () => dialog.close();
+    dialog.onclose = () => dialog.remove();
+    document.body.append(dialog);
+    dialog.showModal();
+    localStorage.setItem(key, version);
+    localStorage.removeItem('bliss.notes.' + version);
+  } catch (error) { console.warn('Release notice unavailable', error.name); }
+}

@@ -1,5 +1,6 @@
 import { createTorusScene } from './scene.js';
 import { createCoverRing, createPulse, PULSE_MODES } from './visualizer.js';
+import { rememberRelease, showRelease } from './release.mjs';
 import { createYtEngine } from './yt-engine.js';
 
 const bliss = window.bliss;
@@ -1075,6 +1076,7 @@ function wireUpdater() {
   bliss.updater.onEvent(ev => {
     if (!ev) return;
     if (ev.type === 'available') {
+      rememberRelease(ev);
       latestVersion = ev.version || '';
       if (title) title.textContent = `Доступно обновление Bliss ${latestVersion}`;
       if (sub) sub.textContent = 'Нажми «Обновить» — новая версия скачается и установится после перезапуска';
@@ -2761,6 +2763,16 @@ function renderSettings(root) {
       </div>
     </div>
 
+    <div class="h2">Оформление</div>
+    <div class="set-group">
+      <div class="set-row">
+        <b>Тема плеера</b>
+        <div class="seg" role="group" aria-label="Тема плеера">
+          <button data-theme-choice="dark">Тёмная</button>
+          <button data-theme-choice="light">Светлая</button>
+        </div>
+      </div>
+    </div>
     <div class="h2">Источники</div>
     <div class="set-group">
       <div class="set-row">
@@ -2855,6 +2867,12 @@ function renderSettings(root) {
 
   bindAccounts();
 
+  applyTheme(s.theme);
+  $$('[data-theme-choice]').forEach(btn => btn.addEventListener('click', () => {
+    s.theme = btn.dataset.themeChoice;
+    applyTheme(s.theme);
+    saveSettings();
+  }));
   $$('[data-set-toggle]').forEach(btn => {
     btn.addEventListener('click', () => {
       const k = btn.dataset.setToggle;
@@ -3738,6 +3756,7 @@ function renderPulseModes() {
 }
 
 function resolveSavedPulseMode() {
+  if (state.store.settings.pulseModeName === 'Тор' || (!state.store.settings.pulseModeName && Number(state.store.settings.pulseMode) === 8)) return PULSE_MODES.indexOf('Рельеф');
   const byName = PULSE_MODES.indexOf(state.store.settings.pulseModeName);
   if (byName >= 0) return byName;
   const LEGACY_PULSE_MODES = ['Хребты', 'Кольца', 'Сфера', 'Туннель', 'Шёлк', 'Ландшафт', 'Галактика', 'Корона', 'Тор', 'Калейдоскоп'];
@@ -3957,6 +3976,7 @@ function prepareAppBackground() {
 }
 
 function revealAppWithCrossfade() {
+  showRelease(appVersion, wasInstalled);
   const app = $('#app');
   app.style.opacity = '';
   app.classList.remove('fade-in');
@@ -4307,6 +4327,17 @@ function wireEvents() {
 }
 
 /* ------------------------------------------------------------------ boot */
+function applyTheme(value) {
+  const theme = value === 'light' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = theme;
+  $$('[data-theme-choice]').forEach(button => {
+    const active = button.dataset.themeChoice === theme;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-pressed', String(active));
+  });
+}
+
+let wasInstalled = false;
 async function init() {
   wireEvents();
   try {
@@ -4314,6 +4345,7 @@ async function init() {
     if (loaded && typeof loaded === 'object') state.store = Object.assign(state.store, loaded);
   } catch {}
   if (!state.store.settings) state.store.settings = {};
+  applyTheme(state.store.settings.theme);
   state.store.settings = Object.assign(
     { volume: 0.8, eq: { enabled: false, preset: 'flat', gains: Array(10).fill(0) }, sources: { yt: true, sc: true }, lyricsOpen: true, autoWave: true, ytWebview: true, pulseMode: 0, audioQuality: 'max', roomServerUrl: '' },
     state.store.settings
@@ -4339,6 +4371,7 @@ async function init() {
   }
   const setup = await bliss.setup.status();
   appVersion = setup.version;
+  wasInstalled = !!setup.installed;
   $('#setup-version').textContent = appVersion;
   if (setup.setupMode) return showSetup();
   wireUpdater();
