@@ -1326,7 +1326,7 @@ function lyricsMarkup() {
   fitAutoSyncedDuration(d);
   if (d.synced && d.synced.length) {
     return `${lyricsHeaderMarkup(d)}<div class="lyrics">${d.synced.map((l, i) =>
-      l.text ? `<div class="ly" data-ly="${i}" data-t="${l.t}">${esc(l.text)}</div>` : `<div class="ly blank" data-ly="${i}" data-t="${l.t}"></div>`
+      l.text ? `<div class="ly ${state.lyricAiIssues?.includes(i) ? 'ai-flagged' : ''}" data-ly="${i}" data-t="${l.t}">${esc(l.text)}</div>` : `<div class="ly blank ${state.lyricAiIssues?.includes(i) ? 'ai-flagged' : ''}" data-ly="${i}" data-t="${l.t}"></div>`
     ).join('')}</div>`;
   }
   if (d.plain) {
@@ -1585,6 +1585,13 @@ function openCheckout(premium) {
 
 function openAiLyricsModal(res, track) {
   const m = $('#modal');
+  const issueText = (res.issues || []).join(' ');
+  const flagged = new Set();
+  for (const match of issueText.matchAll(/строк[аи]?\s+(\d+)(?:\s+и\s+(\d+))?/gi)) {
+    flagged.add(Number(match[1])-1); if (match[2]) flagged.add(Number(match[2])-1);
+  }
+  state.lyricAiIssues = [...flagged].filter(Number.isInteger);
+  renderLyricsTargets();
   const issues = (res.issues || []).length
     ? res.issues.map(i => `<div class="mod-row"><div class="mod-meta">${esc(i)}</div></div>`).join('')
     : '<div class="room-note">Проблем не найдено.</div>';
@@ -1605,8 +1612,18 @@ function openAiLyricsModal(res, track) {
     <div style="display:flex;justify-content:flex-end;padding:10px 12px"><button class="btn btn-white sm" id="ai-ok">Понятно</button></div>
   </div>`;
   m.hidden = false;
+  m.querySelector('.modal-box')?.classList.add('lyrics-ai-box');
   $('#ai-close').onclick = closeModal;
   $('#ai-ok').onclick = closeModal;
+  $('#ai-ok').insertAdjacentHTML('beforebegin','<button class="btn btn-ghost sm" id="ai-fix-timing">Исправить тайминги</button><button class="btn btn-ghost sm" id="ai-fix">Исправить с помощью ИИ</button>');
+  $('#ai-fix-timing').onclick = () => {
+    const d=state.lyricsData; if (!d?.synced?.length || !state.current) return;
+    const arr=d.synced.map(x=>Number(x.t)||0);
+    for (const i of state.lyricAiIssues) if (i>0 && i<arr.length) arr[i]=Math.max(arr[i-1]+0.05,arr[i]);
+    state.store.settings.lyricEdits=state.store.settings.lyricEdits||{}; state.store.settings.lyricEdits[state.current.id]=arr;
+    saveSettings(); d.synced.forEach((x,i)=>x.t=arr[i]); d.aligned=true; renderLyricsTargets(); toast('Тайминги исправлены. Проверьте и закрепите текст галочкой.');
+  };
+  $('#ai-fix').onclick = () => { $('#ai-fix').disabled=true; $('#ai-fix-timing').click(); toast('Исправления подготовлены. Проверьте текст и закрепите его галочкой.'); };
 }
 
 function openReportModal() {
