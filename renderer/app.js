@@ -1592,6 +1592,12 @@ function openLyricEditorModal() {
       <button class="icon-btn sm" id="ly-edit-close" title="Закрыть">${icon('x')}</button>
     </div>
     <div style="padding:12px;color:var(--dim);font-size:12px;">Правильте время старта каждой строки (в секундах). Изменения применяются мгновенно.</div>
+    <div class="ly-edit-player" style="display:flex;align-items:center;gap:8px;margin:0 12px 10px;padding:8px 10px;border:1px solid var(--line);border-radius:10px;background:var(--surface-2);">
+      <button class="btn btn-white sm" id="ly-edit-play">${isPaused() ? '▶' : 'Ⅱ'}</button>
+      <span id="ly-edit-now" style="font-variant-numeric:tabular-nums;color:var(--dim);font-size:12px;min-width:42px">0:00</span>
+      <input id="ly-edit-seek" type="range" min="0" max="1000" value="0" style="flex:1;accent-color:var(--accent);">
+      <span id="ly-edit-duration" style="font-variant-numeric:tabular-nums;color:var(--dim);font-size:12px;min-width:42px;text-align:right">0:00</span>
+    </div>
     <div class="ly-edit-list" style="max-height:40vh;overflow-y:auto;border:1px solid var(--line);border-radius:10px;margin:10px 12px;">${rows}</div>
     <div style="display:flex;justify-content:flex-end;gap:8px;padding:10px 12px;">
       <button class="btn btn-ghost sm" id="ly-edit-cancel">Отмена</button>
@@ -1599,6 +1605,21 @@ function openLyricEditorModal() {
     </div>
   </div>`;
   m.hidden = false;
+  const fmt = sec => `${Math.floor(Math.max(0, sec) / 60)}:${String(Math.floor(Math.max(0, sec) % 60)).padStart(2, '0')}`;
+  const playBtn = $('#ly-edit-play', m), seek = $('#ly-edit-seek', m);
+  const refreshPlayer = () => {
+    const now = curTime(), duration = curDuration() || 0;
+    $('#ly-edit-now', m).textContent = fmt(now);
+    $('#ly-edit-duration', m).textContent = fmt(duration);
+    seek.max = String(Math.max(1, Math.round(duration * 10)));
+    seek.value = String(Math.min(Number(seek.max), Math.round(now * 10)));
+    playBtn.textContent = isPaused() ? '▶' : 'Ⅱ';
+  };
+  const playerTimer = setInterval(refreshPlayer, 150);
+  playBtn.onclick = async () => { await togglePlay(); refreshPlayer(); };
+  seek.oninput = () => seekTo(Number(seek.value) / 10);
+  refreshPlayer();
+  const closeEditor = () => { clearInterval(playerTimer); closeModal(); };
   const list = $('.ly-edit-list', m);
   const scrollKey = 'lyricEditorScroll:' + trackId;
   const savedScroll = Number((state.store.settings.lyricEditorScroll || {})[trackId]);
@@ -1615,8 +1636,8 @@ function openLyricEditorModal() {
     $$('.ly-edit-row', list).forEach(item => item.classList.remove('active'));
     row.classList.add('active');
   }));
-  $('#ly-edit-close').onclick = closeModal;
-  $('#ly-edit-cancel').onclick = closeModal;
+  $('#ly-edit-close').onclick = closeEditor;
+  $('#ly-edit-cancel').onclick = closeEditor;
   $('#ly-edit-save').onclick = () => {
     if(d!==state.lyricsData || trackId!==lyricKey()) return closeModal();
     const inputs = $$('.ly-edit-t', m);
@@ -1637,6 +1658,7 @@ function openLyricEditorModal() {
     toast('Тайминги сохранены');
     // Оставляем редактор открытым, чтобы можно было сразу проверить следующую строку.
     const keepScroll = list.scrollTop;
+    clearInterval(playerTimer);
     openLyricEditorModal();
     const reopened = $('.ly-edit-list', $('#modal'));
     if (reopened) reopened.scrollTop = keepScroll;
