@@ -68,6 +68,11 @@ contextBridge.exposeInMainWorld('bliss', {
     onEvent: cb => ipcRenderer.on('updater:event', (e, ev) => cb(ev))
   },
   diag: { collect: () => ipcRenderer.invoke('diag:collect') },
+  presence: { update: p => ipcRenderer.send('presence:update', p) },
+  library: {
+    export: () => ipcRenderer.invoke('library:export'),
+    import: () => ipcRenderer.invoke('library:import')
+  },
   openExternal: url => ipcRenderer.invoke('open:external', url),
   openFolder: dir => ipcRenderer.invoke('open:folder', dir)
 });

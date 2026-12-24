@@ -29,16 +29,17 @@ app.once('browser-window-created',(_,win)=>{
       await click('[data-theme-choice=light]');
       assert.equal(await theme(),'rgb(251, 251, 251)');
       await click('[data-action=pulse]');
-      assert.equal(await run("document.querySelector('#pulse-modes .active').textContent"),'Рельеф');
-      assert.equal(await run("document.querySelectorAll('[data-pulse-mode]').length"),5);
-      for(const i of [3,4]){
+      assert.equal(await run("document.querySelector('#pulse-modes .active').textContent"),'Каскад');
+      assert.equal(await run("document.querySelectorAll('[data-pulse-mode]').length"),4);
+      for(const i of [3]){
         await click('[data-pulse-mode="'+i+'"]');
-        await wait(450);
-        assert(await run(`(()=>{
-          const c=document.querySelector('#pulse-canvas');
-          const data=c.getContext('2d').getImageData(c.width>>1,0,1,c.height).data;
-          return new Set(data.filter((_,i)=>i%4===0)).size>5;
-        })()`));
+        // В скрытом окне rAF идёт ~2-3 fps и нерегулярно — ждём первый нарисованный кадр поллингом.
+        let drawn=false;
+        for(let attempt=0;attempt<16&&!drawn;attempt++){
+          await wait(500);
+          drawn=await run("(()=>{var c=document.querySelector('#pulse-canvas');if(!c||c.width<10)return false;var d=c.getContext('2d').getImageData(c.width>>1,0,1,c.height).data;var s={};for(var i=0;i<d.length;i+=4)s[d[i]]=1;return Object.keys(s).length>5;})()");
+        }
+        assert(drawn);
       }
       const loaded=new Promise(resolve=>wc.once('did-finish-load',resolve));
       wc.reload();
@@ -48,7 +49,7 @@ app.once('browser-window-created',(_,win)=>{
       await click('[data-go=settings]');
       await click('[data-theme-choice=dark]');
       assert.equal(await theme(),'rgb(4, 4, 4)');
-      console.log('PASS theme change, reload, Tor migration, five modes, both canvases');
+      console.log('PASS theme change, reload, Tor migration, four modes, canvas');
       app.exit(0);
     } catch(e){console.error(e);app.exit(1)}
   });

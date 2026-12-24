@@ -8,7 +8,7 @@ const crypto = require('crypto');
 const { Readable } = require('stream');
 const { spawn } = require('child_process');
 const { loopbackAuth, postForm } = require('./oauth');
-const { resolveLyrics, searchGeniusCandidates, resolveLyricsByGenius } = require('./lyrics');
+const { resolveLyrics, searchGeniusCandidates, resolveLyricsByGenius, parseLrc, buildAutoSyncedFromPlain } = require('./lyrics');
 
 const ROOT = path.join(__dirname, '..');
 const setupMode = app.isPackaged && process.argv.includes('--bliss-setup');
@@ -37,7 +37,7 @@ const DEFAULT_STORE = {
   history: [],
   playlists: [],
   localFiles: [],
-  settings: { volume: 0.8, eq: { enabled: false, preset: 'flat', gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }, sources: { yt: true, sc: true }, lyricsOpen: true, autoWave: true, ytWebview: true, pulseMode: 0, audioQuality: 'max', roomServerUrl: '' },
+  settings: { volume: 0.8, eq: { enabled: false, preset: 'flat', gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }, sources: { yt: true, sc: true }, lyricsOpen: true, autoWave: true, ytWebview: true, pulseMode: 0, audioQuality: 'max', roomServerUrl: '', performance: 'auto', playbackRate: 1 },
   // Аккаунты: токены хранятся только здесь, рендерер их не видит (см. publicStore)
   account: { seen: false, via: '' },   // вход в приложение: 'discord' | 'guest'
   discord: null,                       // { access, refresh, expires, user }
@@ -53,7 +53,7 @@ const DEFAULT_STORE = {
   moderation: [],                       // очередь ИИ-проверенных жалоб на лирику/тайминги
   room: null                            // активная комната совместного прослушивания
 };
-let store = loadStore();
+let store = loadStore() || structuredClone(DEFAULT_STORE);
 store.room = null; // Room invitations are valid only while connected.
 let saveTimer = null;
 /* Кольцевой журнал для кнопки «Скопировать диагностику» (без токенов и содержимого store). */
@@ -75,14 +75,15 @@ function decryptSnapshot(raw) {
   try { return safeStorage.decryptString(Buffer.from(raw.slice('BLISSENC1:'.length), 'base64')); }
   catch (e) {
     console.warn('Store decrypt failed', e?.message);
-    try { fs.copyFileSync(STORE_FILE, STORE_FILE + '.bak-' + Date.now()); } catch {}
+    // До app ready safeStorage недоступен — это не поломка файла, а повторная попытка произойдёт в whenReady.
+    if (app.isReady()) { try { fs.copyFileSync(STORE_FILE, STORE_FILE + '.bak-' + Date.now()); } catch {} }
     return null;
   }
 }
 function loadStore() {
   try {
     const json = decryptSnapshot(fs.readFileSync(STORE_FILE, 'utf8'));
-    if (json == null) return structuredClone(DEFAULT_STORE);
+    if (json == null) return null; // зашифрованный файл до ready не прочитать — догрузим в whenReady
     return Object.assign(structuredClone(DEFAULT_STORE), JSON.parse(json));
   }
   catch { return structuredClone(DEFAULT_STORE); }
@@ -733,6 +734,27 @@ async function startRoom(host, input) {
 
 /* ---------------------------------------------------------------- lyrics */
 async function lyrics(track) {
+  // Локальные файлы: сначала свои тексты (sidecar .lrc и встроенные теги) — без сети и нейронок.
+  if (track?.path) {
+    try {
+      const lrcPath = track.path.replace(/\.[^.]+$/, '.lrc');
+      if (fs.existsSync(lrcPath)) {
+        const synced = parseLrc(await fsp.readFile(lrcPath, 'utf8')).filter(l => l.text);
+        if (synced.length) return { synced, plain: synced.map(l => l.text).join('\n'), instrumental: false, autoSynced: false, source: 'Файл (.lrc)' };
+      }
+    } catch {}
+    try {
+      const mm = await import('music-metadata');
+      const meta = await mm.parseFile(track.path, { duration: false });
+      const embedded = (meta.common.lyrics || []).map(l => l.text || '').filter(Boolean).join('\n');
+      if (embedded) {
+        const synced = parseLrc(embedded).filter(l => l.text);
+        if (synced.length) return { synced, plain: synced.map(l => l.text).join('\n'), instrumental: false, autoSynced: false, source: 'Файл (теги)' };
+        const auto = buildAutoSyncedFromPlain(embedded, track.duration || 0, []);
+        return { synced: auto ? auto.synced : [], plain: embedded, instrumental: false, autoSynced: !!auto, startsWithIntro: auto ? auto.startsWithIntro : false, syncedForDur: auto ? auto.syncedForDur : 0, source: 'Файл (теги)' };
+      }
+    } catch {}
+  }
   return resolveLyrics(track);
 }
 
@@ -1130,6 +1152,88 @@ function setProfilePin(pin) {
   return pubProfiles();
 }
 
+/* ------------------------------------------------ Discord Rich Presence (локальный IPC, без токенов) */
+const rpcNet = require('node:net');
+let rpcSock = null, rpcReady = false, rpcRetryTimer = null, rpcLast = null, rpcLastKey = '';
+function rpcEnabled() { return store.settings?.discordRpc !== false; }
+function rpcFrame(op, payload) {
+  const body = Buffer.from(JSON.stringify(payload), 'utf8');
+  const head = Buffer.alloc(8);
+  head.writeUInt32LE(op, 0);
+  head.writeUInt32LE(body.length, 4);
+  return Buffer.concat([head, body]);
+}
+function rpcSendLast() {
+  if (!rpcSock || !rpcReady || !rpcLast) return;
+  try {
+    rpcSock.write(rpcFrame(1, { cmd: 'SET_ACTIVITY', args: { pid: process.pid, activity: rpcLast }, nonce: crypto.randomUUID() }));
+  } catch {}
+}
+function rpcConnect() {
+  if (rpcSock || !rpcEnabled()) return;
+  const clientId = cfg('DISCORD_CLIENT_ID');
+  if (!clientId) return;
+  let attempt = 0;
+  const tryNext = () => {
+    if (!rpcEnabled()) return;
+    const sock = rpcNet.createConnection('\\\\.\\pipe\\discord-ipc-' + attempt);
+    rpcSock = sock;
+    let buf = Buffer.alloc(0), handshook = false;
+    sock.on('connect', () => {
+      try { sock.write(rpcFrame(0, { v: 1, client_id: clientId })); } catch {}
+    });
+    sock.on('data', chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 8) {
+        const op = buf.readUInt32LE(0), len = buf.readUInt32LE(4);
+        if (buf.length < 8 + len) break;
+        const raw = buf.subarray(8, 8 + len).toString('utf8');
+        buf = buf.subarray(8 + len);
+        try {
+          const msg = JSON.parse(raw);
+          if (!handshook && op === 1 && msg.evt === 'READY') {
+            handshook = true;
+            rpcReady = true;
+            rpcLastKey = '';
+            rpcSendLast();
+          }
+        } catch {}
+      }
+    });
+    const fail = () => {
+      if (rpcSock === sock) { rpcSock = null; rpcReady = false; }
+      try { sock.destroy(); } catch {}
+      if (++attempt < 10 && rpcEnabled()) rpcRetryTimer = setTimeout(tryNext, 2000);
+    };
+    sock.on('error', fail);
+    sock.on('close', () => {
+      if (rpcSock === sock) {
+        rpcSock = null; rpcReady = false;
+        if (rpcEnabled()) rpcRetryTimer = setTimeout(rpcConnect, 5000);
+      }
+    });
+  };
+  tryNext();
+}
+function presenceUpdate(p) {
+  if (!rpcEnabled() || !p || !p.title) {
+    rpcLast = null;
+    if (rpcSock && rpcReady) { try { rpcSock.write(rpcFrame(1, { cmd: 'SET_ACTIVITY', args: { pid: process.pid, activity: null }, nonce: crypto.randomUUID() })); } catch {} }
+    return;
+  }
+  const key = [p.title, p.artist || '', p.paused ? 'p' : 'a', Math.round(Number(p.position) || 0)].join('|');
+  if (key === rpcLastKey) return;
+  rpcLastKey = key;
+  const start = Date.now() - Math.round((Number(p.position) || 0) * 1000);
+  const activity = { details: String(p.title).slice(0, 128) };
+  if (p.artist) activity.state = String(p.artist).slice(0, 128);
+  if (p.album) activity.assets = { large_text: String(p.album).slice(0, 128) };
+  if (!p.paused) activity.timestamps = { start, ...(Number(p.duration) > 0 ? { end: start + Math.round(Number(p.duration) * 1000) } : {}) };
+  rpcLast = activity;
+  if (!rpcSock) rpcConnect();
+  else rpcSendLast();
+}
+
 /* ---------------------------------------------------- YouTube Data API v3 */
 function isoToSec(iso) {
   const m = String(iso || '').match(/PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/);
@@ -1322,6 +1426,32 @@ function setupIpc() {
       pendingUpdateFiles: pending,
       logs: diagLog.slice(-50)
     }, null, 2);
+  });
+  ipcMain.on('presence:update', (e, p) => presenceUpdate(p));
+  ipcMain.handle('library:export', async () => {
+    const { canceled, filePath } = await dialog.showSaveDialog(win, { title: 'Экспорт библиотеки Bliss', defaultPath: 'bliss-library.json', filters: [{ name: 'Bliss library', extensions: ['json'] }] });
+    if (canceled || !filePath) return { ok: false };
+    const data = JSON.parse(snapshotStore());
+    data.discord = null; data.google = null; data.soundcloud = null;
+    data.profiles = {}; data.premium = { active: false, since: 0, accountId: '', hwid: '' }; delete data.accessRecord; delete data.room;
+    const payload = { app: 'Bliss', kind: 'bliss-library', version: app.getVersion(), exportedAt: new Date().toISOString(), store: data };
+    await fsp.writeFile(filePath, JSON.stringify(payload, null, 2));
+    return { ok: true, filePath };
+  });
+  ipcMain.handle('library:import', async () => {
+    const { canceled, filePaths } = await dialog.showOpenDialog(win, { title: 'Импорт библиотеки Bliss', filters: [{ name: 'Bliss library', extensions: ['json'] }], properties: ['openFile'] });
+    if (canceled || !filePaths?.length) return { ok: false };
+    try {
+      const payload = JSON.parse(await fsp.readFile(filePaths[0], 'utf8'));
+      const src = payload?.store || payload;
+      for (const k of ['likes', 'playlists', 'history', 'settings', 'localFiles', 'downloads', 'pinned', 'support']) {
+        if (src[k] !== undefined) store[k] = src[k];
+      }
+      saveStore();
+      return { ok: true, likes: (store.likes || []).length, playlists: (store.playlists || []).length };
+    } catch (e) {
+      return { ok: false, error: String(e?.message || e) };
+    }
   });
   ipcMain.handle('auth:sync', async (e, svc) => {
     if (svc === 'google') return syncGoogle();
@@ -1587,7 +1717,8 @@ function setupIpc() {
     return { ok: true, reportId: report.id, ai };
   });
   ipcMain.handle('moderation:list', async () => {
-    await requireAdmin();
+    try { await requireAdmin(); }
+    catch { return []; } // без живой сессии/прав список просто пуст, а не ошибка в логе
     return Array.isArray(store.moderation) ? store.moderation.slice(-50).reverse() : [];
   });
   ipcMain.handle('moderation:decide', async (e, id, decision) => {
@@ -1751,6 +1882,8 @@ app.on('web-contents-created', (event, contents) => {
 
 app.setAppUserModelId('app.bliss.player');
 app.whenReady().then(() => {
+  const loadedStore = loadStore();
+  if (loadedStore) Object.assign(store, loadedStore);
   setupProtocol();
   setupYoutubeWebviewSession();
   setupIpc();

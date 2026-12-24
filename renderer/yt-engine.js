@@ -19,6 +19,7 @@ export function createYtEngine(webview, handlers = {}) {
 
   let volume = 0.8;
   let muted = false;
+  let rate = 1;
   let eq = { enabled: false, gains: Array(10).fill(0) };
 
   const freqData = new Uint8Array(256);
@@ -40,6 +41,7 @@ export function createYtEngine(webview, handlers = {}) {
     if (!domReady) return;
     send('yt:volume', { volume, muted });
     send('yt:eq', eq);
+    send('yt:rate', { rate });
     if (active && currentVid) {
       send('yt:load', {
         vid: currentVid,
@@ -254,6 +256,12 @@ export function createYtEngine(webview, handlers = {}) {
       if (typeof vol === 'number') volume = Math.max(0, Math.min(1, vol));
       if (typeof isMuted === 'boolean') muted = isMuted;
       send('yt:volume', { volume, muted });
+    },
+
+    setRate(nextRate) {
+      const r = Math.max(0.25, Math.min(4, Number(nextRate) || 1));
+      rate = r;
+      send('yt:rate', { rate: r });
     },
 
     setEq(nextEq) {

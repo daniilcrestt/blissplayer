@@ -7,6 +7,7 @@ let activeVid = null;
 let loadSeq = 0;
 let desiredPlaying = false;
 let hostVolume = 0.8;
+let hostRate = 1;
 let hostMuted = false;
 let eqState = { enabled: false, gains: Array(10).fill(0) };
 let endedSentForSeq = -1;
@@ -122,6 +123,12 @@ function applyVolumeToVideo(video) {
   })()`);
 }
 
+function applyRateToVideo(video) {
+  if (!video) return;
+  try { if (Math.abs(video.playbackRate - hostRate) > 0.001) video.playbackRate = hostRate; } catch {}
+  runInPage(`(() => { const p = document.getElementById('movie_player'); try { p && p.setPlaybackRate && p.setPlaybackRate(${hostRate}); } catch {} })()`);
+}
+
 function bindVideoEvents(video) {
   if (!video || video.__blissBound) return;
   video.__blissBound = true;
@@ -137,6 +144,7 @@ function bindVideoEvents(video) {
     }
     tuneYoutubePlayer();
     applyVolumeToVideo(video);
+    applyRateToVideo(video);
     ensureAudioHook(video);
     if (pendingSeek !== null && !isAdShowing() && isFinite(video.duration) && video.duration > 0) {
       video.currentTime = Math.max(0, Math.min(video.duration, pendingSeek));
@@ -171,6 +179,7 @@ function bindVideoEvents(video) {
 
   video.addEventListener('loadedmetadata', () => {
     applyVolumeToVideo(video);
+    applyRateToVideo(video);
     tuneYoutubePlayer();
     if (pendingSeek !== null && !isAdShowing() && isFinite(video.duration) && video.duration > 0) {
       video.currentTime = Math.max(0, Math.min(video.duration, pendingSeek));
@@ -408,6 +417,12 @@ ipcRenderer.on('yt:volume', (e, { volume, muted }) => {
   if (typeof muted === 'boolean') hostMuted = muted;
   const v = getVideo();
   if (v) applyVolumeToVideo(v);
+});
+
+ipcRenderer.on('yt:rate', (e, { rate }) => {
+  if (typeof rate === 'number') hostRate = Math.max(0.25, Math.min(4, rate));
+  const v = getVideo();
+  if (v) applyRateToVideo(v);
 });
 
 ipcRenderer.on('yt:eq', (e, eq) => {

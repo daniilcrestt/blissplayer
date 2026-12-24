@@ -957,4 +957,4 @@ async function resolveLyricsByGenius(choice, track = {}) {
   return null;
 }
 
-module.exports = { resolveLyrics, parseTrackIdentity, searchGeniusCandidates, resolveLyricsByGenius };
+module.exports = { resolveLyrics, parseTrackIdentity, searchGeniusCandidates, resolveLyricsByGenius, parseLrc, buildAutoSyncedFromPlain };

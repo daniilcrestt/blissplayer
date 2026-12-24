@@ -61,7 +61,9 @@ void main(){
 
 export function createTorusScene(canvas, opts = {}) {
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: 'high-performance' });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  const prSteps = [...new Set([Math.min(window.devicePixelRatio || 1, 2), 1.5, 1.25, 1])].sort((x, y) => y - x);
+  let prIdx = 0;
+  renderer.setPixelRatio(prSteps[0]);
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(36, 1, 0.1, 100);
   camera.position.set(0, 0, opts.distance || 6.4);
@@ -135,6 +137,7 @@ export function createTorusScene(canvas, opts = {}) {
   group.rotation.set(opts.tiltX ?? 1.05, 0, opts.tiltZ ?? -0.32);
 
   let level = 0, target = 0, mouseX = 0, mouseY = 0, running = true, raf = 0, last = performance.now(), t = Math.random() * 100;
+  let visible = true, emaMs = 0, cool = 0;
   const onMove = e => { mouseX = e.clientX / innerWidth - 0.5; mouseY = e.clientY / innerHeight - 0.5; };
   window.addEventListener('pointermove', onMove);
 
@@ -147,10 +150,12 @@ export function createTorusScene(canvas, opts = {}) {
   }
   resize();
   const ro = new ResizeObserver(resize); ro.observe(canvas);
+  const io = new IntersectionObserver(es => { visible = es[0].isIntersecting; if (visible) last = performance.now(); });
+  io.observe(canvas);
 
   function frame(now) {
     raf = requestAnimationFrame(frame);
-    if (!running) return;
+    if (!running || !visible) return;
     const dt = Math.min(0.05, (now - last) / 1000); last = now;
     level += (target - level) * 0.12;
     t += dt * (1 + level * 1.5);
@@ -164,7 +169,14 @@ export function createTorusScene(canvas, opts = {}) {
     dust.rotation.y -= dt * 0.03;
     group.rotation.x += (((opts.tiltX ?? 1.05) + mouseY * 0.25) - group.rotation.x) * 0.04;
     group.rotation.y += ((mouseX * 0.35) - group.rotation.y) * 0.04;
+    const t0 = performance.now();
     renderer.render(scene, camera);
+    const dur = performance.now() - t0;
+    emaMs = emaMs ? emaMs * .92 + dur * .08 : dur;
+    if (--cool <= 0) {
+      if (emaMs > 26 && prIdx < prSteps.length - 1) { prIdx++; renderer.setPixelRatio(prSteps[prIdx]); resize(); emaMs = 0; cool = 60; }
+      else if (emaMs < 11 && prIdx > 0) { prIdx--; renderer.setPixelRatio(prSteps[prIdx]); resize(); emaMs = 0; cool = 240; }
+    }
   }
   raf = requestAnimationFrame(frame);
 
@@ -175,6 +187,7 @@ export function createTorusScene(canvas, opts = {}) {
     dispose() {
       cancelAnimationFrame(raf);
       ro.disconnect();
+      io.disconnect();
       window.removeEventListener('pointermove', onMove);
       scene.traverse(obj => {
         if (obj.geometry) obj.geometry.dispose();

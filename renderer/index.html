@@ -149,6 +149,7 @@
           <button class="play-btn" data-ctl="play" title="Играть"><svg class="i ic-play"><use href="#i-play"/></svg><svg class="i ic-pause"><use href="#i-pause"/></svg><span class="spinner"></span></button>
           <button class="icon-btn" data-ctl="next" title="Далее"><svg class="i"><use href="#i-next"/></svg></button>
           <button class="icon-btn" data-ctl="repeat" title="Повтор"><svg class="i"><use href="#i-repeat"/></svg><b class="rep1">1</b></button>
+          <button class="icon-btn ctl-speed" data-ctl="speed" title="Скорость воспроизведения">1x</button>
         </div>
         <div class="pl-progress"><span class="t" id="t-cur">0:00</span><div class="slider has-tip" id="seek"><i class="fill"></i><i class="knob"></i><span class="seek-tip">0:00</span></div><span class="t" id="t-dur">0:00</span></div>
       </div>
@@ -188,12 +189,12 @@
     <div class="pulse-bottom">
       <div class="pulse-lyric-blur"></div>
       <div class="pulse-lyric-wrap" id="pulse-lyric">
-        <div class="ply-track" id="ply-track" style="transform: translateY(-26px)">
-          <div class="ply slot-far" id="ply-spare-top"></div>
-          <div class="ply slot-prev" id="ply-prev"></div>
-          <div class="ply slot-now" id="ply-now"></div>
-          <div class="ply slot-next" id="ply-next"></div>
-          <div class="ply slot-far" id="ply-spare-bottom"></div>
+        <div class="ply-track" id="ply-track" style="transform: translateY(-46px)">
+          <div class="ply slot-far" id="ply-spare-top"><span class="ply-base"></span><span class="ply-fill"></span></div>
+          <div class="ply slot-prev" id="ply-prev"><span class="ply-base"></span><span class="ply-fill"></span></div>
+          <div class="ply slot-now" id="ply-now"><span class="ply-base"></span><span class="ply-fill"></span></div>
+          <div class="ply slot-next" id="ply-next"><span class="ply-base"></span><span class="ply-fill"></span></div>
+          <div class="ply slot-far" id="ply-spare-bottom"><span class="ply-base"></span><span class="ply-fill"></span></div>
         </div>
         <div class="ply-ellipsis" id="ply-ellipsis">• &nbsp; • &nbsp; •</div>
       </div>
@@ -226,6 +227,7 @@
             <button class="play-btn" data-ctl="play" title="Играть"><svg class="i ic-play"><use href="#i-play"/></svg><svg class="i ic-pause"><use href="#i-pause"/></svg><span class="spinner"></span></button>
             <button class="icon-btn" data-ctl="next" title="Далее"><svg class="i"><use href="#i-next"/></svg></button>
             <button class="icon-btn" data-ctl="repeat" title="Повтор"><svg class="i"><use href="#i-repeat"/></svg><b class="rep1">1</b></button>
+          <button class="icon-btn ctl-speed" data-ctl="speed" title="Скорость воспроизведения">1x</button>
           </div>
           <div class="pulse-vol">
             <button class="icon-btn" id="pulse-vol-btn" title="Звук"><svg class="i"><use href="#i-vol"/></svg></button>

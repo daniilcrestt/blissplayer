@@ -56,6 +56,21 @@ jobs:
         run: npm run dist
       - name: Verify packaged public configuration
         run: node scripts/check-package.cjs
+      - name: Smoke install and launch
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $setup = "dist/Bliss-Setup-$version.exe"
+          $proc = Start-Process $setup -ArgumentList '--updated','--force-run' -PassThru
+          if (!$proc.WaitForExit(180000)) { $proc.Kill(); throw 'Installer timed out (possible file-lock dialog)' }
+          if ($proc.ExitCode -ne 0) { throw "Installer exit $($proc.ExitCode)" }
+          $exe = "$env:LOCALAPPDATA\Programs\BlissDesktop\app\Bliss.exe"
+          if (!(Test-Path $exe)) { throw 'Bliss.exe missing after install' }
+          Start-Sleep -Seconds 10
+          $app = Get-Process Bliss -ErrorAction SilentlyContinue
+          if (!$app) { throw 'Bliss did not stay running after install' }
+          $app | Stop-Process -Force
+          if (!(Test-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\BlissDesktop')) { throw 'Uninstall registry entry missing after install' }
       - name: Publish and verify Windows release
         shell: pwsh
         env:

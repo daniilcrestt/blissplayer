@@ -1,11 +1,11 @@
 // Визуальные эффекты Bliss: радиальное «солнце» вокруг обложки и полноэкранный «Пульс».
 const TAU = Math.PI * 2;
 
-export const PULSE_MODES = ['Сфера', 'Шёлк', 'Галактика', 'Рельеф', 'Каскад'];
+export const PULSE_MODES = ['Сфера', 'Шёлк', 'Галактика', 'Каскад'];
 
 /* ------------------------------------------------------------- helpers */
-function fitCanvas(canvas) {
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+function fitCanvas(canvas, cap) {
+  const dpr = Math.min(window.devicePixelRatio || 1, cap ?? (document.body.classList.contains('lowperf') ? 1.25 : 2));
   const w = Math.max(1, Math.round(canvas.clientWidth * dpr));
   const h = Math.max(1, Math.round(canvas.clientHeight * dpr));
   if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
@@ -66,13 +66,24 @@ function clear(ctx, w, h, alpha = 1) {
   ctx.fillStyle = alpha >= 1 ? '#000' : `rgba(0,0,0,${alpha})`;
   ctx.fillRect(0, 0, w, h);
 }
+const glowCache = new Map();
 function glow(ctx, x, y, r, a) {
   if (a <= 0.003) return;
-  const g = ctx.createRadialGradient(x, y, 0, x, y, r);
-  g.addColorStop(0, `rgba(255,255,255,${a})`);
-  g.addColorStop(1, 'rgba(255,255,255,0)');
+  const key = Math.round(r);
+  let g = glowCache.get(key);
+  if (!g) {
+    if (glowCache.size > 64) glowCache.clear();
+    g = ctx.createRadialGradient(0, 0, 0, 0, 0, key);
+    g.addColorStop(0, 'rgba(255,255,255,1)');
+    g.addColorStop(1, 'rgba(255,255,255,0)');
+    glowCache.set(key, g);
+  }
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.globalAlpha = a;
   ctx.fillStyle = g;
-  ctx.fillRect(x - r, y - r, r * 2, r * 2);
+  ctx.fillRect(-r, -r, r * 2, r * 2);
+  ctx.restore();
 }
 
 /* ---------------------------------------- кольцо вокруг обложки (np) */
@@ -80,20 +91,24 @@ export function createCoverRing(canvas, getFreq) {
   const ctx = canvas.getContext('2d');
   const spec = makeSpectrum(64, 1, 130);
   let raf = 0, rot = 0, last = performance.now();
+  let emaMs = 0, cool = 0, idleFlip = false, rq = 1;
+  const RQS = [1, .66, .45];
   function frame(now) {
     raf = requestAnimationFrame(frame);
     if (!canvas.isConnected) return stop();
     const dt = Math.min(0.05, (now - last) / 1000); last = now;
+    const t0 = performance.now();
     const { w, h, dpr } = fitCanvas(canvas);
+    const f = getFreq();
+    if (f.level < 0.02 && (idleFlip = !idleFlip)) return; // покой без музыки — 30 fps вместо 60
     ctx.clearRect(0, 0, w, h);
     resetCtx(ctx);
-    const f = getFreq();
     const S = spec.update(f.data, 0.5, 0.09);
     const cx = w / 2, cy = h / 2, m = Math.min(w, h);
     const r0 = m * 0.348, maxLen = m * 0.07;
     rot += dt * (0.05 + f.level * 0.45);
-    const N = 132;
-    for (let i = 0; i < N; i++) {
+    const N = 132, step = rq > .85 ? 1 : rq > .6 ? 2 : 3;
+    for (let i = 0; i < N; i += step) {
       const u = i / N;
       const k = u < 0.5 ? u * 2 : (1 - u) * 2; // зеркально: низы сверху, верха снизу
       const v = S[Math.min(63, Math.floor(k * 63))];
@@ -117,6 +132,14 @@ export function createCoverRing(canvas, getFreq) {
     glow(ctx, px, py, 14 * dpr, 0.25 + f.level * 0.4);
     ctx.fillStyle = '#fff';
     ctx.beginPath(); ctx.arc(px, py, 2.6 * dpr, 0, TAU); ctx.fill();
+    const dur = performance.now() - t0;
+    emaMs = emaMs ? emaMs * .92 + dur * .08 : dur;
+    const qi = RQS.indexOf(rq);
+    if (emaMs > 60 && qi < RQS.length - 1) { rq = RQS[qi + 1]; emaMs = 0; cool = 45; }
+    else if (--cool <= 0) {
+      if (emaMs > 26 && qi < RQS.length - 1) { rq = RQS[qi + 1]; emaMs = 0; cool = 45; }
+      else if (emaMs < 11 && qi > 0) { rq = RQS[qi - 1]; emaMs = 0; cool = 90; }
+    }
   }
   function stop() { cancelAnimationFrame(raf); }
   raf = requestAnimationFrame(frame);
@@ -156,7 +179,8 @@ function modeSphere() {
       }
       const paths = [new Path2D(), new Path2D(), new Path2D(), new Path2D(), new Path2D()];
       const S = A.S, SN = S.length;
-      for (let i = 0; i < N; i++) {
+      const step = A.q > .85 ? 1 : A.q > .6 ? 2 : 3;
+      for (let i = 0; i < N; i += step) {
         const x = P[i * 3], y = P[i * 3 + 1], z = P[i * 3 + 2];
         const x1 = x * ca - z * sa, z1 = x * sa + z * ca;
         const y1 = y * cb - z1 * sb, z2 = y * sb + z1 * cb;
@@ -200,7 +224,7 @@ function modeSilk() {
       }
       const cy = h * 0.45;
       const amp = h * (0.07 + A.mid * 0.15 + A.bass * 0.1 + A.beat * 0.035);
-      const LINES = 38, M = 170;
+      const LINES = Math.max(14, Math.round(38 * A.q)), M = Math.max(60, Math.round(170 * A.q));
       const S = A.S, SN = S.length;
       ctx.globalCompositeOperation = 'lighter';
       ctx.lineWidth = dpr;
@@ -209,7 +233,7 @@ function modeSilk() {
         const p = i / (LINES - 1);
         for (let j = 0; j <= M; j++) {
           const x = j / M;
-          const env = Math.pow(Math.sin(Math.PI * x), 1.5);
+          const sv = Math.sin(Math.PI * x); const env = sv * Math.sqrt(sv);
           const spec = S[Math.floor(Math.abs(x - 0.5) * 2 * (SN - 1) * 0.7)];
           const a = Math.sin(x * 5.3 + A.t * 0.85) * 0.62 + Math.sin(x * 11.7 - A.t * 1.25) * 0.22 + spec * 0.5 * Math.sin(x * 23 + A.t * 2);
           const b = Math.sin(x * 4.2 - A.t * 0.65 + 2.1) * 0.62 + Math.sin(x * 9.4 + A.t * 1.05 + 1) * 0.22 - spec * 0.45 * Math.sin(x * 19 - A.t * 1.6);
@@ -232,7 +256,7 @@ function modeSilk() {
         const p = i / (LINES - 1);
         for (let j = 0; j <= M; j++) {
           const x = j / M;
-          const env = Math.pow(Math.sin(Math.PI * x), 1.5);
+          const sv = Math.sin(Math.PI * x); const env = sv * Math.sqrt(sv);
           const a = Math.sin(x * 5.3 + A.t * 0.85) * 0.62 + Math.sin(x * 11.7 - A.t * 1.25) * 0.22;
           const b = Math.sin(x * 4.2 - A.t * 0.65 + 2.1) * 0.62 + Math.sin(x * 9.4 + A.t * 1.05 + 1) * 0.22;
           pts[j * 2] = x * w;
@@ -273,7 +297,9 @@ function modeGalaxy() {
       const R = m * 0.36 * (1 + A.bass * 0.05 + A.beat * 0.03);
       const tilt = -0.32, ct = Math.cos(tilt), st = Math.sin(tilt), SQUASH = 0.45;
       ctx.fillStyle = '#fff';
-      for (const s of stars) {
+      const starStep = A.q > .85 ? 1 : 2;
+      for (let si = 0; si < stars.length; si += starStep) {
+        const s = stars[si];
         const tw = 0.15 + 0.5 * (0.5 + 0.5 * Math.sin(A.now * 1.3 + s[2])) * (0.4 + A.high);
         ctx.globalAlpha = tw * 0.5;
         ctx.fillRect(s[0] * w, s[1] * h * 0.85, 1.1 * dpr, 1.1 * dpr);
@@ -282,7 +308,8 @@ function modeGalaxy() {
       glow(ctx, cx, cy, R * 0.9, 0.05 + A.bass * 0.13 + A.beat * 0.05);
       const paths = [new Path2D(), new Path2D(), new Path2D(), new Path2D()];
       const S = A.S, SN = S.length;
-      for (let i = 0; i < N; i++) {
+      const step = A.q > .85 ? 1 : A.q > .6 ? 2 : 3;
+      for (let i = 0; i < N; i += step) {
         const r = rad[i];
         const a = ang0[i] + rot * (1.7 - r * 1.15); // дифференциальное вращение
         const v = S[Math.min(SN - 1, Math.floor(r * SN * 0.85))];
@@ -308,21 +335,12 @@ function modeGalaxy() {
 
 
 // Полотно в логических пикселях, детализация не зависит от масштаба Windows.
-function modeLandscape(relief) {
-  // Предрасчитанное звёздное поле «Рельефа» (раньше считалось заново каждый кадр).
-  const STARS = 219;
-  const starX = new Float32Array(STARS), starY = new Float32Array(STARS), starP = new Float32Array(STARS);
-  let seed = 1234567;
-  const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
-  for (let i = 0; i < STARS; i++) { starX[i] = rnd() - .5; starY[i] = rnd() - .5; starP[i] = rnd() * 6.2832; }
-  const alphaCache = [];
-  const alphaStr = a => { const k = Math.max(0, Math.min(20, Math.round(a * 20))); return alphaCache[k] || (alphaCache[k] = 'rgba(237,232,255,' + (k / 20) + ')'); };
-  let glowCache = null, glowW = 0, lightCache = null, lightW = 0, lightH = 0;
+function modeCascade() {
   // Адаптивное качество: если кадр стабильно длиннее бюджета, сетка грубеет (и восстанавливается, когда полегчает).
   const QS = [1, .72, .52, .38];
   let q = 1, emaMs = 0, cool = 0;
+  let ptsBuf = new Float32Array(0);
   return { draw(g, width, height, dpr, A) {
-    const tStart = performance.now();
     clear(g,width,height);
     g.save();
     g.translate(width/2,height/2);
@@ -330,61 +348,33 @@ function modeLandscape(relief) {
     const {sin,cos,PI}=Math;
     const w=width/dpr,h=height/dpr,r=Math.min(w,h)*.45;
     const t=A.t,p=Math.min(1,.32+A.level*.8+A.mid*.3),beat=A.beat*.6+A.bass*.4;
-    if(relief){
-      if (!glowCache || glowW !== w) {
-        glowCache = g.createRadialGradient(0,0,0,0,0,w*.52);
-        glowCache.addColorStop(0,'#393d52');glowCache.addColorStop(1,'#030303');
-        glowW = w;
-      }
-      g.fillStyle=glowCache;g.fillRect(-w/2,-h/2,w,h);
-      const sPaths=[new Path2D(),new Path2D(),new Path2D(),new Path2D()];
-      for(let i=0;i<STARS;i++){
-        const b=Math.max(0,Math.min(3,((.36+.28*sin(starP[i]+t)-.08)/.56*3)|0));
-        sPaths[b].rect(starX[i]*w,starY[i]*h,1,1);
-      }
-      const sAlphas=[.18,.32,.46,.64];
-      for(let b=0;b<4;b++){ g.fillStyle='rgba(255,255,255,'+sAlphas[b]+')'; g.fill(sPaths[b]); }
-      if (!lightCache || lightW !== w || lightH !== h) {
-        lightCache = g.createLinearGradient(0,-h*.43,0,h*.46);
-        lightCache.addColorStop(0,'white');lightCache.addColorStop(.45,'#cddaff');lightCache.addColorStop(1,'#151521');
-        lightW = w; lightH = h;
-      }
-      g.fillStyle='#040408';g.strokeStyle=lightCache;
-      const ROWS=Math.max(28,Math.round(79*q)), COLS=Math.max(70,Math.round(240*q));
-      const colS=new Float32Array(COLS+1);
-      for(let j=0;j<=COLS;j++) colS[j]=A.S[Math.floor(j*95/COLS)];
-      for(let i=0;i<ROWS;i++){
-        const z=(i+(t*9)%1)/(ROWS-1),v=z*9-t*.8;
-        const rowPow=Math.pow(Math.sin(PI*Math.min(z,1)),.65);
-        g.beginPath();
-        for(let j=0;j<=COLS;j++){
-          const x=j/(COLS/2)-1,u=x*5/(.65+z)+.45*sin(t*.3);
-          const ridge=1-Math.abs(sin(u+.57*sin(1.9*u+v)+.3*cos(v*2)));
-          const detail=.1*cos(8*u+v)+.04*sin(19*u-3*v)+.018*cos(47*u+v);
-          const a=(.26+.74*ridge+detail)*(.65+.35*cos(u*.7-v*.5));
-          const height=a*(.44+p*.35+beat*.09+colS[j]*.13)*rowPow;
-          g.lineTo(x*w*.51,h*(z*z*.88-.05)-r*height*1.68);
-        }
-        g.lineTo(w*.51,h);g.lineTo(-w*.51,h);g.fill();
-        g.globalAlpha=Math.min(1,z*6);g.lineWidth=.65+z*.6;g.stroke();g.globalAlpha=1;
-      }
-    }else{
+
       const ROWS=Math.max(28,Math.round(82*q)), COLS=Math.max(70,Math.round(220*q));
+      if (ptsBuf.length < (COLS + 1) * 2) ptsBuf = new Float32Array((COLS + 1) * 2);
+      const yAt = (x, z, i) => {
+        const v = x * 5 + t - z * 4;
+        return ((z - .5) * 1.11 + (.22 + p * .32 + beat * .09 + A.S[i] * .12) * sin(v + sin(2 * x + t * .38)) * cos(x * 2 + z * 3 - t * .4) + .08 * sin(3 * v + t)) * r;
+      };
       for(let i=0;i<ROWS;i++){
-        const z=i/(ROWS-1);g.beginPath();
-        for(let j=0;j<=COLS;j++){
-          const x=j/(COLS/2)-1,v=x*5+t-z*4;
-          const y=(z-.5)*1.11+(.22+p*.32+beat*.09+A.S[i]*.12)*sin(v+sin(2*x+t*.38))*cos(x*2+z*3-t*.4)+.08*sin(3*v+t);
-          g.lineTo(x*w*.51,y*r);
+        const z=i/(ROWS-1);
+        let n=0;
+        for(let j=0;j<=COLS;j+=2){
+          const x=j/(COLS/2)-1;
+          ptsBuf[n++]=x*w*.51; ptsBuf[n++]=yAt(x,z,i);
         }
-        g.strokeStyle=alphaStr(.18+.8*Math.pow(cos(7*z-t),4));g.lineWidth=.8+z;g.stroke();
+        if (COLS % 2 === 1) { ptsBuf[n++]=w*.51; ptsBuf[n++]=yAt(1,z,i); }
+        g.beginPath();
+        smoothPath(g, ptsBuf.subarray(0, n));
+        g.strokeStyle='rgba(237,232,255,'+(.18+.8*Math.pow(cos(7*z-t),4))+')';g.lineWidth=.8+z;g.stroke();
       }
-    }
     g.restore();
-    const dur = performance.now() - tStart;
-    emaMs = emaMs ? emaMs * .92 + dur * .08 : dur;
-    if (--cool <= 0) {
-      const qi = QS.indexOf(q);
+    // Метрика адаптива — реальный интервал кадров (A.frameMs), а не время JS-вызовов:
+    // канвас записывается асинхронно, растеризация может отставать от JS на десятки мс.
+    const frameMs = A.frameMs || 16.7;
+    emaMs = emaMs ? emaMs * .92 + frameMs * .08 : frameMs;
+    const qi = QS.indexOf(q);
+    if (emaMs > 60 && qi < QS.length - 1) { q = QS[qi + 1]; emaMs = 0; cool = 45; }
+    else if (--cool <= 0) {
       if (emaMs > 26 && qi < QS.length - 1) { q = QS[qi + 1]; emaMs = 0; cool = 45; }
       else if (emaMs < 11 && qi > 0) { q = QS[qi - 1]; emaMs = 0; cool = 90; }
     }
@@ -397,14 +387,22 @@ export function createPulse(canvas, getFreq, getWave) {
   const ctx = canvas.getContext('2d');
   const spec = makeSpectrum(96);
   const beat = makeBeat();
-  const modes = [modeSphere(), modeSilk(), modeGalaxy(), modeLandscape(true), modeLandscape(false)];
-  const A = { bass: 0, mid: 0, high: 0, level: 0, beat: 0, S: spec.out, t: 0, dt: 0, now: 0 };
+  const modes = [modeSphere(), modeSilk(), modeGalaxy(), modeCascade()];
+  const A = { bass: 0, mid: 0, high: 0, level: 0, beat: 0, S: spec.out, t: 0, dt: 0, now: 0, q: 1 };
   let raf = 0, mode = 0, last = performance.now();
+  let deltaEma = 0, lastRaw = 0, cool = 0, idleFlip = false;
+  const QS = [1, .72, .52, .38];
+  const CAPS = [2, 1.5, 1.25, 1];
+  let capDpr = Math.min(window.devicePixelRatio || 1, 2);
 
   function frame(now) {
     raf = requestAnimationFrame(frame);
     const dt = Math.min(0.05, (now - last) / 1000); last = now;
-    const { w, h, dpr } = fitCanvas(canvas);
+    const rawDelta = lastRaw ? Math.min(now - lastRaw, 500) : 16.7;
+    lastRaw = now;
+    deltaEma = deltaEma ? deltaEma * .92 + rawDelta * .08 : rawDelta;
+    A.frameMs = deltaEma;
+    const { w, h, dpr } = fitCanvas(canvas, capDpr);
     const f = getFreq();
     const d = f.data;
     spec.update(d);
@@ -416,9 +414,19 @@ export function createPulse(canvas, getFreq, getWave) {
     A.dt = dt;
     A.now = now / 1000;
     A.t += dt * (0.55 + A.level * 1.6);
+    if (A.level < 0.02 && A.bass < 0.02 && (idleFlip = !idleFlip)) return; // покой без музыки — 30 fps вместо 60
     resetCtx(ctx);
     modes[mode].draw(ctx, w, h, dpr, A, getWave);
     resetCtx(ctx);
+    const qi = QS.indexOf(A.q);
+    if (deltaEma > 60 && qi < QS.length - 1) {
+      A.q = QS[qi + 1]; cool = 45;
+      capDpr = Math.min(window.devicePixelRatio || 1, CAPS[QS.indexOf(A.q)]);
+    } else if (--cool <= 0) {
+      if (deltaEma > 26 && qi < QS.length - 1) { A.q = QS[qi + 1]; cool = 45; }
+      else if (deltaEma < 11 && qi > 0) { A.q = QS[qi - 1]; cool = 90; }
+      capDpr = Math.min(window.devicePixelRatio || 1, CAPS[QS.indexOf(A.q)]);
+    }
   }
 
   function setMode(i) {

@@ -93,10 +93,10 @@ svg .fillme { fill: currentColor; stroke: none; }
 svg .fillbg { fill: var(--bg); }
 
 /* film grain overlay — фирменная «зернистость» Bliss */
-.grain { position: fixed; inset: -50%; pointer-events: none; z-index: 999; opacity: .05;
+.grain { position: fixed; inset: -12%; pointer-events: none; z-index: 999; opacity: .05;
   background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='3' stitchTiles='stitch'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>");
   animation: grain 1.2s steps(6) infinite; }
-@keyframes grain { 0%{transform:translate(0,0)} 20%{transform:translate(-3%,2%)} 40%{transform:translate(2%,-3%)} 60%{transform:translate(-2%,-1%)} 80%{transform:translate(3%,3%)} 100%{transform:translate(0,0)} }
+@keyframes grain { 0%{transform:translate(0,0)} 20%{transform:translate(-4.8%,3.2%)} 40%{transform:translate(3.2%,-4.8%)} 60%{transform:translate(-3.2%,-1.6%)} 80%{transform:translate(4.8%,4.8%)} 100%{transform:translate(0,0)} }
 
 /* ---------------------------------------------------------------- title bar */
 #titlebar { position: fixed; top: 0; left: 0; right: 0; height: 34px; z-index: 500; display: flex; pointer-events: none; }
@@ -301,10 +301,10 @@ body.wave .hero-ring { opacity: 1; }
 .bars { display: none; gap: 2px; align-items: flex-end; height: 14px; }
 .trk.current .bars { display: flex; }
 .trk.current .trk-n span, .trk.current:hover .trk-n .i { display: none; }
-.bars i { width: 3px; background: rgb(var(--tone-255)); border-radius: 1px; animation: bar 1s ease-in-out infinite; }
+.bars i { width: 3px; height: 14px; transform: scaleY(.28); transform-origin: bottom; background: rgb(var(--tone-255)); border-radius: 1px; animation: bar 1s ease-in-out infinite; }
 .bars i:nth-child(2) { animation-delay: -.4s; } .bars i:nth-child(3) { animation-delay: -.7s; }
 body:not(.playing) .bars i { animation-play-state: paused; }
-@keyframes bar { 0%,100% { height: 4px; } 50% { height: 14px; } }
+@keyframes bar { 0%,100% { transform: scaleY(.28); } 50% { transform: scaleY(1); } }
 
 .empty { padding: 50px 10px; text-align: center; color: var(--dim); display: flex; flex-direction: column; align-items: center; gap: 12px; }
 .empty .glyph { width: 66px; height: 66px; border-radius: 50%; border: 1px dashed var(--line-2); display: grid; place-items: center; margin-bottom: 6px; }
@@ -449,7 +449,7 @@ body.playing .np-cover { transform: scale(1.02); }
 
 /* settings */
 .set-group { border: 1px solid var(--line); border-radius: 22px; padding: 6px 20px; margin-bottom: 14px; background: rgb(var(--tone-255) / 0.02); }
-.set-row { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 16px 0; border-bottom: 1px solid var(--line); }
+.set-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 20px; padding: 16px 0; border-bottom: 1px solid var(--line); }
 .set-row:last-child { border-bottom: 0; }
 .set-row b { display: block; font-weight: 700; }
 .set-row small { color: var(--dim); font-size: 12.5px; display: block; margin-top: 3px; }
@@ -493,7 +493,13 @@ body.playing .np-cover { transform: scale(1.02); }
 .ly-sync-btn:hover { color: var(--text); background: var(--surface-2); }
 .search-clear { width: 28px; height: 28px; border-radius: 9px; display: grid; place-items: center; color: var(--dim); }
 .search-clear:hover { color: var(--text); background: var(--surface-3); }
-.set-actions { display: flex; gap: 8px; flex-wrap: wrap; flex: none; }
+.set-actions { display: flex; gap: 8px; flex-wrap: wrap; flex: 1 1 220px; justify-content: flex-end; min-width: 0; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+  #player, #popover, #menu, #modal, #mini, #tabbar, .pulse-dock, .pulse-lyric-blur { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
+}
+/* Класс lowperf НЕ срезает визуал: он только сигналит JS-оптимизациям (троттлинг опросов, кап DPR).
+   Картинка и анимации остаются как задумано; экономия — на объёме вычислений, а не на красоте. */
 .pl-add-card { border-style: dashed; opacity: .82; justify-content: center; text-align: center; min-height: 114px; }
 .pl-add-card:hover { opacity: 1; }
 .setup-err { color: rgb(var(--tone-244-warm)); margin-top: 18px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 13px; }
@@ -548,28 +554,41 @@ body.playing .np-cover { transform: scale(1.02); }
 /* Размытое гало за строками: backdrop-filter блюрит анимацию только позади текста,
    а радиальная маска гасит эффект к краям эллипса — без видимой кромки плашки
    (прямоугольный backdrop на самом wrap раньше давал ступеньку сквозь точки). */
-.pulse-lyric-blur { position: absolute; z-index: -1; top: 2px; left: 50%; transform: translateX(-50%); width: min(96vw, 780px); height: 112px; border-radius: 60px; pointer-events: none; backdrop-filter: blur(14px) brightness(.82); -webkit-backdrop-filter: blur(14px) brightness(.82); -webkit-mask-image: radial-gradient(58% 92% at 50% 50%, rgb(var(--tone-0) / 0.65) 42%, transparent 76%); mask-image: radial-gradient(58% 92% at 50% 50%, rgb(var(--tone-0) / 0.65) 42%, transparent 76%); }
+.sel-check { position: absolute; inset: 0; margin: auto; width: 22px; height: 22px; border-radius: 7px; border: 1px solid var(--line-2); display: grid; place-items: center; color: transparent; background: var(--surface-2); opacity: 0; transition: opacity .15s, background .15s, color .15s; cursor: pointer; }
+.sel-check .i { width: 13px; height: 13px; }
+.trk-n { position: relative; }
+.trk:hover .sel-check, .trk.selected .sel-check { opacity: 1; }
+.sel-check.on { background: #fff; color: #000; border-color: #fff; opacity: 1; }
+.trk.selected { background: rgb(var(--tone-255) / 0.06); }
+.trk:hover .trk-n > span, .trk.selected .trk-n > span { opacity: 0; }
+#sel-bar { position: fixed; left: 50%; transform: translateX(-50%); bottom: 96px; z-index: 650; display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 99px; background: rgb(var(--tone-18) / 0.95); border: 1px solid var(--line-2); backdrop-filter: blur(18px); box-shadow: 0 24px 70px -20px rgb(var(--tone-0) / 0.95); max-width: 94vw; flex-wrap: wrap; justify-content: center; }
+#sel-bar[hidden] { display: none !important; }
+#sel-count { font-size: 12.5px; font-weight: 700; padding: 0 6px; white-space: nowrap; }
+.lib-folder-head { display: flex; align-items: center; gap: 8px; padding: 10px 10px 4px; font-size: 10.5px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; color: var(--dimmer); cursor: pointer; user-select: none; }
+.lib-folder-head .i { width: 14px; height: 14px; flex: none; }
+.lib-folder-head span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lib-folder-head small { letter-spacing: 0; text-transform: none; }
+.pulse-lyric-blur { position: absolute; z-index: -1; top: 2px; left: 50%; transform: translateX(-50%); width: min(96vw, 780px); height: 150px; border-radius: 60px; pointer-events: none; background: radial-gradient(58% 92% at 50% 50%, rgb(var(--tone-0) / 0.42), transparent 76%); -webkit-mask-image: radial-gradient(58% 92% at 50% 50%, rgb(var(--tone-0) / 0.65) 42%, transparent 76%); mask-image: radial-gradient(58% 92% at 50% 50%, rgb(var(--tone-0) / 0.65) 42%, transparent 76%); }
 /* Локальная подложка под сами строки поверх блюра: слегка гасит точки под буквами.
    Плашка намеренно полупрозрачная — анимация за текстом остаётся живой. */
-.pulse-lyric-wrap { position: relative; width: min(90vw, 660px); height: 78px; overflow: hidden; pointer-events: auto; --ply-dur: .85s; --ply-ease: cubic-bezier(.83, 0, .17, 1); background: radial-gradient(120% 170% at 50% 50%, rgb(var(--tone-0) / 0.52) 0%, rgb(var(--tone-0) / 0.44) 55%, rgb(var(--tone-0) / 0.2) 82%, transparent 100%); animation: plyBob 9s ease-in-out infinite alternate; }
-@keyframes plyBob { from { transform: translateY(1px); } to { transform: translateY(-2px); } }
+.pulse-lyric-wrap { position: relative; width: min(92vw, 760px); height: calc(var(--ply-slot) * 3); overflow: hidden; pointer-events: auto; --ply-dur: .85s; --ply-ease: cubic-bezier(.83, 0, .17, 1); --ply-slot: 46px; background: radial-gradient(120% 170% at 50% 50%, rgb(var(--tone-0) / 0.52) 0%, rgb(var(--tone-0) / 0.44) 55%, rgb(var(--tone-0) / 0.2) 82%, transparent 100%); }
 @media (prefers-reduced-motion: reduce) { .pulse-lyric-wrap { animation: none; } }
 /* Мгновенная перестановка ролей/текстов без переходов (seek, доводка шага). */
 .pulse-lyric-wrap.ply-instant .ply, .pulse-lyric-wrap.ply-instant .ply-track { transition: none !important; }
 /* Симметричная плавная кривая вместо --ease (резкий старт): строка мягко уходит
    и мягко оседает в центре. Длительность --ply-dur выставляет JS под паузу между строками. */
-.ply-track { display: flex; flex-direction: column; transition: transform var(--ply-dur, .7s) var(--ply-ease, cubic-bezier(.83, 0, .17, 1)), filter .3s ease-in-out; will-change: transform, filter; }
-/* Блюр движения: только пока строки едут (.ply-rolling ставит JS на время шага).
-   В покое filter нет — сам текст остаётся резким. */
-.pulse-lyric-wrap.ply-rolling .ply-track { filter: blur(1.3px); }
-.ply { height: 26px; flex: none; display: flex; align-items: center; justify-content: center; font-family: var(--display); font-weight: 500; text-shadow: 0 1px 2px rgb(var(--tone-0) / 0.95), 0 0 16px rgb(var(--tone-0) / 0.9); max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; line-height: 1.25; transition: font-size var(--ply-dur, .7s) var(--ply-ease, cubic-bezier(.83, 0, .17, 1)), color var(--ply-dur, .7s) var(--ply-ease, cubic-bezier(.83, 0, .17, 1)), opacity var(--ply-dur, .7s) var(--ply-ease, cubic-bezier(.83, 0, .17, 1)), filter var(--ply-dur, .7s) var(--ply-ease, cubic-bezier(.83, 0, .17, 1)), font-weight var(--ply-dur, .7s) var(--ply-ease, cubic-bezier(.83, 0, .17, 1)), text-shadow var(--ply-dur, .7s) var(--ply-ease, cubic-bezier(.83, 0, .17, 1)); filter: blur(.4px); }
-.ply.slot-prev { font-size: 13px; color: rgb(var(--tone-255) / 0.5); font-weight: 400; opacity: .85; filter: blur(.25px); }
-/* Тёмная обводка вместо белого свечения: белое сияние вокруг белых букв сливалось с белыми точками анимации. */
-.ply.slot-now { font-size: 18px; color: rgb(var(--tone-255)); font-weight: 600; opacity: 1; filter: blur(0px); text-shadow: 0 1px 3px rgb(var(--tone-0) / 0.95), 0 0 24px rgb(var(--tone-0) / 0.92); }
-.ply.slot-next { font-size: 13px; color: rgb(var(--tone-255) / 0.5); font-weight: 400; opacity: .85; filter: blur(.25px); }
-/* Дальняя строка за краем wrap: входит в кадр, растворяясь из сильного блюра и прозрачности. */
-.ply.slot-far { font-size: 13px; color: rgb(var(--tone-255) / 0.5); font-weight: 400; opacity: 0; filter: blur(3.5px); }
-.ply-ellipsis { position: absolute; left: 0; right: 0; top: 26px; height: 26px; display: flex; align-items: center; justify-content: center; font-family: var(--display); font-size: 18px; font-weight: 600; color: rgb(var(--tone-255) / 0.5); text-shadow: 0 1px 3px rgb(var(--tone-0) / 0.95), 0 0 24px rgb(var(--tone-0) / 0.92); opacity: 0; pointer-events: none; transition: opacity .3s var(--ease); }
+.ply-track { display: flex; flex-direction: column; transition: transform var(--ply-dur, .7s) var(--ply-ease, cubic-bezier(.83, 0, .17, 1)); will-change: transform; }
+.ply { position: relative; height: var(--ply-slot); flex: none; display: flex; align-items: center; justify-content: center; font-family: var(--display); font-size: clamp(19px, 2.8vw, 27px); font-weight: 650; color: rgb(var(--tone-255) / 0.62); text-shadow: 0 1px 2px rgb(var(--tone-0) / 0.45); max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; line-height: 1.15; transition: transform var(--ply-dur, .7s) var(--ply-ease, cubic-bezier(.83, 0, .17, 1)), color var(--ply-dur, .7s) var(--ply-ease, cubic-bezier(.83, 0, .17, 1)), opacity var(--ply-dur, .7s) var(--ply-ease, cubic-bezier(.83, 0, .17, 1)); }
+.ply.slot-prev { color: rgb(var(--tone-255) / 0.42); opacity: .9; }
+/* Текущая строка (стиль Spotify): крупнее за счёт transform-scale (композитор, без layout),
+   спетая часть залита белым через clip-path (.ply-now-fill). */
+.ply.slot-now { transform: scale(1.28); font-weight: 800; opacity: 1; }
+.ply.slot-next { color: rgb(var(--tone-255) / 0.62); opacity: .9; }
+/* Дальняя строка за краем wrap: входит в кадр, растворяясь из прозрачности. */
+.ply.slot-far { color: rgb(var(--tone-255) / 0.42); opacity: 0; }
+.ply-base { position: relative; }
+.ply-fill { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #fff; clip-path: inset(0 100% 0 0); pointer-events: none; }
+.ply-ellipsis { position: absolute; left: 0; right: 0; top: var(--ply-slot); height: var(--ply-slot); display: flex; align-items: center; justify-content: center; font-family: var(--display); font-size: clamp(20px, 3vw, 30px); font-weight: 700; color: rgb(var(--tone-255) / 0.5); text-shadow: 0 1px 2px rgb(var(--tone-0) / 0.45); opacity: 0; pointer-events: none; transition: opacity .3s var(--ease); }
 .ply-ellipsis.show { opacity: 1; animation: ellipsisPulse 1.6s ease-in-out infinite; }
 @keyframes ellipsisPulse { 0%, 100% { color: rgb(var(--tone-255) / 0.35); opacity: .5; } 50% { color: rgb(var(--tone-255)); opacity: 1; } }
 .pulse-dock { pointer-events: auto; width: min(94vw, 660px); background: rgb(var(--tone-15) / 0.78); border: 1px solid var(--line-2); border-radius: 26px; padding: 14px 18px 15px; backdrop-filter: blur(24px); box-shadow: 0 24px 70px -20px rgb(var(--tone-0) / 0.95); display: flex; flex-direction: column; gap: 8px; }
@@ -588,6 +607,9 @@ body.playing .np-cover { transform: scale(1.02); }
 .pulse-ctl .play-btn { width: 48px; height: 48px; }
 .pulse-ctl .play-btn .i { width: 20px; height: 20px; }
 .pulse-ctl .icon-btn .i { width: 19px; height: 19px; }
+.ctl-speed { font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.ctl-speed.on::after { display: none; }
+.ctl-speed.on { background: var(--surface-3); }
 .pulse-vol { display: flex; align-items: center; justify-content: flex-end; gap: 4px; }
 .pulse-vol .slider { max-width: 106px; }
 

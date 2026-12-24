@@ -61,6 +61,8 @@ async function reloadStore() {
     // The open equalizer edits this same object during asynchronous library refreshes.
     if (winEq && fresh.settings && state.store.settings?.eq) fresh.settings.eq = state.store.settings.eq;
     Object.assign(state.store, fresh);
+    applyPerformanceMode();
+    applyRate(state.store.settings?.playbackRate || 1, false);
   } catch {}
 }
 function plCardHtml(pl, withBadge = false) {
@@ -187,6 +189,9 @@ const state = {
   lastPrefetchId: null,
   listContexts: {},
   currentTracksMap: new Map(),
+  selTracks: new Set(),
+  selAnchor: null,
+  closedFolders: new Set(),
   setupProgressBound: false
 };
 
@@ -375,7 +380,16 @@ function applyEq() {
   });
 }
 
+let _freqCacheAt = 0, _freqCacheVal = null;
 function getFreq() {
+  const nowMs = performance.now();
+  if (_freqCacheVal && nowMs - _freqCacheAt < 20) return _freqCacheVal; // несколько вызовов за кадр — один анализ вместо трёх
+  const result = getFreqRaw();
+  _freqCacheAt = nowMs;
+  _freqCacheVal = result;
+  return result;
+}
+function getFreqRaw() {
   if (state.backend === 'yt') return ytEngine.getFreq();
   if (!analyser || audio.paused) {
     smoothLevel *= 0.9;
@@ -397,11 +411,115 @@ function getWave() {
   return waveBuf;
 }
 
+/* Сессия: очередь/позиция/скорость переживают перезапуск (продолжить с того же места). */
+let sessionSaveTimer = null;
+function captureSession() {
+  if (!state.current || !state.queue.length) return;
+  state.store.session = {
+    queue: state.queue.map(stripTrack),
+    index: state.index,
+    position: curTime(),
+    savedAt: Date.now()
+  };
+  save('session');
+}
+function captureSessionSoon() {
+  clearTimeout(sessionSaveTimer);
+  sessionSaveTimer = setTimeout(captureSession, 400);
+}
+function restoreSession() {
+  const s = state.store.session;
+  if (!s || !Array.isArray(s.queue) || !s.queue.length || state.current) return;
+  const idx = Math.max(0, Math.min(Number(s.index) || 0, s.queue.length - 1));
+  state.origQueue = s.queue.slice();
+  state.queue = s.queue.slice();
+  state.index = idx;
+  state.shuffle = false;
+  loadAndPlay(state.queue[idx], { pos: Number(s.position) || 0, playing: false });
+}
+setInterval(() => {
+  const playing = state.backend === 'yt' ? !ytEngine.paused : !audio.paused;
+  if (state.current && playing) captureSession();
+}, 10000);
+window.addEventListener('beforeunload', () => captureSession());
+
+const SPEED_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2];
+function syncSpeedButtons() {
+  const r = state.playbackRate || 1;
+  $$('[data-ctl="speed"]').forEach(b => { b.textContent = r + 'x'; b.classList.toggle('on', r !== 1); });
+}
+function applyRate(rate, persist = true) {
+  const r = SPEED_RATES.includes(rate) ? rate : 1;
+  state.playbackRate = r;
+  try { audio.playbackRate = r; } catch {}
+  if (state.backend === 'yt') ytEngine.setRate?.(r);
+  if (persist) { state.store.settings.playbackRate = r; saveSettings(); }
+  syncSpeedButtons();
+}
+function cycleSpeed() {
+  const i = SPEED_RATES.indexOf(state.playbackRate || 1);
+  const next = SPEED_RATES[(i + 1) % SPEED_RATES.length];
+  applyRate(next);
+  toast(`Скорость: ${next}x`);
+}
+function setLyricLineTiming(idx) {
+  const d = state.lyricsData;
+  if (!d?.synced || !Number.isInteger(idx) || idx < 0 || idx >= d.synced.length || !state.current) return;
+  let t = curTime();
+  const prev = idx > 0 ? Number(d.synced[idx - 1]?.t) || 0 : 0;
+  const nextT = idx + 1 < d.synced.length ? Number(d.synced[idx + 1]?.t) : curDuration();
+  if (isFinite(nextT) && nextT > 0) t = Math.min(t, Math.max(prev + 0.05, nextT - 0.05));
+  t = Math.max(prev + 0.05, t);
+  d.synced[idx].t = +t.toFixed(2);
+  d.aligned = true; // ручная правка замораживает авто-рефит
+  const trackId = state.current.id;
+  state.store.settings.lyricEdits = state.store.settings.lyricEdits || {};
+  let arr = state.store.settings.lyricEdits[trackId];
+  if (!Array.isArray(arr) || arr.length !== d.synced.length) arr = d.synced.map(l => Number(l.t) || 0);
+  arr[idx] = +t.toFixed(2);
+  state.store.settings.lyricEdits[trackId] = arr;
+  syncLyricTime._edits = arr;
+  saveSettings();
+  state.activeLyricIdx = -1;
+  syncLyricTime();
+  toast('Тайминг строки сохранён');
+}
+
+function notifyPresence() {
+  const t = state.current;
+  if (!t) { bliss.presence?.update(null); return; }
+  const paused = state.backend === 'yt' ? !!ytEngine.paused : audio.paused;
+  bliss.presence?.update({ title: t.title || '', artist: t.artist || '', album: t.album || '', duration: curDuration(), position: curTime(), paused });
+}
+
 /* ----------------------------------------------------------- persistence */
 function save(key) {
   bliss.store.set(key, state.store[key]).catch(() => {});
 }
 function saveSettings() { save('settings'); }
+
+/* Производительность: auto — замер кадра на старте, low — упрощённые анимации, full — без ограничений. */
+let perfAutoLow = null, perfDetecting = false;
+function applyPerformanceMode() {
+  const mode = state.store.settings?.performance || 'auto';
+  if (mode === 'low') { document.body.classList.add('lowperf'); return; }
+  if (mode === 'full') { document.body.classList.remove('lowperf'); return; }
+  if (perfAutoLow !== null) { document.body.classList.toggle('lowperf', perfAutoLow); return; }
+  if (perfDetecting) return;
+  perfDetecting = true;
+  let frames = 0, acc = 0, last = performance.now();
+  const step = now => {
+    const d = now - last; last = now;
+    if (d < 100) { acc += d; frames++; }
+    if (frames >= 90) {
+      perfAutoLow = acc / frames > 24;
+      if (perfAutoLow) document.body.classList.add('lowperf');
+      return;
+    }
+    requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
 
 async function refreshCachedIds() {
   try { state.cachedIds = new Set(await bliss.cache.list()); } catch {}
@@ -588,6 +706,8 @@ async function loadAndPlay(track, roomStart = null) {
   if (state.panelOpen && state.panelTab !== 'lyrics') renderPanel();
   fetchLyricsFor(track);
   updateMediaSession(track);
+  notifyPresence();
+  captureSessionSoon();
 
   try {
     // 1. Проверяем, скачан ли трек уже для оффлайна (или это локальный файл)
@@ -671,6 +791,8 @@ async function togglePlay() {
     if (ytEngine.paused) ytEngine.play();
     else ytEngine.pause();
     publishRoomState();
+    notifyPresence();
+    captureSession();
     return;
   }
   ensureAudioGraph();
@@ -1127,7 +1249,7 @@ function lyricsHeaderMarkup(d) {
 }
 
 function fitAutoSyncedDuration(d) {
-  if (!d || !d.autoSynced || !Array.isArray(d.synced) || !d.synced.length) return false;
+  if (!d || !d.autoSynced || d.aligned || !Array.isArray(d.synced) || !d.synced.length) return false;
   const dur = curDuration();
   if (!(dur > 10) || Math.abs((d.syncedForDur || 0) - dur) <= 1.2) return false;
   const introFrac = d.startsWithIntro ? 0.032 : 0.062;
@@ -1555,7 +1677,7 @@ function setOffsetSecAbs(val) {
    уходящие строки к тому моменту за краем wrap (обрезаны overflow:hidden),
    поэтому такой возврат не виден. Раньше классы были привязаны к позициям,
    и стиль строки прыгал в момент возврата — отсюда рывок. */
-const PLY_SLOT = 26;
+const PLY_SLOT = 46;
 const PLY_IDS = ['#ply-spare-top', '#ply-prev', '#ply-now', '#ply-next', '#ply-spare-bottom'];
 const PLY_REST_ROLES = ['slot-far', 'slot-prev', 'slot-now', 'slot-next', 'slot-far'];
 let plyLastIdx = null;
@@ -1569,17 +1691,63 @@ function plyText(i) {
   return (d && i >= 0 && i < d.synced.length) ? (d.synced[i]?.text || '') : '';
 }
 
+/* Длинные строки ужимаем по шрифту под ширину слота, чтобы не вылезали за кадр (как в Spotify).
+   Ширину меряем canvas measureText: scrollWidth у flex-слота сжимается и врёт. Запас — под scale(1.28) текущей строки. */
+const plyMeasureCtx = document.createElement('canvas').getContext('2d');
+function fitPlyLines() {
+  for (const id of PLY_IDS) {
+    const el = $(id);
+    if (!el) continue;
+    const text = el.querySelector('.ply-base')?.textContent || el.textContent;
+    if (!text.trim()) continue;
+    el.style.fontSize = '';
+    const cs = getComputedStyle(el);
+    const base = parseFloat(cs.fontSize);
+    plyMeasureCtx.font = `${cs.fontWeight} ${base}px ${cs.fontFamily}`;
+    const tw = plyMeasureCtx.measureText(text).width * 1.28;
+    const cw = el.clientWidth;
+    if (cw > 0 && tw > cw) el.style.fontSize = Math.max(11, Math.floor(base * cw / tw)) + 'px';
+  }
+}
+let fitResizeTimer = null;
+window.addEventListener('resize', () => {
+  clearTimeout(fitResizeTimer);
+  fitResizeTimer = setTimeout(fitPlyLines, 150);
+});
+
 function plySetTexts(topText, prevText, curText, nextText, bottomText) {
-  const set = (id, v) => { const el = $(id); if (el) el.textContent = v || ''; };
-  set('#ply-spare-top', topText);
-  set('#ply-prev', prevText);
-  set('#ply-now', curText);
-  set('#ply-next', nextText);
-  set('#ply-spare-bottom', bottomText);
+  const vals = [topText, prevText, curText, nextText, bottomText];
+  PLY_IDS.forEach((id, i) => {
+    const el = $(id);
+    if (!el) return;
+    const base = el.querySelector('.ply-base'), fill = el.querySelector('.ply-fill');
+    if (base && fill) {
+      base.textContent = vals[i] || '';
+      fill.textContent = vals[i] || '';
+      fill.style.transition = 'none';
+      fill.style.clipPath = 'inset(0 100% 0 0)';
+      void fill.offsetWidth;
+      fill.style.transition = '';
+    } else {
+      el.textContent = vals[i] || '';
+    }
+  });
+  fitPlyLines();
 }
 
 function plySetRoles(roles) {
   PLY_IDS.forEach((id, i) => { const el = $(id); if (el) el.className = 'ply ' + roles[i]; });
+  // Заливка живёт только в слоте с ролью slot-now; у остальных слотов сбрасываем мгновенно,
+  // иначе белый прогресс «сползает» по предыдущей строке во время перелистывания.
+  PLY_IDS.forEach((id, i) => {
+    if (roles[i] === 'slot-now') return;
+    const fill = $(id)?.querySelector('.ply-fill');
+    if (!fill) return;
+    fill.style.transition = 'none';
+    fill.style.clipPath = 'inset(0 100% 0 0)';
+    void fill.offsetWidth;
+    fill.style.transition = '';
+  });
 }
 
 /* Мгновенно выставить состояние покоя для idx: тексты, роли и transform атомарно,
@@ -1624,7 +1792,7 @@ function plyStepDuration(idx, dir) {
   const cur = Number(d?.synced?.[idx]?.t);
   const other = Number(d?.synced?.[idx - dir]?.t);
   const gap = Number.isFinite(cur) && Number.isFinite(other) ? Math.abs(cur - other) : 0;
-  return Math.round(Math.min(950, Math.max(450, (gap || 1.2) * 650)));
+  return Math.round(Math.min(950, Math.max(230, (gap || 1.2) * 650)));
 }
 
 function plyStep(dir, idx) {
@@ -1667,24 +1835,97 @@ function updatePulseLyrics(prevText, curText, nextText, idx) {
   plyStep(idx > last ? 1 : -1, idx);
 }
 
+/* Выравнивание авто-таймингов по вокальной энергии (без нейросетей): собираем огибающую
+   мид-диапазона во время воспроизведения и сдвигаем старты строк к ближайшим вокальным атакам. */
+let vocalAlign = null;
+function sampleVocalEnergy(d, t) {
+  const data = getFreq().data;
+  let mid = 0;
+  for (let i = 15; i <= 50; i++) mid += data[i] || 0;
+  mid /= 36 * 255;
+  if (!vocalAlign || vocalAlign.trackId !== state.current?.id) {
+    vocalAlign = { trackId: state.current?.id, samples: [], ema: mid, lastRecompute: 0 };
+  }
+  const st = vocalAlign;
+  st.ema += (mid - st.ema) * 0.35;
+  const lastS = st.samples[st.samples.length - 1];
+  if (lastS && t < lastS.t - 2) st.samples.length = 0; // перемотка назад — собранная история недействительна
+  if (!lastS || t - lastS.t >= 0.1) st.samples.push({ t, e: st.ema });
+  if (st.samples.length > 3600) st.samples.splice(0, 600);
+  if (t - st.lastRecompute > 4 && st.samples.length > 40) {
+    st.lastRecompute = t;
+    realignAutoSynced(d, st.samples);
+  }
+}
+function realignAutoSynced(d, samples) {
+  let maxE = 0;
+  for (const s of samples) if (s.e > maxE) maxE = s.e;
+  if (maxE < 0.05 || !(curDuration() > 10)) return;
+  const thr = maxE * 0.35;
+  const onsets = [];
+  let below = true, belowSince = samples[0].t;
+  for (const s of samples) {
+    if (s.e < thr) { if (!below) { below = true; belowSince = s.t; } }
+    else if (below && s.t - belowSince >= 0.7) { onsets.push(s.t); below = false; }
+  }
+  if (onsets.length < 3) return;
+  let prev = -1, changed = false;
+  for (let i = 0; i < d.synced.length; i++) {
+    const line = d.synced[i];
+    if (!line.text) continue;
+    const pred = Number(line.t) || 0;
+    let best = null, bd = Infinity;
+    for (const o of onsets) { const dd = Math.abs(o - pred); if (dd < bd) { bd = dd; best = o; } }
+    let nt = (best !== null && bd <= 2.5) ? Math.max(0, best - 0.08) : pred;
+    if (nt <= prev) nt = pred;
+    if (nt !== pred) { line.t = +nt.toFixed(2); changed = true; }
+    prev = Number(line.t) || 0;
+  }
+  if (changed) {
+    d.aligned = true;
+    state.activeLyricIdx = -1;
+  }
+}
+
+let plyFillRaf = 0, plyFillLast = '';
+function updatePlyFill(idx) {
+  const fill = document.querySelector('.ply.slot-now .ply-fill');
+  const d = state.lyricsData;
+  if (!fill || !d || !d.synced || idx < 0 || idx >= d.synced.length) return;
+  const start = Number(d.synced[idx]?.t) || 0;
+  const end = idx + 1 < d.synced.length ? Number(d.synced[idx + 1]?.t) : start + 4;
+  const t = curTime() + 0.15 + getOffsetSec();
+  const pr = end > start ? Math.max(0, Math.min(1, (t - start) / (end - start))) : 1;
+  const clip = `inset(0 ${(1 - pr) * 100}% 0 0)`;
+  if (clip !== plyFillLast) { plyFillLast = clip; fill.style.clipPath = clip; }
+}
+/* Заливка ведётся своим rAF-циклом в пульсе: бэкенды шлют timeupdate лишь 4-5 раз/сек,
+   отчего заливка дёргалась ступенями. */
+function plyFillLoop() {
+  plyFillRaf = requestAnimationFrame(plyFillLoop);
+  updatePlyFill(state.activeLyricIdx);
+}
+
 function syncLyricTime() {
   const d = state.lyricsData;
   if (!d || !d.synced || !d.synced.length) return;
-  fitAutoSyncedDuration(d);
-  // Apply manually edited timings if any
+  const fitted = fitAutoSyncedDuration(d);
+  // Apply manually edited timings if any (не пересчитываем каждый кадр — только при смене правок или рефите)
   const trackId = state.current?.id;
   const edits = (state.store.settings.lyricEdits || {})[trackId];
-  if (edits && Array.isArray(edits)) {
+  if (edits && Array.isArray(edits) && (edits !== syncLyricTime._edits || fitted)) {
+    syncLyricTime._edits = edits;
     edits.forEach((tv, i) => { if (d.synced[i]) d.synced[i].t = Number(tv) || 0; });
   }
   const offset = getOffsetSec();
   const t = curTime() + 0.15 + offset;
+  if (d.autoSynced && !d.aligned) sampleVocalEnergy(d, t);
   let idx = -1;
   for (let i = 0; i < d.synced.length; i++) {
     if (d.synced[i].t <= t) idx = i;
     else break;
   }
-  if (idx === state.activeLyricIdx) return;
+  if (idx === state.activeLyricIdx) { updatePlyFill(idx); return; }
   state.activeLyricIdx = idx;
 
   const plyEll = $('#ply-ellipsis');
@@ -1704,6 +1945,7 @@ function syncLyricTime() {
   }
 
   updatePulseLyrics(prevText, curText, nextText, idx);
+  updatePlyFill(idx);
   if (plyEll) plyEll.classList.toggle('show', inPause);
 
   const autoScroll = performance.now() - state.lyricUserScrollAt > 3500;
@@ -1925,6 +2167,134 @@ function renderProfile() {
   }
 }
 
+function playlistTracks(pl) {
+  if (!pl) return [];
+  if (!pl.smart) return pl.tracks || [];
+  if (pl.smart.type === 'liked-recent') return state.store.likes.slice(0, 50);
+  if (pl.smart.type === 'artist') {
+    const needle = String(pl.smart.artist || '').trim().toLowerCase();
+    if (!needle) return [];
+    const seen = new Set(), out = [];
+    const pool = [...state.store.likes, ...state.store.playlists.flatMap(p => p.tracks || []), ...state.store.localFiles];
+    for (const t of pool) {
+      if (seen.has(t.id) || !String(t.artist || '').toLowerCase().includes(needle)) continue;
+      seen.add(t.id);
+      out.push(t);
+      if (out.length >= 100) break;
+    }
+    return out;
+  }
+  return pl.tracks || [];
+}
+
+function selSet() { return (state.selTracks ||= new Set()); }
+function selTracksList() { return [...selSet()].map(id => state.currentTracksMap.get(id)).filter(Boolean); }
+function refreshSelRows() {
+  const set = selSet();
+  $$('.trk[data-id]').forEach(el => {
+    const on = set.has(el.dataset.id);
+    el.classList.toggle('selected', on);
+    el.querySelector('.sel-check')?.classList.toggle('on', on);
+  });
+}
+function renderSelBar() {
+  let bar = $('#sel-bar');
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'sel-bar';
+    bar.hidden = true;
+    bar.innerHTML = `<span id="sel-count"></span><button class="btn btn-white sm" id="sel-queue">В очередь</button><button class="btn btn-ghost sm" id="sel-playlist">В плейлист</button><button class="btn btn-ghost sm" id="sel-delete">Удалить</button><button class="btn btn-ghost sm" id="sel-clear">✕</button>`;
+    document.body.appendChild(bar);
+    $('#sel-queue').addEventListener('click', () => {
+      const tracks = selTracksList();
+      tracks.forEach(t => addToQueue(t, false));
+      toast(`Добавлено в очередь: ${tracks.length}`);
+      clearSelTracks();
+    });
+    $('#sel-playlist').addEventListener('click', openSelPlaylistPicker);
+    $('#sel-delete').addEventListener('click', deleteSelTracks);
+    $('#sel-clear').addEventListener('click', () => clearSelTracks());
+  }
+  const n = selSet().size;
+  bar.hidden = !n;
+  document.body.classList.toggle('sel-active', !!n);
+  const c = $('#sel-count');
+  if (c) c.textContent = n ? `${n} выбрано` : '';
+}
+function clearSelTracks() {
+  selSet().clear();
+  state.selAnchor = null;
+  refreshSelRows();
+  renderSelBar();
+}
+function toggleSelTrack(id, shift = false) {
+  const set = selSet();
+  if (shift && state.selAnchor) {
+    const ids = [...document.querySelectorAll('.trk[data-id]')].map(el => el.dataset.id);
+    const a = ids.indexOf(state.selAnchor), b = ids.indexOf(id);
+    if (a >= 0 && b >= 0) {
+      const [lo, hi] = a < b ? [a, b] : [b, a];
+      for (let k = lo; k <= hi; k++) set.add(ids[k]);
+    } else if (set.has(id)) set.delete(id); else set.add(id);
+  } else {
+    if (set.has(id)) set.delete(id); else set.add(id);
+    state.selAnchor = id;
+  }
+  refreshSelRows();
+  renderSelBar();
+}
+function openSelPlaylistPicker() {
+  const tracks = selTracksList();
+  if (!tracks.length) return;
+  const m = $('#modal');
+  const items = state.store.playlists.filter(pl => !pl.smart).map(pl => `<button class="btn btn-ghost sm" data-sel-pl="${esc(pl.id)}" style="width:100%;justify-content:flex-start">${esc(pl.name)} · ${trackWord(playlistTracks(pl).length)}</button>`).join('');
+  m.innerHTML = `<div class="modal-box"><div class="picker-head"><h3>В какой плейлист?</h3><button class="icon-btn sm" id="sel-pl-close">${icon('x')}</button></div><div style="display:flex;flex-direction:column;gap:6px;padding:4px 12px 12px">${items}<button class="btn btn-white sm" id="sel-pl-new">Новый плейлист</button></div></div>`;
+  m.hidden = false;
+  $('#sel-pl-close').onclick = closeModal;
+  $$('#modal [data-sel-pl]').forEach(b => b.onclick = () => {
+    const pl = state.store.playlists.find(p => p.id === b.dataset.selPl);
+    if (!pl) return;
+    let added = 0;
+    for (const t of tracks) {
+      if (!pl.tracks.some(x => x.id === t.id)) { pl.tracks.push(stripTrack(t)); added++; }
+    }
+    save('playlists');
+    closeModal();
+    toast(`Добавлено в «${pl.name}»: ${added}`);
+    clearSelTracks();
+    renderSideLib();
+    if (state.route === 'playlist') renderView();
+  });
+  $('#sel-pl-new').onclick = () => { closeModal(); createPlaylistModal(tracks); };
+}
+function deleteSelTracks() {
+  const ids = selSet();
+  if (!ids.size) return;
+  confirmModal(`Удалить ${ids.size} треков?`, 'Убрать из любимых, плейлистов и локального списка. Сами файлы на диске не удаляются.', 'Удалить', () => {
+    state.store.likes = state.store.likes.filter(t => !ids.has(t.id));
+    save('likes');
+    let changedPl = false;
+    for (const pl of state.store.playlists) {
+      const before = (pl.tracks || []).length;
+      pl.tracks = (pl.tracks || []).filter(t => !ids.has(t.id));
+      if (pl.tracks.length !== before) changedPl = true;
+    }
+    if (changedPl) save('playlists');
+    const beforeLocal = state.store.localFiles.length;
+    state.store.localFiles = state.store.localFiles.filter(t => !ids.has(t.id));
+    if (state.store.localFiles.length !== beforeLocal) save('localFiles');
+    if (Array.isArray(state.store.downloads)) {
+      const nd = state.store.downloads.filter(id => !ids.has(id));
+      if (nd.length !== state.store.downloads.length) { state.store.downloads = nd; save('downloads'); }
+    }
+    for (const id of ids) state.cachedIds.delete(id);
+    clearSelTracks();
+    renderSideLib();
+    renderView();
+    toast('Треки удалены из библиотеки');
+  });
+}
+
 function renderSideLib() {
   const el = $('#side-lib');
   if (!el) return;
@@ -1950,13 +2320,24 @@ function renderSideLib() {
         <button class="lib-play" data-play-pl="${esc(pl.id)}" title="Играть">${icon('play')}</button>
       </div>`;
   }
-  for (const pl of state.store.playlists) {
-    const cov = pl.tracks.find(t => t.cover)?.cover || '';
-    html += `
+  const folderOrder = [];
+  for (const pl of state.store.playlists) { const f = pl.folder || ''; if (!folderOrder.includes(f)) folderOrder.push(f); }
+  for (const folder of folderOrder) {
+    const inFolder = state.store.playlists.filter(p => (p.folder || '') === folder);
+    if (folder) {
+      const closed = state.closedFolders?.has(folder);
+      html += `<div class="lib-folder-head" data-folder="${esc(folder)}">${icon('folder')}<span>${esc(folder)}</span><small>${trackWord(inFolder.length)}</small></div>`;
+      if (closed) continue;
+    }
+    for (const pl of inFolder) {
+      const pts = playlistTracks(pl);
+      const cov = pts.find(t => t.cover)?.cover || '';
+      html += `
       <div class="lib-item ${state.route === 'playlist' && state.playlistId === pl.id ? 'active' : ''}" data-open-pl="${esc(pl.id)}">
         <div class="lib-thumb" ${cov ? `style="background-image:${cssUrl(cov)}"` : ''}>${cov ? '' : icon('stack')}</div>
-        <div><div class="lib-name">${esc(pl.name)}</div><div class="lib-sub">${trackWord(pl.tracks.length)}</div></div>
+        <div><div class="lib-name">${esc(pl.name)}</div><div class="lib-sub">${trackWord(pts.length)}</div></div>
       </div>`;
+    }
   }
   el.innerHTML = html;
 }
@@ -1975,8 +2356,9 @@ function trackRowHtml(t, i, { big = false, ctx = '' } = {}) {
   const liked = isLiked(t.id);
   const cached = isCached(t.id);
   state.currentTracksMap.set(t.id, t);
-  return `<div class="trk ${big ? 'big' : ''} ${cur ? 'current' : ''}" data-id="${esc(t.id)}" data-idx="${i}" data-ctx="${esc(ctx)}">
-    <div class="trk-n"><span>${big ? String(i + 1).padStart(2, '0') : i + 1}</span>${icon('play')}<div class="bars"><i></i><i></i><i></i></div></div>
+  const selected = state.selTracks?.has(t.id);
+  return `<div class="trk ${big ? 'big' : ''} ${cur ? 'current' : ''} ${selected ? 'selected' : ''}" data-id="${esc(t.id)}" data-idx="${i}" data-ctx="${esc(ctx)}">
+    <div class="trk-n"><button class="sel-check ${selected ? 'on' : ''}" data-sel="${esc(t.id)}" title="Выбрать">${icon('check')}</button><span>${big ? String(i + 1).padStart(2, '0') : i + 1}</span>${icon('play')}<div class="bars"><i></i><i></i><i></i></div></div>
     ${coverHtml(t.cover, 'trk-img')}
     <div class="trk-meta">
       <div class="trk-t" title="${esc(t.title)}">${esc(t.title)}</div>
@@ -2096,9 +2478,11 @@ function renderHome(root) {
   const canvas = $('#hero-canvas');
   if (canvas) {
     state.homeScene = createTorusScene(canvas, { distance: 6.1, tiltX: 1.04, tiltZ: -0.32 });
+    let tickN = 0;
     const tick = () => {
       if (!state.homeScene) return;
-      if (!state.pulseOpen) state.homeScene.setLevel(getFreq().level);
+      const every = document.body.classList.contains('lowperf') ? 3 : 1;
+      if (!state.pulseOpen && (++tickN % every === 0)) state.homeScene.setLevel(getFreq().level);
       state.homeRaf = requestAnimationFrame(tick);
     };
     state.homeRaf = requestAnimationFrame(tick);
@@ -2314,6 +2698,7 @@ function renderNow(root) {
       <button class="play-btn" data-ctl="play" title="Играть">${icon('play').replace('class="i"', 'class="i ic-play"')}${icon('pause').replace('class="i"', 'class="i ic-pause"')}<span class="spinner"></span></button>
       <button class="icon-btn" data-ctl="next" title="Далее">${icon('next')}</button>
       <button class="icon-btn" data-ctl="repeat" title="Повтор">${icon('repeat')}<b class="rep1">1</b></button>
+      <button class="icon-btn ctl-speed" data-ctl="speed" title="Скорость воспроизведения">1x</button>
     </div>
     <div class="np-tools">
       <button class="icon-btn ${state.npLyricsOpen ? 'on' : ''}" id="np-ly-btn" title="Текст">${icon('quote')}</button>
@@ -2400,8 +2785,8 @@ function libBodyHtml() {
         <button class="play-btn" data-play-pl="likes" title="Играть">${icon('play')}</button>
       </div>`,
       ...state.store.playlists.map(pl => `<div class="pl-card" data-open-pl="${esc(pl.id)}">
-        ${stackImgHtml(pl.tracks, 'stack')}
-        <div class="grow"><b>${esc(pl.name)}</b><small>${trackWord(pl.tracks.length)}</small></div>
+        ${stackImgHtml(playlistTracks(pl), 'stack')}
+        <div class="grow"><b>${esc(pl.name)}</b><small>${trackWord(playlistTracks(pl).length)}</small></div>
         <button class="icon-btn" data-add-to-pl="${esc(pl.id)}" title="Добавить треки">${icon('plus')}</button>
         <button class="play-btn" data-play-pl="${esc(pl.id)}" title="Играть">${icon('play')}</button>
       </div>`),
@@ -2475,9 +2860,10 @@ function getPlaylistObj(id) {
 function renderPlaylist(root) {
   const pl = getPlaylistObj(state.playlistId);
   if (!pl) return go('library');
-  const covers = [...new Set(pl.tracks.map(t => t.cover).filter(Boolean))].slice(0, 4);
-  const totalSec = pl.tracks.reduce((s, t) => s + (t.duration || 0), 0);
-  registerCtx('pl-' + pl.id, pl.tracks);
+  const tracks = playlistTracks(pl);
+  const covers = [...new Set(tracks.map(t => t.cover).filter(Boolean))].slice(0, 4);
+  const totalSec = tracks.reduce((s, t) => s + (t.duration || 0), 0);
+  registerCtx('pl-' + pl.id, tracks);
 
   let mosaicHtml = '';
   if (covers.length >= 4) mosaicHtml = `<div class="mosaic">${covers.map(c => `<i style="background-image:${cssUrl(c)}"></i>`).join('')}</div>`;
@@ -2489,34 +2875,35 @@ function renderPlaylist(root) {
     <div class="pl-head">
       ${mosaicHtml}
       <div>
-        <div class="eyebrow">${pl.remote ? (pl.svc === 'yt' ? 'youtube' : 'soundcloud') : pl.system ? 'коллекция' : 'плейлист'}</div>
+        <div class="eyebrow">${pl.remote ? (pl.svc === 'yt' ? 'youtube' : 'soundcloud') : pl.system ? 'коллекция' : pl.smart ? 'смарт-подборка' : 'плейлист'}</div>
         <h1>${esc(pl.name)}</h1>
-        <div class="sub" style="margin-top:8px">${trackWord(pl.tracks.length)}${totalSec ? ` · ${fmtTime(totalSec)}` : ''}</div>
+        <div class="sub" style="margin-top:8px">${trackWord(tracks.length)}${totalSec ? ` · ${fmtTime(totalSec)}` : ''}</div>
         <div class="acts">
-          <button class="btn btn-white" id="pl-play-all" ${pl.tracks.length ? '' : 'disabled'}>${icon('play')}<span>Слушать</span></button>
+          <button class="btn btn-white" id="pl-play-all" ${tracks.length ? '' : 'disabled'}>${icon('play')}<span>Слушать</span></button>
           <button class="btn btn-ghost sm" id="pl-shuffle-all" ${pl.tracks.length ? '' : 'disabled'}>${icon('shuffle')}</button>
-          ${!pl.remote && pl.id !== 'local' ? `<button class="btn btn-ghost sm" id="pl-add-tracks" title="Найти песни или добавить из других плейлистов">${icon('plus')}<span>Добавить</span></button>` : ''}
-          ${pl.tracks.length ? `<button class="btn btn-ghost sm" id="pl-wave" title="Похожие">${icon('sparkle')}</button>` : ''}
+          ${!pl.remote && pl.id !== 'local' && !pl.smart ? `<button class="btn btn-ghost sm" id="pl-add-tracks" title="Найти песни или добавить из других плейлистов">${icon('plus')}<span>Добавить</span></button>` : ''}
+          ${tracks.length ? `<button class="btn btn-ghost sm" id="pl-wave" title="Похожие">${icon('sparkle')}</button>` : ''}
           ${pl.id === 'local' ? `<button class="btn btn-ghost sm" data-action="import-files">${icon('plus')}<span>Добавить</span></button>` : ''}
           ${pl.remote ? `
             <button class="btn ${pinnedIds().includes(pl.id) ? 'btn-white' : 'btn-ghost'} sm" id="pl-pin">${pinnedIds().includes(pl.id) ? 'Закреплён' : 'Закрепить'}</button>
           ` : !pl.system ? `
+            <button class="icon-btn" id="pl-folder" title="Папка">${icon('folder')}</button>
             <button class="icon-btn" id="pl-rename" title="Переименовать">${icon('layers')}</button>
             <button class="icon-btn" id="pl-delete" title="Удалить плейлист">${icon('trash')}</button>
           ` : ''}
         </div>
       </div>
     </div>
-    ${pl.tracks.length
-      ? `<div class="tracks">${pl.tracks.map((t, i) => trackRowHtml(t, i, { ctx: 'pl-' + pl.id })).join('')}</div>`
-      : `<div class="empty"><div class="glyph">${icon(pl.icon || 'stack')}</div><b>Плейлист пуст</b><span>Найди песни через поиск или перенеси из других плейлистов</span>${!pl.remote && pl.id !== 'local' ? `<button class="btn btn-white sm" id="pl-empty-add" style="margin-top:6px">${icon('plus')}<span>Добавить треки</span></button>` : ''}</div>`}
+    ${tracks.length
+      ? `<div class="tracks">${tracks.map((t, i) => trackRowHtml(t, i, { ctx: 'pl-' + pl.id })).join('')}</div>`
+      : `<div class="empty"><div class="glyph">${icon(pl.icon || 'stack')}</div><b>Плейлист пуст</b><span>Найди песни через поиск или перенеси из других плейлистов</span>${!pl.remote && pl.id !== 'local' && !pl.smart ? `<button class="btn btn-white sm" id="pl-empty-add" style="margin-top:6px">${icon('plus')}<span>Добавить треки</span></button>` : ''}</div>`}
   </div>`;
 
-  $('#pl-play-all')?.addEventListener('click', () => { state.shuffle = false; syncControlStates(); playQueue(pl.tracks, 0); });
-  $('#pl-shuffle-all')?.addEventListener('click', () => playQueue(shuffleArr(pl.tracks), 0));
+  $('#pl-play-all')?.addEventListener('click', () => { state.shuffle = false; syncControlStates(); playQueue(tracks, 0); });
+  $('#pl-shuffle-all')?.addEventListener('click', () => playQueue(shuffleArr(tracks), 0));
   $('#pl-add-tracks')?.addEventListener('click', () => openAddTracksModal(pl.id));
   $('#pl-empty-add')?.addEventListener('click', () => openAddTracksModal(pl.id));
-  $('#pl-wave')?.addEventListener('click', () => startWave(pl.tracks[Math.floor(Math.random() * pl.tracks.length)]));
+  $('#pl-wave')?.addEventListener('click', () => startWave(tracks[Math.floor(Math.random() * tracks.length)]));
   $('#pl-pin')?.addEventListener('click', async () => {
     const on = !pinnedIds().includes(pl.id);
     try { state.store.pinned = await bliss.auth.pin(pl.id, on); } catch { return; }
@@ -2524,6 +2911,7 @@ function renderPlaylist(root) {
     renderView();
     toast(on ? 'Закреплено в боковом меню' : 'Откреплено');
   });
+  $('#pl-folder')?.addEventListener('click', () => openFolderPicker(pl));
   $('#pl-rename')?.addEventListener('click', () => promptModal('Переименовать плейлист', pl.name, name => {
     pl.name = name;
     save('playlists');
@@ -2791,6 +3179,10 @@ function renderSettings(root) {
         <div><b>Автоволна</b><small>Автоматически подбирать похожие треки в конце очереди</small></div>
         <button class="toggle ${s.autoWave !== false ? 'on' : ''}" data-set-toggle="autoWave"></button>
       </div>
+      <div class="set-row">
+        <div><b>Статус в Discord</b><small>Показывать слушаемый трек в профиле Discord (Rich Presence)</small></div>
+        <button class="toggle ${s.discordRpc !== false ? 'on' : ''}" data-set-toggle="discordRpc"></button>
+      </div>
     </div>
 
     <div class="h2">Звук</div>
@@ -2803,6 +3195,12 @@ function renderSettings(root) {
         <div><b>Качество звука</b><small id="set-quality-note">Free: до 128 кбит/с · Premium: до максимума источника</small></div>
         <div class="seg" id="set-quality">
           <button data-q="128">128</button><button data-q="256">256</button><button data-q="max">Макс</button>
+        </div>
+      </div>
+      <div class="set-row">
+        <div><b>Производительность</b><small id="set-perf-note">Авто: оптимизации включаются, только если железо не тянет кадр</small></div>
+        <div class="seg" id="set-performance">
+          <button data-perf="auto" class="${(s.performance || 'auto') === 'auto' ? 'active' : ''}">Авто</button><button data-perf="low" class="${s.performance === 'low' ? 'active' : ''}">Низкая</button><button data-perf="full" class="${s.performance === 'full' ? 'active' : ''}">Полная</button>
         </div>
       </div>
     </div>
@@ -2859,6 +3257,8 @@ function renderSettings(root) {
         <div class="set-actions">
           <button class="btn btn-ghost sm" id="set-update-check">Проверить обновления</button>
           <button class="btn btn-ghost sm" id="diag-copy">Скопировать диагностику</button>
+          <button class="btn btn-ghost sm" id="lib-export">Экспорт библиотеки</button>
+          <button class="btn btn-ghost sm" id="lib-import">Импорт библиотеки</button>
           <button class="btn btn-ghost sm" id="replay-setup">Экран установки</button>
         </div>
       </div>
@@ -2883,6 +3283,10 @@ function renderSettings(root) {
       } else if (k === 'ytWebview') {
         s.ytWebview = s.ytWebview === false ? true : false;
         btn.classList.toggle('on', s.ytWebview);
+      } else if (k === 'discordRpc') {
+        s.discordRpc = s.discordRpc === false ? true : false;
+        btn.classList.toggle('on', s.discordRpc);
+        notifyPresence();
       } else {
         s.sources = s.sources || { yt: true, sc: true };
         s.sources[k] = s.sources[k] === false ? true : false;
@@ -2951,6 +3355,21 @@ function renderSettings(root) {
       toast('Диагностика скопирована');
     } catch (e) { toast(ipcErr(e) || 'Не удалось собрать диагностику', 4000); }
   });
+  $('#lib-export')?.addEventListener('click', async () => {
+    const r = await bliss.library.export().catch(() => null);
+    toast(r?.ok ? 'Библиотека экспортирована' : 'Экспорт отменён');
+  });
+  $('#lib-import')?.addEventListener('click', async () => {
+    const r = await bliss.library.import().catch(() => null);
+    if (r?.ok) {
+      await reloadStore();
+      renderSideLib();
+      renderView();
+      toast(`Импортировано: лайков ${r.likes}, плейлистов ${r.playlists}`);
+    } else if (r?.error) {
+      toast('Импорт не удался: ' + r.error, 4000);
+    }
+  });
   $('#set-update-check')?.addEventListener('click', async () => {
     const r = await bliss.updater.check().catch(() => null);
     if (!r?.ok) toast(r?.error || 'Не удалось проверить обновления', 3500);
@@ -2993,6 +3412,14 @@ function renderSettings(root) {
     saveSettings();
     $$('#set-quality button').forEach(b => b.classList.toggle('active', b === btn));
     toast(`Качество звука: ${q === 'max' ? 'максимальное доступное' : q + ' кбит/с'}`);
+  }));
+
+  $$('#set-performance button').forEach(btn => btn.addEventListener('click', () => {
+    s.performance = btn.dataset.perf;
+    saveSettings();
+    $$('#set-performance button').forEach(b => b.classList.toggle('active', b === btn));
+    applyPerformanceMode();
+    toast('Производительность: ' + (btn.dataset.perf === 'low' ? 'низкая (анимации упрощены)' : btn.dataset.perf === 'full' ? 'полная' : 'авто'));
   }));
 
   $('#room-server-save')?.addEventListener('click', async () => {
@@ -3131,15 +3558,73 @@ function confirmModal(title, desc, okLabel, onOk) {
   $('#modal-ok').onclick = () => { closeModal(); onOk(); };
 }
 
+function openFolderPicker(pl) {
+  const folders = [...new Set(state.store.playlists.map(p => p.folder).filter(Boolean))];
+  const m = $('#modal');
+  const item = (val, label) => `<button class="btn btn-ghost sm" data-folder-pick="${esc(val)}" style="width:100%;justify-content:flex-start">${esc(label)}</button>`;
+  m.innerHTML = `<div class="modal-box"><div class="picker-head"><h3>Папка плейлиста</h3><button class="icon-btn sm" id="folder-close">${icon('x')}</button></div><div style="display:flex;flex-direction:column;gap:6px;padding:4px 12px 12px">${item('', 'Без папки')}${folders.map(f => item(f, f)).join('')}<button class="btn btn-white sm" id="folder-new">Новая папка…</button></div></div>`;
+  m.hidden = false;
+  const apply = folder => {
+    pl.folder = folder || null;
+    save('playlists');
+    closeModal();
+    renderSideLib();
+    renderView();
+    toast(folder ? `Плейлист в папке «${folder}»` : 'Папка убрана');
+  };
+  $('#folder-close').onclick = closeModal;
+  $$('#modal [data-folder-pick]').forEach(b => b.onclick = () => apply(b.dataset.folderPick));
+  $('#folder-new').onclick = () => { closeModal(); promptModal('Новая папка', '', name => apply(name)); };
+}
+
 function createPlaylistModal(seedTrack = null) {
-  promptModal('Новый плейлист', '', name => {
-    const pl = { id: 'pl_' + uid(), name, tracks: seedTrack ? [stripTrack(seedTrack)] : [] };
+  const m = $('#modal');
+  let type = 'normal';
+  m.innerHTML = `<div class="modal-box">
+    <div class="picker-head"><h3>Новый плейлист</h3><button class="icon-btn sm" id="pl-new-close">${icon('x')}</button></div>
+    <div style="padding:4px 12px"><input id="pl-new-name" type="text" placeholder="Название…" maxlength="80"></div>
+    <div class="seg" id="pl-new-types" style="margin:12px">
+      <button data-pltype="normal" class="active">Обычный</button><button data-pltype="liked-recent">Недавно лайкнутые</button><button data-pltype="artist">По артисту</button>
+    </div>
+    <div id="pl-new-artist-wrap" style="padding:0 12px" hidden><input id="pl-new-artist" type="text" placeholder="Артист (имя)…"></div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;padding:12px">
+      <button class="btn btn-ghost sm" id="pl-new-cancel">Отмена</button>
+      <button class="btn btn-white sm" id="pl-new-ok">Создать</button>
+    </div>
+  </div>`;
+  m.hidden = false;
+  $('#pl-new-close').onclick = closeModal;
+  $('#pl-new-cancel').onclick = closeModal;
+  $$('#pl-new-types button').forEach(b => b.onclick = () => {
+    type = b.dataset.pltype;
+    $$('#pl-new-types button').forEach(x => x.classList.toggle('active', x === b));
+    $('#pl-new-artist-wrap').hidden = type !== 'artist';
+    if (type === 'artist') $('#pl-new-artist').focus();
+  });
+  const submit = () => {
+    const name = $('#pl-new-name').value.trim();
+    if (!name) return $('#pl-new-name').focus();
+    const pl = { id: 'pl_' + uid(), name, tracks: [] };
+    if (type === 'normal') {
+      if (Array.isArray(seedTrack)) pl.tracks = seedTrack.map(stripTrack);
+      else if (seedTrack) pl.tracks = [stripTrack(seedTrack)];
+    } else if (type === 'liked-recent') {
+      pl.smart = { type };
+    } else {
+      const artist = $('#pl-new-artist').value.trim();
+      if (!artist) return $('#pl-new-artist').focus();
+      pl.smart = { type, artist };
+    }
     state.store.playlists.unshift(pl);
     save('playlists');
+    closeModal();
     renderSideLib();
-    toast(seedTrack ? `Добавлено в «${name}»` : `Плейлист «${name}» создан`);
+    toast(seedTrack && type === 'normal' ? `Добавлено в «${name}»` : `Плейлист «${name}» создан`);
     if (state.route === 'library') renderView();
-  });
+  };
+  $('#pl-new-ok').onclick = submit;
+  $('#pl-new-name').onkeydown = e => { if (e.key === 'Enter') submit(); };
+  $('#pl-new-name').focus();
 }
 
 function openAddTracksModal(targetPlId) {
@@ -3756,7 +4241,7 @@ function renderPulseModes() {
 }
 
 function resolveSavedPulseMode() {
-  if (state.store.settings.pulseModeName === 'Тор' || (!state.store.settings.pulseModeName && Number(state.store.settings.pulseMode) === 8)) return PULSE_MODES.indexOf('Рельеф');
+  if (state.store.settings.pulseModeName === 'Тор' || state.store.settings.pulseModeName === 'Рельеф' || (!state.store.settings.pulseModeName && Number(state.store.settings.pulseMode) === 8)) return PULSE_MODES.indexOf('Каскад');
   const byName = PULSE_MODES.indexOf(state.store.settings.pulseModeName);
   if (byName >= 0) return byName;
   const LEGACY_PULSE_MODES = ['Хребты', 'Кольца', 'Сфера', 'Туннель', 'Шёлк', 'Ландшафт', 'Галактика', 'Корона', 'Тор', 'Калейдоскоп'];
@@ -3799,11 +4284,15 @@ function openPulse() {
   state.activeLyricIdx = -1;
   syncLyricTime();
   state.pulse.start();
+  fitPlyLines();
+  if (!plyFillRaf) plyFillLoop();
 }
 function closePulse() {
   state.pulseOpen = false;
   $('#pulse').hidden = true;
   state.pulse?.stop();
+  cancelAnimationFrame(plyFillRaf);
+  plyFillRaf = 0;
   if (state.homeScene) state.homeScene.resume();
 }
 
@@ -3833,7 +4322,7 @@ let appVersion = "";
 async function enterAfterGate() {
   let status = { installed: false };
   try { status = await bliss.setup.status(); } catch {}
-  if (status.installed) playSplash();
+  if (status.installed) { playSplash(); restoreSession(); }
   else showSetup();
 }
 
@@ -4000,6 +4489,7 @@ function wireEvents() {
   audio.addEventListener('play', () => {
     if (desktopGraph && state.backend === 'audio') ensureAudioGraph();
     publishRoomState();
+    notifyPresence();
     if (state.backend !== 'audio') return;
     document.body.classList.add('playing');
     updateHeroWaveLabel();
@@ -4007,6 +4497,8 @@ function wireEvents() {
   });
   audio.addEventListener('pause', () => {
     publishRoomState();
+    notifyPresence();
+    captureSession();
     if (state.backend !== 'audio') return;
     document.body.classList.remove('playing');
     updateHeroWaveLabel();
@@ -4087,12 +4579,29 @@ function wireEvents() {
     // Lyric seek click
     const ly = e.target.closest('.ly[data-t]');
     if (ly) {
+      if (e.altKey) { setLyricLineTiming(Number(ly.dataset.ly)); return; }
       const sec = Number(ly.dataset.t);
       if (isFinite(sec) && curDuration() > 0) {
         seekTo(sec);
         state.lyricUserScrollAt = 0;
         syncLyricTime();
       }
+      return;
+    }
+
+    // Pulse lyric click → перемотка на строку (как в Spotify)
+    const plyEl = e.target.closest('.ply');
+    if (plyEl && e.target.closest('#pulse-lyric')) {
+      // Смещение — по текущей роли слота (во время анимации перелистывания id/тексты ещё старые).
+      const roleOff = plyEl.classList.contains('slot-now') ? 0
+        : plyEl.classList.contains('slot-prev') ? -1
+        : plyEl.classList.contains('slot-next') ? 1
+        : (plyEl.id === 'ply-spare-top' ? -2 : 2);
+      const d = state.lyricsData;
+      const idx = (state.activeLyricIdx ?? -1) + roleOff;
+      const line = d?.synced?.[idx];
+      if ((e.ctrlKey || e.metaKey) && line) { setLyricLineTiming(idx); return; }
+      if (line && curDuration() > 0) seekTo(Math.max(0, Number(line.t) - 0.15 - getOffsetSec()));
       return;
     }
 
@@ -4116,8 +4625,19 @@ function wireEvents() {
     if (playPl) {
       e.stopPropagation();
       const pl = getPlaylistObj(playPl.dataset.playPl);
-      if (pl && pl.tracks.length) playQueue(pl.tracks, 0);
+      const pts = pl ? playlistTracks(pl) : [];
+      if (pts.length) playQueue(pts, 0);
       else toast('Плейлист пуст');
+      return;
+    }
+
+    // Заголовок папки плейлистов — свернуть/развернуть
+    const folderHead = e.target.closest('[data-folder]');
+    if (folderHead) {
+      const folders = (state.closedFolders ||= new Set());
+      const name = folderHead.dataset.folder;
+      if (folders.has(name)) folders.delete(name); else folders.add(name);
+      renderSideLib();
       return;
     }
 
@@ -4166,6 +4686,13 @@ function wireEvents() {
       return;
     }
 
+    // Мультивыбор треков (чекбокс в строке, Shift — диапазон)
+    const selBtn = e.target.closest('[data-sel]');
+    if (selBtn) {
+      toggleSelTrack(selBtn.dataset.sel, e.shiftKey);
+      return;
+    }
+
     // Track row click
     const trk = e.target.closest('.trk[data-ctx]');
     if (trk) {
@@ -4211,7 +4738,8 @@ function wireEvents() {
     if (ctl) {
       e.stopPropagation();
       const c = ctl.dataset.ctl;
-      if (c === 'play') togglePlay();
+      if (c === 'speed') cycleSpeed();
+      else if (c === 'play') togglePlay();
       else if (c === 'prev') playPrev();
       else if (c === 'next') playNext(false);
       else if (c === 'shuffle') toggleShuffle();
