@@ -1579,7 +1579,7 @@ function openLyricEditorModal() {
   const m = $('#modal');
   const rows = d.synced.map((l, i) => {
     const curT = (edits[i] !== undefined) ? edits[i] : l.t;
-    return `<div class="ly-edit-row ${flagged.has(i)?'ai-flagged':''}" style="display:flex;align-items:center;gap:10px;padding:6px 8px;border-bottom:1px solid var(--line);font-size:13px;">
+    return `<div class="ly-edit-row ${flagged.has(i)?'ai-flagged':''}" data-seek="${Number(curT || 0)}" title="Нажмите, чтобы перейти к этой строке" style="display:flex;align-items:center;gap:10px;padding:6px 8px;border-bottom:1px solid var(--line);font-size:13px;cursor:pointer;">
       <span style="width:24px;color:var(--dimmer);">${i + 1}</span>
       <div style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text);">${esc(l.text || '')}</div>
       <input type="text" class="ly-edit-t" data-idx="${i}" value="${Number(curT || 0).toFixed(3)}" style="width:88px;padding:4px 6px;background:var(--surface-2);border:1px solid var(--line);border-radius:6px;color:var(--text);font-size:12px;">
@@ -1599,6 +1599,22 @@ function openLyricEditorModal() {
     </div>
   </div>`;
   m.hidden = false;
+  const list = $('.ly-edit-list', m);
+  const scrollKey = 'lyricEditorScroll:' + trackId;
+  const savedScroll = Number((state.store.settings.lyricEditorScroll || {})[trackId]);
+  if (Number.isFinite(savedScroll) && savedScroll >= 0) requestAnimationFrame(() => { list.scrollTop = savedScroll; });
+  list.addEventListener('scroll', () => {
+    const positions = state.store.settings.lyricEditorScroll || {};
+    positions[trackId] = list.scrollTop;
+    state.store.settings.lyricEditorScroll = positions;
+    saveSettings();
+  }, { passive: true });
+  $$('.ly-edit-row', list).forEach(row => row.addEventListener('click', e => {
+    if (e.target.closest('input')) return;
+    seekTo(Number(row.dataset.seek));
+    $$('.ly-edit-row', list).forEach(item => item.classList.remove('active'));
+    row.classList.add('active');
+  }));
   $('#ly-edit-close').onclick = closeModal;
   $('#ly-edit-cancel').onclick = closeModal;
   $('#ly-edit-save').onclick = () => {
@@ -1618,8 +1634,12 @@ function openLyricEditorModal() {
     saveSettings();
     syncLyricTime();
     renderLyricsTargets();
-    closeModal();
     toast('Тайминги сохранены');
+    // Оставляем редактор открытым, чтобы можно было сразу проверить следующую строку.
+    const keepScroll = list.scrollTop;
+    openLyricEditorModal();
+    const reopened = $('.ly-edit-list', $('#modal'));
+    if (reopened) reopened.scrollTop = keepScroll;
   };
   document.addEventListener('keydown', function lyEditEsc(e) {
     if (e.key === 'Escape') { closeModal(); document.removeEventListener('keydown', lyEditEsc); }
