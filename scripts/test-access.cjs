@@ -41,6 +41,7 @@ async function test() {
     ACCESS:{idFromName:()=>1,get:()=>({fetch:(url,opt)=>db.fetch(new Request(url,opt))})}};
   const endpoint='https://example.org/access';
   global.fetch=async(url,opts)=>{
+    if(String(url).startsWith('https://example.org/lyrics/')) return worker.fetch(new Request(url,opts),env);
     if(String(url)===endpoint) {
       const r=new Request(url,opts);
       r.headers.set('content-length',Buffer.byteLength(opts.body));
@@ -56,6 +57,22 @@ async function test() {
     return createClient({discord:{user:{id}}},async svc=>svc==='discord'?id:yt,()=>{},()=>{});
   }
   const root=client(owner),other=client(user);
+  const pin={action:'pinLyrics',track:'yt:abcdefghijk',lines:[{t:1,text:'Тест'},{t:2,text:'Проверка'}]};
+  assert.equal(await other.pinned(pin.track),null);
+  await assert.rejects(other.request({...pin,actor:owner}));
+  await assert.rejects(client(owner,'unlinked').request(pin));
+  await assert.rejects(root.request({...pin,track:'local:abc'}));
+  await assert.rejects(root.request({...pin,lines:pin.lines.slice().reverse()}));
+  await root.request({action:'admin',target:admin});
+  const resultPin=await client(admin).request(pin);
+  const saved=await other.pinned(pin.track);
+  assert.deepEqual(saved.synced,pin.lines);
+  assert.equal(saved.revision,resultPin.revision);
+  await root.request({action:'unadmin',target:admin});
+  await assert.rejects(client(admin).request(pin));
+  assert.equal(await other.pinned('sc:123'),null);
+  await root.request({...pin,lines:pin.lines.slice(1)});
+  assert.deepEqual((await other.pinned(pin.track)).synced,pin.lines.slice(1));
   const grant={action:'month',target:user};
   await assert.rejects(client(owner,'unlinked').request(grant));
   await assert.rejects(other.request({...grant,actor:owner}));

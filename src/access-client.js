@@ -1,5 +1,6 @@
 'use strict';
 const policy=require('./access-policy');
+const pins=require('./lyric-pin');
 const {url}=require('./access-endpoint.json');
 
 function createClient(store,accessToken,save,notify) {
@@ -25,6 +26,7 @@ function createClient(store,accessToken,save,notify) {
     const result=await res.json();
     check();
     if (!res.ok) throw Error(result.error||'Сервер отклонил запрос');
+    if(input.action==='pinLyrics' && Number.isSafeInteger(result.revision)) return result;
     if (result.id!==(input.action==='self'?id():input.target) || !result.row)
       throw Error('Несовпадение Discord ID');
     return result;
@@ -46,6 +48,15 @@ function createClient(store,accessToken,save,notify) {
     return promise;
   }
   function guard() { if (banned()) throw Error('Аккаунт заблокирован'); }
-  return {refresh,request,row,banned,guard,delegated,configured:!!url};
+  async function pinned(id) {
+    if(!url || !pins.validTrack(id)) return null;
+    try {
+      const res=await fetch(new URL('/lyrics/'+id,url),{redirect:'error',signal:AbortSignal.timeout(2500)});
+      const data=res.ok && await res.json();
+      if(data?.revision) return {synced:pins.validate(id,data.synced),revision:data.revision,source:'Закреплено'};
+    } catch { /* Offline: retain normal lyric lookup. */ }
+    return null;
+  }
+  return {refresh,request,row,banned,guard,delegated,pinned,configured:!!url};
 }
 module.exports={createClient};

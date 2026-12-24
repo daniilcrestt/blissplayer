@@ -45,6 +45,21 @@ async function test(){
   const failure=await call('lyrics',JSON.stringify({model:'openai/gpt-oss-20b',user:'Трек: X Строки (номер, тайминг, текст):'}));
   assert.equal(failure.status,401);
   assert(!(await failure.text()).includes('fixture-ai'));
+  delete bindings.BLISS_LOCAL_AI_KEY;
+  const result={score:75,confidence:0.8,verdict:'warn',issues:['Ошибка'],suggestions:[]};
+  bindings.AI={run:async(name,input)=>{
+    assert(name.startsWith('@cf/'));
+    assert.equal(input.response_format.type,'json_schema');
+    return {response:result};
+  }};
+  const body=JSON.stringify({model:'openai/gpt-oss-20b',user:'Трек: X Строки (номер, тайминг, текст):'});
+  const report=await (await call('lyrics',body)).json();
+  assert.deepEqual(JSON.parse(report.choices[0].message.content),result);
+  bindings.AI.run=async()=>({response:'bad JSON'});
+  assert.equal((await call('lyrics',body)).status,503);
+  bindings.BLISS_LOCAL_AI_KEY='fixture';
+  global.fetch=async()=>Response.json({choices:[{message:{content:JSON.stringify(result)}}]});
+  assert.equal((await call('lyrics',body)).status,200);
   console.log('Server-only credentials, OAuth exchange and refresh OK');
 }
 test().catch(e=>{console.error(e);process.exitCode=1;});

@@ -1,4 +1,5 @@
 import policy from '../src/access-policy.js';
+import pins from '../src/lyric-pin.js';
 
 const reply=(data,status=200)=>Response.json(data,{status,headers:{'Cache-Control':'no-store'}});
 async function identify(url,token) {
@@ -15,13 +16,22 @@ export default {
       if (!check.success) return reply({},429);
       return env.ACCESS.get(env.ACCESS.idFromName('bliss')).fetch('https://internal/health');
     }
-    if (request.method!=='POST'||new URL(request.url).pathname!=='/access') return reply({},404);
+    const path=new URL(request.url).pathname;
+    if(request.method==='GET' && path.startsWith('/lyrics/')) {
+      if(!pins.validTrack(path.slice(8))) return reply({},400);
+      const rate=await env.LIMIT.limit({key:'lyrics:'+(request.headers.get('CF-Connecting-IP')||'unknown')});
+      if(!rate.success) return reply({},429);
+      return env.ACCESS.get(env.ACCESS.idFromName('bliss')).fetch('https://internal'+path);
+    }
+    if (request.method!=='POST'||path!=='/access') return reply({},404);
     if (!policy.validId(env.OWNER_ID)) return reply({},503);
     const {success}=await env.LIMIT.limit({key:request.headers.get('CF-Connecting-IP')||'unknown'});
     if (!success) return reply({},429);
     try {
-      if (Number(request.headers.get('Content-Length')||Infinity)>2048) return reply({},413);
+      const size=Number(request.headers.get('Content-Length')||Infinity);
+      if (size>96000) return reply({},413);
       const input=await request.json();
+      if(size>2048 && input.action!=='pinLyrics') return reply({},413);
       const discord=await identify('https://discord.com/api/users/@me',request.headers.get('X-Discord'));
       const actor=discord.id;
       if (!policy.validId(actor)) return reply({},403);
@@ -42,7 +52,25 @@ export class Access {
       await this.storage.get('health');
       return reply({service:'bliss-access',version:1,ready:true});
     }
+    if(request.method==='GET') {
+      const id=new URL(request.url).pathname.slice(8);
+      if(!pins.validTrack(id)) return reply({},400);
+      return reply(await this.storage.get('lyrics:'+id) || null);
+    }
     const {actor,input}=await request.json();
+    if(input.action==='pinLyrics') {
+      try {
+        const synced=pins.validate(input.track,input.lines);
+        const revision=Date.now();
+        const saved=await this.storage.transaction(async tx=>{
+          const account=await tx.get(actor);
+          if(policy.blocked(account) || (actor!==this.owner && account?.admin!==true)) return false;
+          await tx.put('lyrics:'+input.track,{synced,revision});
+          return true;
+        });
+        return saved?reply({revision}):reply({error:'Нет прав администратора'},403);
+      } catch { return reply({error:'Не удалось сохранить текст. Проверьте тайминги.'},400); }
+    }
     if (input.action==='self') {
       const {history,...row}=await this.storage.get(actor)||{};
       return reply({id:actor,row,owner:actor===this.owner});

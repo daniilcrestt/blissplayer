@@ -20,7 +20,7 @@ function settings(env) {
     services[prefix+'ID']=clients[svc]=id;
     services[prefix+'SECRET']=secret;
   }
-  services.BLISS_LOCAL_AI_KEY=read('BLISS_LOCAL_AI_KEY');
+  if(env.BLISS_LOCAL_AI_KEY?.trim()) services.BLISS_LOCAL_AI_KEY=read('BLISS_LOCAL_AI_KEY');
   const payments=env.BLISS_CRYPTOBOT_TOKEN?.trim()?{BLISS_CRYPTOBOT_TOKEN:env.BLISS_CRYPTOBOT_TOKEN.trim()}:null;
   if(!payments && !env.PAYMENT_URL) throw Error('Set BLISS_CRYPTOBOT_TOKEN or BLISS_PAYMENT_URL');
   return {services,clients,payments};
@@ -29,7 +29,7 @@ function settings(env) {
 async function deploy(env) {
   if(env.GITHUB_ACTIONS!=='true') throw Error('Run in GitHub Actions');
   const required=['DISCORD_CLIENT_ID','DISCORD_CLIENT_SECRET','GOOGLE_CLIENT_ID','GOOGLE_CLIENT_SECRET',
-    'SOUNDCLOUD_CLIENT_ID','BLISS_LOCAL_AI_KEY','CLOUDFLARE_API_TOKEN'];
+    'SOUNDCLOUD_CLIENT_ID','CLOUDFLARE_API_TOKEN'];
   if(!env.PAYMENT_URL) required.push('BLISS_CRYPTOBOT_TOKEN');
   const missing=required.filter(name=>!env[name]?.trim());
   if(missing.length) throw Error('::error::Missing configuration: '+missing.join(', '));
@@ -55,7 +55,8 @@ async function deploy(env) {
     const file=path.join(dir,'bindings.json');
     try {
       fs.writeFileSync(file,JSON.stringify(values),{flag:'wx',mode:0o600});
-      const result=spawnSync(process.execPath,[cli,'deploy','--config',path.resolve(config),'--secrets-file',file],
+      const secretArgs=Object.keys(values).length?['--secrets-file',file]:[];
+      const result=spawnSync(process.execPath,[cli,'deploy','--config',path.resolve(config),...secretArgs],
         {env:childEnv,cwd:dir,stdio:'inherit'});
       if(result.status!==0) throw Error('Deployment failed for '+config);
     } finally {
@@ -63,6 +64,7 @@ async function deploy(env) {
     }
   }
   upload('tools/services-wrangler.jsonc',services);
+  upload('tools/access-wrangler.jsonc',{});
   if(payments) upload('tools/wrangler.jsonc',payments);
   for(let i=0;i<12;i++){
     const res=await fetch(SERVICES_URL+'/health',{redirect:'error',signal:AbortSignal.timeout(8000)}).catch(()=>null);

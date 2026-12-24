@@ -24,6 +24,7 @@ contextBridge.exposeInMainWorld('bliss', {
   related: t => ipcRenderer.invoke('related', t),
   resolve: t => ipcRenderer.invoke('resolve', t),
   lyrics: t => ipcRenderer.invoke('lyrics', t),
+  pinLyrics: (id,lines) => ipcRenderer.invoke('lyrics:pin', id,lines),
   lyricsSearch: q => ipcRenderer.invoke('lyrics:search', q),
   lyricsPick: (choice, t) => ipcRenderer.invoke('lyrics:pick', choice, t),
   trending: (force) => ipcRenderer.invoke('trending', !!force),

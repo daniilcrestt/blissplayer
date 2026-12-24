@@ -1,6 +1,7 @@
 {
   "name":"bliss-services",
   "main":"services-worker.mjs",
+  "ai":{"binding":"AI"},
   "compatibility_date":"2025-05-01",
   "ratelimits":[
     {"name":"AUTH_LIMIT","namespace_id":"1201","simple":{"limit":30,"period":60}},

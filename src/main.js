@@ -627,7 +627,7 @@ async function aiCheckViaLocalModel(track, synced, durationSec) {
     const confidence = Math.max(0, Math.min(1, Number(parsed.confidence) || 0.75));
     const issues = Array.isArray(parsed.issues) ? parsed.issues.map(x => String(x)).filter(Boolean).slice(0, 8) : [];
     const suggestions = Array.isArray(parsed.suggestions) ? parsed.suggestions.map(x => String(x)).filter(Boolean).slice(0, 8) : [];
-    return { score, verdict, confidence, issues, suggestions, lines: lines.length, checkedAt: Date.now(), source: 'local-model', model };
+    return { score, verdict, confidence, issues, suggestions, lines: lines.length, checkedAt: Date.now(), source: 'local-model', model: data.model || model };
   }
   throw new Error(lastError);
 }
@@ -1501,7 +1501,12 @@ function setupIpc() {
       return { src: null, error: unavailable ? 'Видео недоступно на YouTube' : raw, unavailable };
     }
   });
-  ipcMain.handle('lyrics', (e, t) => lyrics(t));
+  ipcMain.handle('lyrics', async (e, t) => (!t?.path && await access.pinned(t?.id)) || lyrics(t));
+  ipcMain.handle('lyrics:pin', async (e,id,lines) => {
+    access.guard();
+    if(currentRole()!=='admin') throw Error('Нет прав администратора');
+    return access.request({action:'pinLyrics',track:id,lines:require('./lyric-pin').validate(id,lines)});
+  });
   ipcMain.handle('lyrics:search', (e, q) => searchGeniusCandidates(q));
   ipcMain.handle('lyrics:pick', (e, choice, t) => resolveLyricsByGenius(choice, t));
   ipcMain.handle('trending', async (e, force) => {

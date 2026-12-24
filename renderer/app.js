@@ -472,7 +472,7 @@ function setLyricLineTiming(idx) {
   t = Math.max(prev + 0.05, t);
   d.synced[idx].t = +t.toFixed(2);
   d.aligned = true; // ручная правка замораживает авто-рефит
-  const trackId = state.current.id;
+  const trackId = lyricKey();
   state.store.settings.lyricEdits = state.store.settings.lyricEdits || {};
   let arr = state.store.settings.lyricEdits[trackId];
   if (!Array.isArray(arr) || arr.length !== d.synced.length) arr = d.synced.map(l => Number(l.t) || 0);
@@ -1123,10 +1123,11 @@ function highlightCurrentRows() {
 
 /* ---------------------------------------------------------------- lyrics */
 async function fetchLyricsFor(track) {
-  if (!track || track.id === state.lyricsTrackId && state.lyricsData !== null) return;
+  if (!track || (track.id === state.lyricsTrackId && state.lyricsData &&
+      (track.path || Date.now()-state.lyricsData.checkedAt<60000))) return;
   state.lyricsTrackId = track.id;
   state.activeLyricIdx = -1;
-  if (state.lyricsCache.has(track.id)) {
+  if (state.lyricsCache.has(track.id) && (track.path || Date.now()-state.lyricsCache.get(track.id)?.checkedAt < 60000)) {
     state.lyricsData = state.lyricsCache.get(track.id);
     state.lyricsLoading = false;
     renderLyricsTargets();
@@ -1137,6 +1138,7 @@ async function fetchLyricsFor(track) {
   renderLyricsTargets();
   try {
     const data = await bliss.lyrics(track);
+    if(data) data.checkedAt=Date.now();
     state.lyricsCache.set(track.id, data);
     if (state.lyricsTrackId !== track.id) return;
     state.lyricsData = data;
@@ -1225,10 +1227,36 @@ function wireUpdater() {
   });
 }
 
+function lyricKey() {
+  const id=state.current?.id;
+  return id && state.lyricsData?.revision ? id+'@'+state.lyricsData.revision : id;
+}
+function adjustedLines(d) {
+  const offset=getOffsetSec();
+  return d.synced.map(({t,text})=>({t:Math.max(0,+(t-offset).toFixed(3)),text}));
+}
+function confirmLyrics() {
+  const track=state.current, data=state.lyricsData;
+  if(!isAdmin() || !track || track.path || !data?.synced?.length) return;
+  const lines=adjustedLines(data);
+  confirmModal('Закрепить текст для всех?', [track.artist,track.title].filter(Boolean).join(' — ')+
+    '. Текущий текст и тайминги с учётом сдвига заменят общую версию.', 'Закрепить', async()=>{
+    if(state.current!==track || state.lyricsData!==data || !isAdmin()) return toast('Трек или аккаунт изменился');
+    try {
+      const {revision}=await bliss.pinLyrics(track.id,lines);
+      const pinned={source:'Закреплено',synced:lines,revision,checkedAt:Date.now()};
+      state.lyricsCache.set(track.id,pinned);
+      if(state.lyricsData===data && state.current===track) {
+        state.lyricsData=pinned;
+        renderLyricsTargets();
+      }
+      toast('Текст закреплён для всех');
+    } catch(e) { toast(ipcErr(e),4500); }
+  });
+}
 function lyricsHeaderMarkup(d) {
   const label = [d.canonicalArtist, d.canonicalTitle].filter(Boolean).join(' — ');
-  const trackId = state.current?.id;
-  const curOffset = Number((state.store.settings.offsets || {})[trackId] || 0).toFixed(1);
+  const curOffset = getOffsetSec().toFixed(1);
   return `<div class="ly-head">
     <div class="ly-src" ${d.url ? `data-ext-url="${esc(d.url)}" title="Открыть на Genius"` : ''}>
       <span class="badge">${esc(d.source || 'Genius')}</span>
@@ -1236,7 +1264,9 @@ function lyricsHeaderMarkup(d) {
     </div>
     <div class="ly-head-acts">
       <button class="icon-btn sm" data-action="lyrics-ai" title="Проверить текст и тайминги (ИИ)">${icon('sparkle')}</button>
-      <button class="icon-btn sm" data-action="lyrics-report" title="Пожаловаться на текст или тайминг">${icon('flag')}</button>
+      ${isAdmin() && !state.current?.path && d.synced?.length
+        ? '<button class="icon-btn sm" data-action="lyrics-pin" title="Подтвердить и закрепить текст для всех">'+icon('check')+'</button>'
+        : '<button class="icon-btn sm" data-action="lyrics-report" title="Пожаловаться на текст или тайминг">'+icon('flag')+'</button>'}
       <button class="icon-btn sm" data-action="lyrics-search" title="Уточнить песню на Genius">${icon('search')}</button>
       <div class="ly-offset">
         <button class="icon-btn sm xsmall" data-action="offset-minus" title="Сдвинуть текст на -0.5s">-0.5s</button>
@@ -1410,6 +1440,7 @@ function openGeniusSearchModal() {
     renderLyricsTargets();
     try {
       const data = await bliss.lyricsPick(choice, curTrack);
+      if(data) data.checkedAt=Date.now();
       state.lyricsCache.set(curTrack.id, data);
       if (state.current?.id === curTrack.id) {
         state.lyricsData = data;
@@ -1427,7 +1458,7 @@ function openGeniusSearchModal() {
 function openLyricEditorModal() {
   const d = state.lyricsData;
   if (!d || !d.synced?.length) return;
-  const trackId = state.current?.id;
+  const trackId = lyricKey();
   const edits = (state.store.settings.lyricEdits || {})[trackId] || [];
   const m = $('#modal');
   const rows = d.synced.map((l, i) => {
@@ -1563,7 +1594,7 @@ function openAiLyricsModal(res, track) {
   const isModel = res.source === 'local-model';
   const source = isModel ? `ИИ-модель${res.model ? ' (' + esc(res.model) + ')' : ''}` : 'эвристика (ИИ недоступен)';
   const note = isModel
-    ? 'Проверка выполнена настоящей ИИ-моделью через облачный API (Groq).'
+    ? 'ИИ проверил текст и метки времени без прослушивания аудио.'
     : `ИИ-сервер сейчас недоступен, поэтому показана локальная эвристическая проверка таймингов/текста.${res.aiError ? '<br>Причина: ' + esc(res.aiError) : ''}`;
   m.innerHTML = `<div class="modal-box">
     <div class="picker-head"><h3>ИИ-проверка текста</h3><button class="icon-btn sm" id="ai-close" title="Закрыть">${icon('x')}</button></div>
@@ -1643,27 +1674,23 @@ function renderLyricsTargets() {
 }
 
 function getOffsetSec() {
-  const trackId = state.current?.id;
+  const trackId = lyricKey();
   return Number((state.store.settings.offsets || {})[trackId] || 0);
 }
 
 function setOffsetSec(delta) {
-  const trackId = state.current?.id;
-  if (!trackId) return;
-  const offs = state.store.settings.offsets || {};
-  const cur = Number(offs[trackId] || 0);
-  offs[trackId] = +(cur + delta).toFixed(1);
-  state.store.settings.offsets = offs;
-  saveSettings();
-  syncLyricTime();
+  if(!state.lyricsData?.synced?.length) return toast('Нет синхронизированного текста');
+  setOffsetSecAbs(getOffsetSec()+delta);
 }
 
 function setOffsetSecAbs(val) {
-  const trackId = state.current?.id;
+  const trackId = lyricKey();
   if (!trackId) return;
   const offs = state.store.settings.offsets || {};
   offs[trackId] = +Number(val).toFixed(1);
   state.store.settings.offsets = offs;
+  for(const label of $$('[data-offset-val]')) label.textContent=offs[trackId].toFixed(1)+'s';
+  state.lyricUserScrollAt=0;
   saveSettings();
   syncLyricTime();
 }
@@ -1911,9 +1938,10 @@ function syncLyricTime() {
   if (!d || !d.synced || !d.synced.length) return;
   const fitted = fitAutoSyncedDuration(d);
   // Apply manually edited timings if any (не пересчитываем каждый кадр — только при смене правок или рефите)
-  const trackId = state.current?.id;
+  const trackId = lyricKey();
   const edits = (state.store.settings.lyricEdits || {})[trackId];
-  if (edits && Array.isArray(edits) && (edits !== syncLyricTime._edits || fitted)) {
+  if (Array.isArray(edits) && (edits !== syncLyricTime._edits || fitted || d!==syncLyricTime._data)) {
+    syncLyricTime._data=d;
     syncLyricTime._edits = edits;
     edits.forEach((tv, i) => { if (d.synced[i]) d.synced[i].t = Number(tv) || 0; });
   }
@@ -4580,7 +4608,7 @@ function wireEvents() {
     const ly = e.target.closest('.ly[data-t]');
     if (ly) {
       if (e.altKey) { setLyricLineTiming(Number(ly.dataset.ly)); return; }
-      const sec = Number(ly.dataset.t);
+      const sec = Math.max(0,Number(state.lyricsData?.synced?.[Number(ly.dataset.ly)]?.t ?? ly.dataset.t)-getOffsetSec());
       if (isFinite(sec) && curDuration() > 0) {
         seekTo(sec);
         state.lyricUserScrollAt = 0;
@@ -4765,8 +4793,14 @@ function wireEvents() {
       else if (a === 'lyrics-ai') {
         const d = state.lyricsData;
         if (!d?.synced?.length || !state.current) { toast('Нет синхронизированного текста для проверки'); return; }
-        bliss.lyricsAiCheck(state.current, d.synced, curDuration()).then(res => openAiLyricsModal(res, state.current)).catch(e => toast(ipcErr(e), 3500));
+        const track=state.current;
+        act.disabled=true;
+        toast('Проверяю текст и тайминги…');
+        bliss.lyricsAiCheck(track, adjustedLines(d), curDuration()).then(res => {
+          if(state.current===track && state.lyricsData===d) openAiLyricsModal(res, track);
+        }).catch(e => toast(ipcErr(e), 3500)).finally(()=>{act.disabled=false;});
       }
+      else if (a === 'lyrics-pin') confirmLyrics();
       else if (a === 'lyrics-report') openReportModal();
       else if (a === 'acct-settings') go('settings');
       else if (a === 'login-discord') loginFromUi();
