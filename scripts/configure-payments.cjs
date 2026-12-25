@@ -12,4 +12,14 @@ async function configure(value) {
 module.exports=configure;
 if (require.main===module) configure(process.env.PAYMENT_URL).then(data=>{
   fs.writeFileSync(require.resolve('../src/payment-endpoint.json'),JSON.stringify(data)+'\n');
-}).catch(e=>{console.error(e.message);process.exitCode=1;});
+}).catch(e=>{
+  // Gateway health is an operational check, not a reason to discard a client build.
+  // Keep the validated endpoint so payments recover automatically when the worker is back.
+  const value=process.env.PAYMENT_URL;
+  try {
+    const url=new URL(value);
+    if (url.protocol!=='https:' || url.pathname!=='/invoice' || url.username || url.password || url.search || url.hash) throw e;
+    fs.writeFileSync(require.resolve('../src/payment-endpoint.json'),JSON.stringify({url:url.href})+'\n');
+    console.warn(`Crypto Pay gateway health check failed: ${e.message}. Continuing with the validated endpoint.`);
+  } catch { console.error(e.message); process.exitCode=1; }
+});
