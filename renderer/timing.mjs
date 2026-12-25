@@ -39,6 +39,22 @@ export function planTiming(lines,changes,duration){
     }
     i=end-1;
   }
+  // Local fallback for reports where the AI is unavailable. Repair a line that
+  // stayed at or moved before the previous line, even when the report has no
+  // explicit row numbers.
+  for(let i=1;i<times.length;i++){
+    if(!lines[i].text || !lines[i-1].text || times[i] > times[i-1]) continue;
+    let end=i+1;
+    while(end<times.length && times[end] <= times[i-1]) end++;
+    const right=times[end] ?? Math.min(limit,times[i-1]+6);
+    const gap=(right-times[i-1])/(end-i+1);
+    if(gap < .05) continue;
+    for(let j=i;j<end;j++){
+      times[j]=+(times[i-1]+gap*(j-i+1)).toFixed(3);
+      local.add(j);
+    }
+    i=end-1;
+  }
   if(times.some((t,i)=>t<0||t>limit||t<times[i-1])) throw Error('Проверьте порядок строк и длительность трека');
   return times.flatMap((t,i)=>Math.round(t*1000)===Math.round(lines[i].t*1000)?[]:
     [{i,from:lines[i].t,to:t,text:lines[i].text,local:local.has(i)}]);
