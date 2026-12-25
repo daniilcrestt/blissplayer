@@ -547,6 +547,7 @@ body.playing .np-cover { transform: scale(1.02); }
  .lyrics-ai-actions { display:flex; gap:8px; flex-wrap:wrap; justify-content:flex-end; padding-top:12px; }
  .ly-edit-row.ai-flagged { outline:2px solid #d68b36; outline-offset:-2px; border-radius:9px; background:rgb(214 139 54 / .12); }
  .ly-edit-row.active { outline:2px solid var(--accent); outline-offset:-2px; border-radius:9px; }
+.mod-actions { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
  .time-change {padding:12px; border:1px solid var(--line-2); border-radius:14px; margin:8px 0; overflow-wrap:anywhere; font-size:14px}
  .time-change div {margin-top:7px; font-size:13px; font-variant-numeric:tabular-nums;color:var(--dim)}
  .time-change strong {color:var(--accent,var(--text))}

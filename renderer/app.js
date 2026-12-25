@@ -3812,9 +3812,18 @@ function renderSettings(root) {
       if (isAdmin()) draw();
     };
     function draw() {
-      box.innerHTML = list.length ? list.map(r => `<div class="mod-row"><div class="mod-meta"><b>${esc(r.artist || '')} — ${esc(r.title || '')}</b><small>${r.kind === 'timing' ? 'Сбитый тайминг' : 'Неверный текст'} · ИИ ${r.ai?.score}/100 (${esc(r.ai?.verdict || '')}) · ${esc(r.status)}${r.comment ? ' · ' + esc(r.comment) : ''}</small></div>${r.status === 'ai_checked' ? `<button class="btn btn-ghost sm" data-mod-ok="${esc(r.id)}">Подтвердить</button><button class="btn btn-ghost sm" data-mod-no="${esc(r.id)}">Отклонить</button>` : ''}</div>`).join('') : '<div class="room-note">Очередь пуста. Жалобы на тексты появятся здесь после ИИ-проверки.</div>';
+      box.innerHTML = list.length ? list.map(r => `<div class="mod-row"><div class="mod-meta"><b>${esc(r.artist || '')} — ${esc(r.title || '')}</b><small>${r.kind === 'timing' ? 'Сбитый тайминг' : 'Неверный текст'} · ИИ ${r.ai?.score}/100 (${esc(r.ai?.verdict || '')}) · ${esc(r.status)}${r.comment ? ' · ' + esc(r.comment) : ''}</small></div><div class="mod-actions"><button class="btn btn-ghost sm" data-mod-fix="${esc(r.id)}">Исправить</button>${r.status === 'ai_checked' ? `<button class="btn btn-ghost sm" data-mod-ok="${esc(r.id)}">Подтвердить</button><button class="btn btn-ghost sm" data-mod-no="${esc(r.id)}">Отклонить</button>` : ''}</div></div>`).join('') : '<div class="room-note">Очередь пуста. Жалобы на тексты появятся здесь после ИИ-проверки. Сначала отправьте жалобу из панели текста.</div>';
       $$('[data-mod-ok]', box).forEach(b => b.onclick = () => decide(b.dataset.modOk, 'approved'));
       $$('[data-mod-no]', box).forEach(b => b.onclick = () => decide(b.dataset.modNo, 'rejected'));
+      $$('[data-mod-fix]', box).forEach(b => b.onclick = () => {
+        const report=list.find(r => r.id===b.dataset.modFix);
+        if (!report) return;
+        if (state.current?.id!==report.trackId || !state.lyricsData?.synced?.length) {
+          toast('Сначала включите этот трек, затем откройте редактор текста');
+          return;
+        }
+        openLyricEditorModal();
+      });
     }
     draw();
   };
