@@ -708,6 +708,7 @@ async function loadAndPlay(track, roomStart = null) {
     audio.load();
   }
   state.current = track;
+  if(state.store.settings.eqDevice) loadSoundProfile(track);
   state.currentTracksMap.set(track.id, track);
   document.body.classList.remove('no-track');
   document.body.classList.add('loading');
@@ -793,12 +794,29 @@ function readLevel(){
   const track=state.current, token=state.loadToken;
   if(!track || !desktopGraph) return;
   desktopGraph.level(audio,levelFor(tags),.08);
-  if(!state.store.settings.djLevel && !state.store.settings.djTempo) return;
+  if(!state.store.settings.djLevel && !state.store.settings.djTempo && state.store.settings.djFade!==-1) return;
   bliss.djTags(track).then(info=>{
     if(token!==state.loadToken || mix) return;
     tags=info;
     desktopGraph.level(audio,levelFor(tags),.2);
   }).catch(()=>{});
+}
+function profileKey(track){
+  const s=state.store.settings;
+  const source=s.eqBySource && ['yt','sc','local'].includes(track?.source)?track.source:'all';
+  return (s.eqDevice||'default')+'/'+source;
+}
+function profileFor(track){
+  const s=state.store.settings;
+  return s.eqProfiles?.[profileKey(track)] ?? s.eqProfiles?.[(s.eqDevice||'default')+'/all'] ?? s.eqProfiles?.['default/all'] ?? s.eq;
+}
+function loadSoundProfile(track){
+  const s=state.store.settings;
+  s.eq=structuredClone(profileFor(track));
+  applyEq();
+  syncControlStates();
+  const pop=document.querySelector('#eq-device')?.closest('.pop-eq')?.parentElement;
+  if(pop) renderEqPop(pop);
 }
 function stopMix(){
   preparing=null;
@@ -812,11 +830,15 @@ function stopMix(){
 function mixAllowed(next){
   return next && state.queue[state.index+1]===next && state.backend==='audio' &&
     state.repeat!=='one' && !state.store.room && state.sleep.mode!=='track' &&
-    state.store.settings.djFade>0;
+    (state.store.settings.djFade>0 || state.store.settings.djFade===-1);
 }
 async function prepareMix(){
   if(mix){ if(!mixAllowed(mix.next)) stopMix(); return; }
-  const next=state.queue[state.index+1],fade=Number(state.store.settings.djFade);
+  const next=state.queue[state.index+1],mode=Number(state.store.settings.djFade);
+  const shorter=Math.min(audio.duration,Number(next?.duration)||audio.duration);
+  // In auto mode blend two bars, capped at one tenth of the shorter track.
+  const fade=mode===-1?Math.min(shorter/10,Math.max(2,Math.min(8,480/(tags.bpm||96)))):mode;
+  if(fade<.25) return;
   const left=()=> (audio.duration-audio.currentTime)/audio.playbackRate;
   if(!spareGraph || preparing || audio.paused || !mixAllowed(next) ||
       !Number.isFinite(left()) || left()>fade || left()<.25 || audio.duration<fade*2) return;
@@ -827,7 +849,7 @@ async function prepareMix(){
     mix={next,meta,job};
     spareAudio.src=hit.src;
     spareAudio.volume=audio.volume;
-    spareGraph.set(state.store.settings.eq);
+    spareGraph.set(profileFor(next));
     if(!spareGraph.attach(spareAudio)) return stopMix();
     spareGraph.level(spareAudio,0);
     const ratio=state.store.settings.djTempo && tags.bpm && meta.bpm ? tags.bpm/meta.bpm : 1;
@@ -852,6 +874,7 @@ function finishMix(){
   tags=meta;
   state.current=next;
   state.index++;
+  if(state.store.settings.eqDevice) loadSoundProfile(next);
   state.loadToken++;
   state.currentTracksMap.set(next.id,next);
   audio.playbackRate=state.playbackRate||1;
@@ -1072,19 +1095,21 @@ function removeQueueItem(idx) {
 
 function addToQueue(track, playNextPos = false) {
   if (!track) return;
-  const clean = stripTrack(track);
+  const batch = (Array.isArray(track)?track:[track]).map(t=>stripTrack(t));
+  if(!batch.length) return;
   if (!state.queue.length || !state.current) {
-    playQueue([clean], 0);
+    playQueue(batch, 0);
     return;
   }
   if (playNextPos) {
-    state.queue.splice(state.index + 1, 0, clean);
+    if(typeof stopMix==='function') stopMix();
+    state.queue.splice(state.index + 1, 0, ...batch);
     const current = state.origQueue.indexOf(state.current);
-    state.origQueue.splice(current < 0 ? state.origQueue.length : current + 1, 0, clean);
-    toast('Сыграет следующим');
+    state.origQueue.splice(current < 0 ? state.origQueue.length : current + 1, 0, ...batch);
+    toast(batch.length===1?'Сыграет следующим':`После текущего трека · ${batch.length}`);
   } else {
-    state.queue.push(clean);
-    state.origQueue.push(clean);
+    state.queue.push(...batch);
+    state.origQueue.push(...batch);
     toast('Добавлено в очередь');
   }
   if (state.panelOpen && state.panelTab === 'queue') renderPanel();
@@ -1857,7 +1882,14 @@ function openAiLyricsModal(res, track) {
       if(!fix.isConnected || m.hidden) return;
       if(!current() || offset!==getOffsetSec() || JSON.stringify(lines)!==JSON.stringify(adjustedLines(data)))
         return toast('Трек или тайминги изменились. Повторите проверку',4500);
-      const changes=planTiming(lines,proposals,duration);
+      let changes;
+      try { changes=planTiming(lines,proposals,duration); }
+      catch (error) {
+        // Keep valid local overlap fixes when the model returned one bad row.
+        changes=planTiming(lines,[],duration);
+        if (!changes.length) throw error;
+        toast('ИИ вернул одну некорректную строку. Применены проверенные локальные исправления',4200);
+      }
       if(!changes.length) return toast('ИИ не предложил изменений. Тайминги остались прежними',5000);
       const times=data.synced.map(l=>l.t);
       for(const c of changes) times[c.i]=+(c.to+offset).toFixed(3);
@@ -2500,9 +2532,11 @@ function renderSelBar() {
     bar.hidden = true;
     bar.innerHTML = `<span id="sel-count"></span><button class="btn btn-white sm" id="sel-queue">В очередь</button><button class="btn btn-ghost sm" id="sel-playlist">В плейлист</button><button class="btn btn-ghost sm" id="sel-delete">Удалить</button><button class="btn btn-ghost sm" id="sel-clear">✕</button>`;
     document.body.appendChild(bar);
+    $('#sel-queue').insertAdjacentHTML('beforebegin','<button class="btn btn-white sm" id="sel-next">После этого</button>');
+    $('#sel-next').onclick=()=>{addToQueue(selTracksList(),true);clearSelTracks();};
     $('#sel-queue').addEventListener('click', () => {
       const tracks = selTracksList();
-      tracks.forEach(t => addToQueue(t, false));
+      addToQueue(tracks);
       toast(`Добавлено в очередь: ${tracks.length}`);
       clearSelTracks();
     });
@@ -4291,7 +4325,7 @@ function openTrackMenu(track, anchor, opts = {}) {
   const menu = $('#menu');
   const liked = isLiked(track.id);
   const items = [];
-  items.push(`<button data-m="next">${icon('play')}<span>Сыграть следующим</span></button>`);
+  items.push(`<button data-m="next">${icon('play')}<span>После этого</span></button>`);
   items.push(`<button data-m="queue">${icon('list')}<span>Добавить в очередь</span></button>`);
   items.push(`<button data-m="like">${icon('heart')}<span>${liked ? 'Убрать из любимого' : 'В любимое'}</span></button>`);
   items.push(`<button data-m="wave">${icon('sparkle')}<span>Волна по треку</span></button>`);
@@ -4469,6 +4503,12 @@ function clearSleep() {
 }
 
 function renderEqPop(pop) {
+  const s=state.store.settings;
+  function rememberProfile(){
+    (s.eqProfiles??={})[profileKey(state.current)]=structuredClone(s.eq);
+    if(mix) spareGraph.set(profileFor(mix.next));
+    saveSettings();
+  }
   const eq = state.store.settings.eq || { enabled: false, preset: 'flat', gains: Array(10).fill(0) };
   state.store.settings.eq = eq;
   if (!Array.isArray(eq.gains) || eq.gains.length !== 10) eq.gains = Array(10).fill(0);
@@ -4477,6 +4517,12 @@ function renderEqPop(pop) {
     <div class="pop-head">
       <b>Эквалайзер</b>
       <button class="toggle ${eq.enabled ? 'on' : ''}" id="eq-toggle"></button>
+    </div>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin:8px 0;font-size:12px">
+      <select id="eq-device" class="set-input" aria-label="Профиль звука" style="width:auto">
+        <option value="default">Основной</option><option value="phones">Наушники</option><option value="speakers">Колонки</option>
+      </select>
+      <label><input type="checkbox" id="eq-source"> Отдельно для ${({yt:'YouTube',sc:'SoundCloud',local:'файлов'})[state.current?.source]||'источников'}</label>
     </div>
     <div class="eq-bands" id="eq-bands">
       <svg class="eq-curve" id="eq-curve" viewBox="0 0 420 148" preserveAspectRatio="none">
@@ -4493,6 +4539,16 @@ function renderEqPop(pop) {
     </div>
   </div>`;
 
+  const device=$('#eq-device',pop), separate=$('#eq-source',pop);
+  device.value=s.eqDevice||'default';
+  separate.checked=!!s.eqBySource;
+  device.onchange=separate.onchange=()=>{
+    (s.eqProfiles??={})[profileKey(state.current)]=structuredClone(s.eq);
+    s.eqDevice=device.value;
+    s.eqBySource=separate.checked;
+    loadSoundProfile(state.current);
+    rememberProfile();
+  };
   const updateCurve = () => {
     const pathEl = $('#eq-path', pop);
     if (!pathEl) return;
@@ -4511,7 +4567,7 @@ function renderEqPop(pop) {
     $('.pop-eq', pop).classList.toggle('off', !eq.enabled);
     $('#eq-toggle', pop).classList.toggle('on', eq.enabled);
     applyEq();
-    saveSettings();
+    rememberProfile();
     syncControlStates();
   };
 
@@ -4530,13 +4586,13 @@ function renderEqPop(pop) {
     };
     vs.addEventListener('pointerdown', e => { drag = true; vs.setPointerCapture(e.pointerId); applyPtr(e); });
     vs.addEventListener('pointermove', e => { if (drag) applyPtr(e); });
-    const done = () => { if (!drag) return; drag = false; saveSettings(); };
+    const done = () => { if (!drag) return; drag = false; rememberProfile(); };
     vs.addEventListener('pointerup', done);
     vs.addEventListener('pointercancel', done);
     vs.addEventListener('dblclick', () => {
       eq.gains[i] = 0;
       vs.querySelector('i').style.top = '50%';
-      updateCurve(); applyEq(); saveSettings();
+      updateCurve(); applyEq(); rememberProfile();
     });
   });
 
@@ -4551,7 +4607,7 @@ function renderEqPop(pop) {
       $('#eq-toggle', pop).classList.add('on');
       $$('.eq-band .vs i', pop).forEach((k, i) => { k.style.top = (50 - (eq.gains[i] / 12) * 50) + '%'; });
       $$('[data-preset]', pop).forEach(c => c.classList.toggle('active', c === chip));
-      updateCurve(); applyEq(); saveSettings(); syncControlStates();
+      updateCurve(); applyEq(); rememberProfile(); syncControlStates();
     };
   });
 }

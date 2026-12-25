@@ -81,7 +81,9 @@ async function repair(request,env){
   const parsed=typeof result.response==='string'?JSON.parse(result.response):result.response;
   const times=parsed?.times;
   if(!Array.isArray(times)||times.length!==lines.length||times.some(t=>!Number.isFinite(t))) return reject(502);
-  return respond({changes:times.flatMap((seconds,i)=>Math.abs(lines[i].t-seconds)>=.05?[{line:i+1,seconds}]:[])});
+  return respond({changes:times.flatMap((seconds,i)=>
+    seconds>=0 && seconds<duration && Math.abs(lines[i].t-seconds)>=.05
+      ?[{line:i+1,seconds:+seconds.toFixed(3)}]:[])});
 }
 
 async function translate(request,env) {
