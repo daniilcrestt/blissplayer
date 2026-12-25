@@ -1575,10 +1575,11 @@ function openLyricEditorModal() {
   if (!d || !d.synced?.length) return;
   const trackId = lyricKey();
   const edits = (state.store.settings.lyricEdits || {})[trackId] || [];
+  const draft = (state.store.settings.lyricTimingDrafts || {})[trackId] || [];
   const flagged=new Set(state.store.settings.timingFlags?.[trackId]||[]);
   const m = $('#modal');
   const rows = d.synced.map((l, i) => {
-    const curT = (edits[i] !== undefined) ? edits[i] : l.t;
+    const curT = (draft[i] !== undefined) ? draft[i] : ((edits[i] !== undefined) ? edits[i] : l.t);
     return `<div class="ly-edit-row ${flagged.has(i)?'ai-flagged':''}" data-seek="${Number(curT || 0)}" title="Нажмите, чтобы перейти к этой строке" style="display:flex;align-items:center;gap:10px;padding:6px 8px;border-bottom:1px solid var(--line);font-size:13px;cursor:pointer;">
       <span style="width:24px;color:var(--dimmer);">${i + 1}</span>
       <div style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text);">${esc(l.text || '')}</div>
@@ -1628,7 +1629,27 @@ function openLyricEditorModal() {
   playBtn.onclick = async () => { await togglePlay(); refreshPlayer(); };
   seek.oninput = () => seekTo(Number(seek.value) / 10);
   refreshPlayer();
-  const closeEditor = () => { cancelAnimationFrame(playerFrame); closeModal(); };
+  let dirty = draft.length > 0;
+  let draftSaveTimer = 0;
+  const persistDraft = () => {
+    const values = [];
+    $$('.ly-edit-t', m).forEach(input => { values[Number(input.dataset.idx)] = Number(input.value.replace(',', '.')); });
+    const drafts = state.store.settings.lyricTimingDrafts || {};
+    drafts[trackId] = values;
+    state.store.settings.lyricTimingDrafts = drafts;
+    saveSettings();
+  };
+  $$('.ly-edit-t', m).forEach(input => input.addEventListener('input', () => {
+    dirty = true;
+    clearTimeout(draftSaveTimer);
+    draftSaveTimer = setTimeout(persistDraft, 250);
+  }));
+  const closeEditor = () => {
+    if (dirty && !confirm('Есть несохранённые тайминги. Закрыть редактор? Черновик сохранится.')) return;
+    clearTimeout(draftSaveTimer);
+    cancelAnimationFrame(playerFrame);
+    closeModal();
+  };
   const list = $('.ly-edit-list', m);
   const scrollKey = 'lyricEditorScroll:' + trackId;
   const savedScroll = Number((state.store.settings.lyricEditorScroll || {})[trackId]);
@@ -1656,7 +1677,7 @@ function openLyricEditorModal() {
   $('#ly-edit-close').onclick = closeEditor;
   $('#ly-edit-cancel').onclick = closeEditor;
   $('#ly-edit-save').onclick = () => {
-    if(d!==state.lyricsData || trackId!==lyricKey()) return closeModal();
+    if(d!==state.lyricsData || trackId!==lyricKey()) return closeEditor();
     const inputs = $$('.ly-edit-t', m);
     const newEdits = [];
     inputs.forEach(inp => {
@@ -1674,6 +1695,9 @@ function openLyricEditorModal() {
     const offs = state.store.settings.lyricEdits || {};
     offs[trackId] = newEdits;
     state.store.settings.lyricEdits = offs;
+    const drafts = state.store.settings.lyricTimingDrafts || {};
+    delete drafts[trackId];
+    state.store.settings.lyricTimingDrafts = drafts;
     saveSettings();
     syncLyricTime();
     renderLyricsTargets();
@@ -1686,7 +1710,7 @@ function openLyricEditorModal() {
     if (reopened) reopened.scrollTop = keepScroll;
   };
   document.addEventListener('keydown', function lyEditEsc(e) {
-    if (e.key === 'Escape') { closeModal(); document.removeEventListener('keydown', lyEditEsc); }
+    if (e.key === 'Escape') { closeEditor(); document.removeEventListener('keydown', lyEditEsc); }
   });
 }
 
