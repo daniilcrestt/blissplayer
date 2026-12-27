@@ -344,7 +344,11 @@ async function scRelatedApi(track) {
   return arr.map(scMapApi).filter(Boolean).filter(t => t.id !== track.id);
 }
 
+const searchCache = new Map();
 async function search(query, source = 'all', limit = 20) {
+  const cacheKey = `${source}:${limit}:${String(query).trim().toLowerCase()}`;
+  const cached = searchCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < 30000) return cached.items;
   const jobs = [];
   if (source === 'all' || source === 'yt') jobs.push(flat(`ytmusicsearch${limit}:${query}`, limit).then(es => es.map(mapYt)).catch(() => []));
   else jobs.push(Promise.resolve([]));
@@ -355,10 +359,13 @@ async function search(query, source = 'all', limit = 20) {
       .catch(() => []));
   } else jobs.push(Promise.resolve([]));
   const [yt, sc] = (await Promise.all(jobs)).map(a => a.filter(Boolean));
-  if (source !== 'all') return yt.concat(sc).sort((a, b) => (a.source === 'sc' && a.duration > 0 && a.duration <= 31 ? 1 : 0) - (b.source === 'sc' && b.duration > 0 && b.duration <= 31 ? 1 : 0));
+  if (source !== 'all') { const items=yt.concat(sc).sort((a, b) => (a.source === 'sc' && a.duration > 0 && a.duration <= 31 ? 1 : 0) - (b.source === 'sc' && b.duration > 0 && b.duration <= 31 ? 1 : 0)); searchCache.set(cacheKey,{at:Date.now(),items}); return items; }
   const res = [];
   for (let i = 0; i < Math.max(yt.length, sc.length); i++) { if (yt[i]) res.push(yt[i]); if (sc[i]) res.push(sc[i]); }
-  return res.sort((a, b) => (a.source === 'sc' && a.duration > 0 && a.duration <= 31 ? 1 : 0) - (b.source === 'sc' && b.duration > 0 && b.duration <= 31 ? 1 : 0));
+  const items=res.sort((a, b) => (a.source === 'sc' && a.duration > 0 && a.duration <= 31 ? 1 : 0) - (b.source === 'sc' && b.duration > 0 && b.duration <= 31 ? 1 : 0));
+  searchCache.set(cacheKey,{at:Date.now(),items});
+  if (searchCache.size > 80) searchCache.delete(searchCache.keys().next().value);
+  return items;
 }
 
 async function related(track) {

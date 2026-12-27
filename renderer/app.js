@@ -2896,7 +2896,7 @@ function renderSearch(root) {
       $('#search-body').innerHTML = searchBodyHtml();
       return;
     }
-    searchDebounce = setTimeout(() => runSearch(), 420);
+    searchDebounce = setTimeout(() => runSearch(), 140);
   });
   input.addEventListener('keydown', e => {
     if (e.key === 'Enter') {

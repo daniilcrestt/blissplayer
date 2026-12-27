@@ -585,6 +585,7 @@ body.playing .np-cover { transform: scale(1.02); }
    а радиальная маска гасит эффект к краям эллипса — без видимой кромки плашки
    (прямоугольный backdrop на самом wrap раньше давал ступеньку сквозь точки). */
 .sel-check { position: absolute; inset: 0; margin: auto; width: 22px; height: 22px; border-radius: 7px; border: 1px solid var(--line-2); display: grid; place-items: center; color: transparent; background: var(--surface-2); opacity: 0; transition: opacity .15s, background .15s, color .15s; cursor: pointer; }
+.sel-check { top: 50%; left: 50%; right: auto; bottom: auto; transform: translate(-50%, -50%); margin: 0; }
 .sel-check .i { width: 13px; height: 13px; }
 .trk-n { position: relative; }
 .trk:hover .sel-check, .trk.selected .sel-check { opacity: 1; }
