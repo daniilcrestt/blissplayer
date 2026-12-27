@@ -36,6 +36,7 @@ async function testYoutube(main) {
     URL, crypto, clearTimeout, setTimeout, process:{env:{}}, fs:{existsSync:()=>true},
     YTDLP:'yt-dlp', findNodeBinary:()=> 'node', access:{guard:noop},
     store:{settings:{},downloads:[]}, isPremiumActive:()=>false,
+    app:{isPackaged:true},verified:async()=>true,
     spawn(_,args){
       calls.push(args);
       const child=Object.assign(new EventEmitter(),{stdout:new PassThrough(),stderr:new PassThrough()});

@@ -1,5 +1,7 @@
 # Blissplayer
 
+**Latest development update:** [Bliss 1.5.4 — Behind the Silence](CHANGELOG.md)
+
 **Blissplayer** is a minimalist desktop music player built with Electron featuring SoundCloud and YouTube integration, a live audio visualizer, synchronized lyrics, and an adaptive dark interface.
 
 ---

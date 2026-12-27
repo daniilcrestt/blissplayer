@@ -26,6 +26,13 @@ async function test(){
     body?{method:'POST',headers:{'Content-Length':String(Buffer.byteLength(body))},body}:{}),bindings);
   assert.deepEqual(await (await call('health')).json(),{clients,lyrics:true});
   assert.equal((await call('token/discord','grant_type=client_credentials')).status,400);
+  const verifier='a'.repeat(43);
+  global.fetch=async(_,opts)=>{
+    assert.equal(opts.body.get('code_verifier'),verifier);
+    return Response.json({access_token:'mock'});
+  };
+  assert.equal((await call('token/google','grant_type=authorization_code&code=a&code_verifier='+verifier)).status,200);
+  assert.equal((await call('token/google','grant_type=authorization_code&code=a&code_verifier=short')).status,400);
   for(const svc of Object.keys(TOKEN_URL)){
     for(const grant of ['authorization_code','refresh_token']){
       global.fetch=async(url,opts)=>{

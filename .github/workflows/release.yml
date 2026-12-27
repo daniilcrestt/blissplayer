@@ -2,21 +2,25 @@ name: Release
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - 'release/v*'
-    tags:
-      - 'v*'
 
 permissions:
   contents: write
 
 jobs:
   release:
+    if: github.ref == 'refs/heads/dev/crestt119'
     runs-on: windows-latest
+    environment: production
+    env:
+      BLISS_RELEASE: 'true'
+      BLISS_SIGNER_SHA256: ${{ vars.BLISS_SIGNER_SHA256 }}
+      BLISS_PREMIUM_PUBLIC_KEY: ${{ vars.BLISS_PREMIUM_PUBLIC_KEY }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22
           cache: npm
@@ -24,9 +28,13 @@ jobs:
         shell: pwsh
         run: |
           $tag = "v$((Get-Content package.json -Raw | ConvertFrom-Json).version)"
-          if ($env:GITHUB_REF_NAME -notin @($tag, "release/$tag")) { throw 'Use the matching release tag or branch' }
+          if ($env:GITHUB_REF_NAME -ne 'dev/crestt119') { throw 'Wrong branch' }
+          if ((git rev-list -1 "refs/tags/$tag") -ne $env:GITHUB_SHA) { throw 'Require matching tag on this commit' }
+          if (!$env:BLISS_SIGNER_SHA256 -or !$env:BLISS_PREMIUM_PUBLIC_KEY) { throw 'Missing release trust configuration' }
       - run: npm ci
+      - run: npm audit --audit-level=high
       - run: npm test
+      - run: npm run test:security-ui
       - name: Configure rights service
         if: vars.BLISS_ACCESS_URL != ''
         env:
@@ -46,16 +54,24 @@ jobs:
           SOUNDCLOUD_CLIENT_SECRET: ${{ secrets.SOUNDCLOUD_CLIENT_SECRET }}
           BLISS_LOCAL_AI_KEY: ${{ secrets.BLISS_LOCAL_AI_KEY }}
           BLISS_CRYPTOBOT_TOKEN: ${{ secrets.BLISS_CRYPTOBOT_TOKEN }}
+          BLISS_PREMIUM_PRIVATE_KEY: ${{ secrets.BLISS_PREMIUM_PRIVATE_KEY }}
           PAYMENT_URL: ${{ vars.BLISS_PAYMENT_URL }}
         run: node scripts/deploy-services.cjs
       - name: Configure public Crypto Pay gateway
         env:
           PAYMENT_URL: ${{ vars.BLISS_PAYMENT_URL || 'https://bliss-payments.blissplayer-app.workers.dev/invoice' }}
         run: node scripts/configure-payments.cjs
-      - name: Build Windows installer
-        run: npm run dist
+      - run: npm run predist
+      - run: npx --no-install electron-builder --win --dir
+      - name: Sign and package Windows installer
+        env:
+          BLISS_PFX_BASE64: ${{ secrets.BLISS_PFX_BASE64 }}
+          BLISS_PFX_PASSWORD: ${{ secrets.BLISS_PFX_PASSWORD }}
+        run: node scripts/build-windows.cjs
       - name: Verify packaged public configuration
         run: node scripts/check-package.cjs
+      - run: node scripts/check-windows.cjs
+      - run: npm run test:security-ui -- --from-asar
       - name: Smoke install and launch
         shell: pwsh
         run: |
@@ -78,24 +94,18 @@ jobs:
         run: |
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
           $tag = "v$version"
-          if ($env:GITHUB_REF_TYPE -eq 'branch' -and $env:GITHUB_REF_NAME -ne "release/$tag") { throw 'Use the matching release branch' }
-          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne $tag) { throw 'Version mismatch' }
+          if ($env:GITHUB_REF_NAME -ne 'dev/crestt119') { throw 'Wrong branch' }
           $files = @("dist/Bliss-Setup-$version.exe", "dist/latest.yml")
           foreach ($file in $files) {
             if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing $file" }
           }
           gh release view $tag --json tagName
           if ($LASTEXITCODE -ne 0) {
-            $notes = node --input-type=module -e "import { releaseNotes } from './renderer/release.mjs'; console.log(releaseNotes[process.argv[1]] || '')" $version
+            $title = node scripts/release-notes.mjs --write
             if ($LASTEXITCODE -ne 0) { throw 'Cannot read release notes' }
-            if ($notes) {
-              $notes | Set-Content -LiteralPath dist/release-notes.txt -Encoding utf8
-              gh release create $tag --verify-tag --title "Bliss $version" --notes-file dist/release-notes.txt @files
-            } else {
-              gh release create $tag --verify-tag --title "Bliss $version" --generate-notes @files
-            }
+            gh release create $tag --verify-tag --title "$title" --notes-file dist/release-notes.txt @files
           } else {
-            gh release upload $tag @files --clobber
+            throw 'Release exists. Publish a new version instead of overwriting files.'
           }
           if ($LASTEXITCODE -ne 0) { throw 'Upload failed' }
           $assets = gh release view $tag --json assets --jq '.assets[].name'

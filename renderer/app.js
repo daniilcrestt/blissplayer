@@ -11,7 +11,15 @@ const $$ = (s, root = document) => [...root.querySelectorAll(s)];
 
 /* ---------------------------------------------------------------- helpers */
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const cssUrl = u => u ? `url('${String(u).replace(/['\\\n\r]/g, '\\$&')}')` : '';
+const cssUrl = value => {
+  try {
+    const url=new URL(value);
+    if (url.protocol!=='https:' && !(url.protocol==='bliss:' && url.host==='app') &&
+        !/^data:image\/(?:png|jpeg|webp|gif);base64,/i.test(url.href)) return '';
+    // This value is used both in CSSOM and inside double-quoted HTML attributes.
+    return `url('${url.href.replace(/['"\\<>`]/g,c=>'%'+c.charCodeAt(0).toString(16)).replace(/&/g,'\\26 ')}')`;
+  } catch {return '';}
+};
 const icon = id => `<svg class="i"><use href="#i-${id}"/></svg>`;
 const fmtTime = sec => {
   sec = Math.max(0, Math.floor(Number(sec) || 0));
@@ -3320,9 +3328,9 @@ async function switchProfileFromUi(id, pin) {
     toast('Аккаунт изменён');
   } catch (e) { toast(ipcErr(e) || 'Не удалось сменить аккаунт', 4000); }
 }
-async function removeProfileFromUi(id) {
+async function removeProfileFromUi(id,pin) {
   try {
-    await bliss.auth.removeProfile(id);
+    await bliss.auth.removeProfile(id,pin);
     await reloadStore();
     renderLoginProfiles();
     toast('Аккаунт убран из списка');
@@ -4435,6 +4443,7 @@ function renderProfilePop(pop) {
       <button data-action="add-profile">${icon('plus')}<span>Добавить аккаунт</span></button>
       <button data-action="set-pin">${icon('lock')}<span>PIN профиля</span></button>
       <button data-action="acct-settings">${icon('gear')}<span>Настройки аккаунта</span></button>
+      ${state.store.accessConfigured?'<button class="danger" data-action="logout-all">Выйти на всех устройствах Bliss</button>':''}
       <button class="danger" data-action="logout-discord">${icon('x')}<span>Выйти</span></button>
     </div>` : `
     <div class="pop-profile">
@@ -5180,17 +5189,26 @@ function wireEvents() {
         if (prof?.hasPin) pinModal('Введите PIN профиля', 'Войти', pin => switchProfileFromUi(act.dataset.profile, pin));
         else switchProfileFromUi(act.dataset.profile);
       }
-      else if (a === 'set-pin') pinModal('PIN текущего аккаунта', 'Сохранить', async pin => {
+      else if (a === 'set-pin') {
+        const change=previous=>pinModal('Новый PIN · 4–12 цифр', 'Сохранить', async pin => {
         try {
-          await bliss.auth.setProfilePin(pin || null);
+          await bliss.auth.setProfilePin(pin || null,previous);
           await reloadStore();
           renderProfile();
           toast(pin ? 'PIN установлен' : 'PIN снят');
         } catch (e) { toast(ipcErr(e) || 'Не удалось изменить PIN', 4000); }
-      });
-      else if (a === 'remove-profile') removeProfileFromUi(act.dataset.profile);
+        });
+        if (state.store.profiles?.some(p=>p.active && p.hasPin)) pinModal('Текущий PIN','Далее',change);
+        else change();
+      }
+      else if (a === 'remove-profile') {
+        const id=act.dataset.profile;
+        if (state.store.profiles?.some(p=>p.id===id && p.hasPin)) pinModal('PIN удаляемого профиля','Удалить',pin=>removeProfileFromUi(id,pin));
+        else removeProfileFromUi(id);
+      }
       else if (a === 'add-profile') loginFromUi();
       else if (a === 'logout-discord') logoutDiscord();
+      else if (a === 'logout-all') bliss.auth.logoutAll().catch(e=>toast(ipcErr(e),4000));
       else if (a === 'fill-related' && state.current) {
         toast('Подбираю похожие…');
         extendWave(state.current).then(ok => toast(ok ? 'Добавлено в очередь' : 'Новых рекомендаций не найдено'));

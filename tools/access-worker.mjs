@@ -36,12 +36,13 @@ export default {
       const discord=await identify('https://discord.com/api/users/@me',request.headers.get('X-Discord'));
       const actor=discord.id;
       if (!policy.validId(actor)) return reply({},403);
-      if (input.action!=='self' && !library) {
+      if (!['self','logoutAll'].includes(input.action) && !library) {
         const yt=await identify('https://www.googleapis.com/youtube/v3/channels?part=id&mine=true&maxResults=1',request.headers.get('X-YouTube'));
         if (!yt.items?.[0]?.id) return reply({},403);
       }
       const db=env.ACCESS.get(env.ACCESS.idFromName('bliss'));
-      return db.fetch('https://internal/',{method:'POST',body:JSON.stringify({actor,input})});
+      const epoch=request.headers.get('X-Bliss-Epoch');
+      return db.fetch('https://internal/',{method:'POST',body:JSON.stringify({actor,input,epoch})});
     } catch { return reply({error:'Не удалось подтвердить Discord или YouTube'},403); }
   }
 };
@@ -58,7 +59,15 @@ export class Access {
       if(!pins.validTrack(id)) return reply({},400);
       return reply(await this.storage.get('lyrics:'+id) || null);
     }
-    const {actor,input}=await request.json();
+    const {actor,input,epoch}=await request.json();
+    const sessionKey='epoch:'+actor;
+    const current=await this.storage.get(sessionKey)||0;
+    if (epoch!=null && epoch!==String(current)) return reply({revoked:true},401);
+    if (input.action==='logoutAll') {
+      if (epoch!==String(current)) return reply({},403);
+      await this.storage.put(sessionKey,current+1);
+      return reply({revoked:true});
+    }
     if(['libraryRead','libraryWrite'].includes(input.action)){
       const key='library:'+actor;
       const result=await this.storage.transaction(async tx=>{
@@ -89,7 +98,7 @@ export class Access {
     }
     if (input.action==='self') {
       const {history,...row}=await this.storage.get(actor)||{};
-      return reply({id:actor,row,owner:actor===this.owner});
+      return reply({id:actor,row,owner:actor===this.owner,epoch:current});
     }
     if (!policy.validId(input.target)) return reply({},400);
     try {

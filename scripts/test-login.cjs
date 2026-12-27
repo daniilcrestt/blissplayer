@@ -8,7 +8,7 @@ async function test() {
   const store={};
   let saved=0,checks=0;
   const ctx=vm.createContext({
-    store,authBusy:false,crypto:require('node:crypto'),win:null,AUTH_PORT:{},REDIRECT:{},TOKEN_URL:{},
+    store,authBusy:false,crypto:require('node:crypto'),AbortSignal,win:null,AUTH_PORT:{},REDIRECT:{},TOKEN_URL:{},
     hasKeys:()=>true,authKeys:()=>({id:'fixture',secret:'fixture'}),buildAuthorize:(_,__,state)=>state,
     loopbackAuth:async({authorizeUrl})=>({state:authorizeUrl,code:'fixture'}),
     exchangeToken:async()=>({access_token:'sample',refresh_token:'sample-refresh'}),
@@ -29,6 +29,22 @@ async function test() {
   assert.equal(store.account.via,'discord');
   assert.equal(checks,1);
   assert.equal(saved,3);
+  Object.assign(ctx,{structuredClone,profileIdOf:()=>null});
+  vm.runInContext(source.slice(source.indexOf('async function accessToken('),source.indexOf('function logoutService(')),ctx);
+  let calls=0;
+  ctx.exchangeToken=async()=>{calls++;return {access_token:'rotated'};};
+  store.google.expires=0;
+  assert.deepEqual(await Promise.all([ctx.accessToken('google'),ctx.accessToken('google')]),['rotated','rotated']);
+  assert.equal(calls,1);
+  assert.equal(store.google.refresh,'sample-refresh');
+  store.google.expires=0;
+  ctx.logoutService=svc=>{store[svc]=null;};
+  ctx.exchangeToken=async()=>{throw Object.assign(Error('expired'),{code:'invalid_grant'});};
+  await assert.rejects(ctx.accessToken('google'));
+  assert.equal(store.google,null);
+  ctx.exchangeToken=async()=>({access_token:'sample',refresh_token:'new-refresh'});
+  await ctx.loginService('google');
+  assert.equal(store.google.refresh,'new-refresh');
   console.log('Login and Discord permission refresh OK');
 }
 test().catch(e=>{console.error(e);process.exitCode=1;});

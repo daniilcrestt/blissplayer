@@ -93,6 +93,11 @@ async function test() {
   await other.refresh();other.guard();
   const result=await root.request({action:'lookup',target:user});
   assert.equal(result.row.history.length,3);
+  const second=client(user);
+  await second.refresh();
+  await other.request({action:'logoutAll'});
+  await assert.rejects(second.refresh(),/Сессия завершена/);
+  await client(user).refresh();
   console.log('Access policy and two simulated clients OK');
 }
 test().catch(e=>{console.error(e);process.exitCode=1;});

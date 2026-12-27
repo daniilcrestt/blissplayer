@@ -1,14 +1,18 @@
 {
   "name": "bliss",
   "productName": "Bliss",
-  "version": "1.5.3",
+  "version": "1.5.4",
   "description": "Bliss — музыкальный плеер: YouTube, SoundCloud и твои файлы в одном окне",
   "main": "src/main.js",
   "scripts": {
+    "prestart": "node scripts/build-preload.cjs",
+    "predist": "node scripts/build-preload.cjs && node scripts/build-renderer.cjs",
+    "pretest": "node scripts/build-preload.cjs && node scripts/test-security.cjs && node scripts/release-notes.mjs",
+    "test:security-ui": "electron scripts/test-security-ui.cjs",
     "start": "electron .",
     "test": "node --check src/main.js && node --input-type=module --check < renderer/app.js && node scripts/test-payments.cjs && node scripts/test-roles.cjs && node scripts/test-access.cjs && node scripts/test-login.cjs && node scripts/test-services.cjs && node scripts/test-player.cjs && node scripts/test-131.cjs && node scripts/test-rooms.cjs",
     "dist": "electron-builder --win --dir && node scripts/build-windows.cjs",
-    "release": "npm run dist && gh release create v%npm_package_version% --verify-tag --generate-notes dist/Bliss-Setup-%npm_package_version%.exe dist/latest.yml"
+    "release": "node -e \"throw Error('Use the protected Release workflow')\""
   },
   "keywords": [],
   "author": "Bliss",
@@ -16,7 +20,8 @@
   "type": "commonjs",
   "devDependencies": {
     "electron": "^45.8.2",
-    "electron-builder": "^26.18.0"
+    "electron-builder": "^26.18.0",
+    "terser": "5.51.4"
   },
   "dependencies": {
     "@fontsource/manrope": "^5.3.2",
@@ -27,7 +32,26 @@
     "secure-remote-password": "^0.3.1",
     "three": "^0.187.0"
   },
+  "overrides": {
+    "electron-updater": {
+      "semver": "7.8.6"
+    },
+    "app-builder-lib": {
+      "semver@^7": "7.8.6"
+    },
+    "minimatch@>=7 <11.0.28": "11.0.28",
+    "tar@<=8.0.1": "8.2.2"
+  },
   "build": {
+    "electronFuses": {
+      "enableCookieEncryption": true,
+      "grantFileProtocolExtraPrivileges": false,
+      "runAsNode": false,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true
+    },
     "appId": "app.bliss.player",
     "productName": "Bliss",
     "files": [
@@ -35,7 +59,7 @@
       "!src/internal/registry.js",
       "!**/.env",
       "!**/.env.*",
-      "renderer/**/*",
+      {"from":"build/bliss-renderer","to":"renderer","filter":["**/*"]},
       "assets/**/*",
       "node_modules/**/*"
     ],

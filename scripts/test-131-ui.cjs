@@ -8,7 +8,7 @@ app.whenReady().then(async()=>{
     const file=path.join(__dirname,'..',url.pathname);
     if(url.pathname==='/renderer/app.js'){
       const src=fs.readFileSync(file,'utf8').replace('const bliss = window.bliss;', 'const empty=async()=>({});const api=new Proxy({}, {get:()=>empty}); const bliss=new Proxy({},{get:()=>api});')
-        .replace(/\ninit\(\);\s*$/, '\nwindow.runTest=()=>{wireEvents();state.store.accounts={discord:{user:{id:"111111111111111111"}}};renderSettings($("#view"));localStorage.setItem("bliss.lastVersion","1.5.2");showRelease("1.5.3",true);};');
+        .replace(/\ninit\(\);\s*$/, '\nwindow.runTest=()=>{wireEvents();state.store.accounts={discord:{user:{id:"111111111111111111"}}};renderSettings($("#view"));localStorage.setItem("bliss.lastVersion","1.5.3");showRelease("1.5.4",true);};');
       return new Response(src.replace('get:()=>api','get:(o,k)=>k==="repairTiming"?async()=>[{line:2,seconds:4.215}]:api')+`
         window.test152=async()=>{
           const check=(ok,label)=>{if(!ok)throw Error(label)};
@@ -100,7 +100,7 @@ app.whenReady().then(async()=>{
   });
   await w.loadURL('bliss://app/renderer/index.html');
   await w.webContents.executeJavaScript('runTest()');
-  if(!await w.webContents.executeJavaScript(`document.querySelector('.release-news h2')?.textContent.includes('1.5.3') && document.querySelector('.release-news p')?.textContent.includes('YouTube')`)) throw Error('1.5.3 release notes');
+  if(!await w.webContents.executeJavaScript(`document.querySelector('.release-news h2')?.textContent==='Bliss 1.5.4 — Behind the Silence' && document.querySelector('.release-news p')?.textContent.includes('Security & Privacy')`)) throw Error('1.5.4 release notes');
   const res=await w.webContents.executeJavaScript('(()=>{const news=document.querySelector(".release-news");if(!news || news.getBoundingClientRect().bottom>innerHeight) throw Error("dialog");news.close();document.querySelector("[data-fade=\\"6\\"]").click();document.querySelector("[data-pref=djLevel]").click();return [document.querySelectorAll("[data-cloud]").length,document.querySelector("[data-fade].active").textContent,document.querySelector("[data-pref=djLevel]").classList.contains("on")];})()');
   console.log(res);
   await w.webContents.executeJavaScript('testTiming()');

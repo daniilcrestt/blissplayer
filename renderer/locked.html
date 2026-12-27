@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Bliss · Профиль заблокирован</title>
+<style>
+body{margin:0;display:grid;place-items:center;min-height:100vh;background:#090909;color:white;font:16px system-ui;-webkit-app-region:drag}
+main{width:min(320px,85vw);text-align:center;-webkit-app-region:no-drag}
+input,button{box-sizing:border-box;display:block;width:100%;border:none;border-radius:14px;background:#222;color:white;padding:14px;font:inherit;text-align:center;margin:10px 0}
+button{cursor:pointer}#go{background:white;color:black;font-weight:600}p{min-height:1.4em;color:#bbb}
+</style></head><body><main>
+<h1>Bliss</h1><label for="pin">Введите PIN профиля</label>
+<input autofocus id="pin" type="password" maxlength="12" autocomplete="off">
+<button id="go">Разблокировать</button><button id="exit">Закрыть Bliss</button>
+<p role="status"></p></main><script src="locked.js"></script></body></html>

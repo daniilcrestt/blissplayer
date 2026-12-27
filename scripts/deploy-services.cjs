@@ -22,6 +22,10 @@ function settings(env) {
   }
   if(env.BLISS_LOCAL_AI_KEY?.trim()) services.BLISS_LOCAL_AI_KEY=read('BLISS_LOCAL_AI_KEY');
   const payments=env.BLISS_CRYPTOBOT_TOKEN?.trim()?{BLISS_CRYPTOBOT_TOKEN:env.BLISS_CRYPTOBOT_TOKEN.trim()}:null;
+  if (payments && env.BLISS_PREMIUM_PUBLIC_KEY) {
+    payments.BLISS_PREMIUM_PUBLIC_KEY=read('BLISS_PREMIUM_PUBLIC_KEY');
+    payments.BLISS_PREMIUM_PRIVATE_KEY=read('BLISS_PREMIUM_PRIVATE_KEY');
+  }
   if(!payments && !env.PAYMENT_URL) throw Error('Set BLISS_CRYPTOBOT_TOKEN or BLISS_PAYMENT_URL');
   return {services,clients,payments};
 }
@@ -37,7 +41,7 @@ async function deploy(env) {
   if(!clients.soundcloud) console.log('SoundCloud account linking disabled for this build');
   const cli=path.join(env.RUNNER_TEMP,'bliss-cli/node_modules/wrangler/bin/wrangler.js');
   const childEnv={...env,WRANGLER_SEND_METRICS:'false',CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV:'false'};
-  for(const k of [...Object.keys(services),'BLISS_CRYPTOBOT_TOKEN']) delete childEnv[k];
+  for(const k of [...Object.keys(services),'BLISS_CRYPTOBOT_TOKEN','BLISS_PREMIUM_PRIVATE_KEY']) delete childEnv[k];
   if(!childEnv.CLOUDFLARE_ACCOUNT_ID?.trim()){
     delete childEnv.CLOUDFLARE_ACCOUNT_ID;
     const info=spawnSync(process.execPath,[cli,'whoami','--json'],{

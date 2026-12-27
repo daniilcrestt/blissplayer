@@ -32,11 +32,13 @@ async function transact(order, {token, gateway}) {
   const {code, amount, plan='donation'} = order;
   if (plan!=='donation' && (!Object.hasOwn(plans,plan) || plans[plan].price!==amount))
     throw Error('Invalid plan');
-  const payload=plan==='donation' ? code : plan+':'+code;
+  if (order.subject!==undefined && !/^[a-f0-9]{64}$/.test(order.subject)) throw Error('Invalid subject');
+  const payload=(plan==='donation' ? code : plan+':'+code)+(order.subject?':'+order.subject:'');
   const id = order.id == null ? null : invoiceId(order.id);
   if (gateway) {
-    const data = await post(gateway,{code,amount,id,plan});
-    if (id) return {paid:data.paid===true && data.id===id, id};
+    const data = await post(gateway,{code,amount,id,plan,subject:order.subject,previous:order.previous});
+    if (id) return {paid:data.paid===true && data.id===id, id,...(order.subject?{receipt:data.receipt}:{})};
+    if (order.subject && !data.signed) throw Error('Signed payments unavailable');
     return {url:invoiceLink(data.url),id:invoiceId(data.id)};
   }
   if (!token) throw Error('Missing configuration');
@@ -50,8 +52,8 @@ async function transact(order, {token, gateway}) {
     const inv=data.result;
     return {url:invoiceLink(inv.bot_invoice_url || inv.pay_url),id:invoiceId(inv.invoice_id)};
   }
-  const paid=data.result.items.some(inv=>String(inv.invoice_id)===id && inv.payload===payload &&
+  const paid=data.result.items.find(inv=>String(inv.invoice_id)===id && inv.payload===payload &&
     inv.status==='paid' && inv.asset==='USDT' && Number(inv.amount)===amount);
-  return {id,paid};
+  return {id,paid:!!paid,...(order.subject&&paid?{paidAt:Date.parse(paid.paid_at)}:{})};
 }
 module.exports={transact};

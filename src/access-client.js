@@ -3,7 +3,7 @@ const policy=require('./access-policy');
 const pins=require('./lyric-pin');
 const {url}=require('./access-endpoint.json');
 
-function createClient(store,accessToken,save,notify) {
+function createClient(store,accessToken,save,notify,onRevoke) {
   let checkedId='', lastCheck=0, pending;
   const id=()=>store.discord?.user?.id;
   const row=()=>id() && store.accessRecord?.id===id() ? store.accessRecord.row : {};
@@ -17,7 +17,8 @@ function createClient(store,accessToken,save,notify) {
     if (!discord) throw Error('Войдите через Discord');
     const headers={'Content-Type':'application/json','X-Discord':await accessToken('discord')};
     const library=['libraryRead','libraryWrite'].includes(input.action);
-    if (input.action!=='self' && !library) headers['X-YouTube']=await accessToken('google');
+    if (!['self','logoutAll'].includes(input.action) && !library) headers['X-YouTube']=await accessToken('google');
+    if (discord.sessionEpoch!=null) headers['X-Bliss-Epoch']=String(discord.sessionEpoch);
     const check=()=>{
       if (discord!==store.discord || google!==store.google) throw Error('Аккаунт изменился');
     };
@@ -28,7 +29,15 @@ function createClient(store,accessToken,save,notify) {
     if(res.status===409) throw Error('Библиотека изменена на другом устройстве');
     const result=await res.json();
     check();
+    if (res.status===401 && result.revoked) {onRevoke?.();throw Error('Сессия завершена');}
     if (!res.ok) throw Error(result.error||'Сервер отклонил запрос');
+    if (input.action==='logoutAll' && result.revoked===true) return result;
+    if (input.action==='self' && result.id===id() && Number.isSafeInteger(result.epoch) && discord.sessionEpoch==null) {
+      discord.sessionEpoch=result.epoch;
+      const bundle=store.profiles?.['discord:'+id()];
+      if (bundle?.discord) bundle.discord.sessionEpoch=result.epoch;
+      save();
+    }
     if(library && Number.isSafeInteger(result.version)) return result;
     if(input.action==='pinLyrics' && Number.isSafeInteger(result.revision)) return result;
     if (result.id!==(input.action==='self'?id():input.target) || !result.row)

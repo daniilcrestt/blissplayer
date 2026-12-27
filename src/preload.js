@@ -1,17 +1,29 @@
 'use strict';
 const { contextBridge, ipcRenderer } = require('electron');
 
-contextBridge.exposeInMainWorld('bliss', {
+if (location.href==='bliss://app/renderer/locked.html') {
+  contextBridge.exposeInMainWorld('bliss',{
+    close:()=>ipcRenderer.send('win','close'),
+    unlock:pin=>ipcRenderer.invoke('auth:unlock',pin)
+  });
+} else if (location.href==='bliss://app/renderer/blocked.html') {
+  contextBridge.exposeInMainWorld('bliss',{
+    win:()=>ipcRenderer.send('win','close'),
+    store:{get:()=>ipcRenderer.invoke('store:get')},
+    access:{onChange:cb=>ipcRenderer.on('access:changed',()=>cb())}
+  });
+} else if (location.href==='bliss://app/renderer/index.html') contextBridge.exposeInMainWorld('bliss', {
   win: act => ipcRenderer.send('win', act),
   onWinState: cb => ipcRenderer.on('win:state', (e, s) => cb(s)),
   store: { get: () => ipcRenderer.invoke('store:get'), set: (k, v,id) => ipcRenderer.invoke('store:set', k, v,id) },
   auth: {
     login: svc => ipcRenderer.invoke('auth:login', svc),
     logout: svc => ipcRenderer.invoke('auth:logout', svc),
+    logoutAll: ()=>ipcRenderer.invoke('auth:logout-all'),
     sync: svc => ipcRenderer.invoke('auth:sync', svc),
     switchProfile: (id, pin) => ipcRenderer.invoke('auth:switch-profile', id, pin),
-    removeProfile: id => ipcRenderer.invoke('auth:remove-profile', id),
-    setProfilePin: pin => ipcRenderer.invoke('auth:set-profile-pin', pin),
+    removeProfile: (id,pin) => ipcRenderer.invoke('auth:remove-profile', id,pin),
+    setProfilePin: (pin,previous) => ipcRenderer.invoke('auth:set-profile-pin', pin,previous),
     pin: (id, on) => ipcRenderer.invoke('auth:pin', id, on)
   },
   setup: {

@@ -322,6 +322,7 @@ setInterval(checkPlayerHealth, 350);
 
 /* ----------------------------------------------------------- IPC commands */
 ipcRenderer.on('yt:load', async (e, { vid, seq, startAt = 0, autoplay = true }) => {
+  if (typeof vid!=='string'||!/^[\w-]{11}$/.test(vid)||!Number.isSafeInteger(seq)||!Number.isFinite(startAt)) return;
   activeVid = vid;
   loadSeq = seq;
   endedSentForSeq = -1;

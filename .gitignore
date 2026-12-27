@@ -13,3 +13,8 @@ build/
 scratch/
 src/services.json
 src/internal/registry.js
+src/yt-bundle.js
+src/trust.json
+*.pfx
+*.p12
+*.key

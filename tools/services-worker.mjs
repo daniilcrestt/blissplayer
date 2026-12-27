@@ -12,10 +12,18 @@ async function oauth(request,env,svc) {
   const key=grant_type==='authorization_code'?'code':grant_type==='refresh_token'?'refresh_token':null;
   if (!key || !input.get(key)) return reject();
   const form=new URLSearchParams({client_id,client_secret,grant_type,[key]:input.get(key)});
+  if (svc==='google' && key==='code' && input.has('code_verifier')) {
+    const verifier=input.get('code_verifier');
+    if (!/^[\w.~-]{43,128}$/.test(verifier)) return reject();
+    form.set('code_verifier',verifier);
+  }
   if (key==='code' || svc!=='google') form.set('redirect_uri',REDIRECT[svc]);
   const res=await fetch(TOKEN_URL[svc],{method:'POST',redirect:'manual',signal:AbortSignal.timeout(15000),
     headers:{Accept:'application/json','Content-Type':'application/x-www-form-urlencoded'},body:form});
-  if (!res.ok) return reject(401);
+  if (!res.ok) {
+    if ((await res.json().catch(()=>null))?.error==='invalid_grant') return respond({error:'invalid_grant'},401);
+    return reject(401);
+  }
   const {access_token,refresh_token,expires_in}=await res.json();
   if (!access_token) return reject(502);
   return respond({access_token,refresh_token,expires_in});

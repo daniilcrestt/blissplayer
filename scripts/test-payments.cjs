@@ -23,8 +23,8 @@ async function test() {
     if (url.endsWith('/getMe')) return Response.json({ok:true});
     const body=JSON.parse(opts.body);
     if (url.endsWith('/createInvoice')) {
-      assert.equal(body.payload,order.code);
-      assert.equal(body.amount,'5.00');
+      assert.equal(body.payload,invoice.payload);
+      assert.equal(body.amount,invoice.amount);
       return Response.json({ok:true,result:invoice});
     }
     assert.equal(body.invoice_ids,'42');
@@ -43,6 +43,19 @@ async function test() {
     assert.equal(await paid(),false);
     invoice[k]=old;
   }
+  const crypto=require('node:crypto');
+  const {publicKey,privateKey}=crypto.generateKeyPairSync('ed25519');
+  env.BLISS_PREMIUM_PUBLIC_KEY=Buffer.from(publicKey.export({format:'jwk'}).x,'base64url').toString('base64');
+  env.BLISS_PREMIUM_PRIVATE_KEY=privateKey.export({type:'pkcs8',format:'der'}).toString('base64');
+  const receipts=require('../src/receipt');
+  const subject=receipts.subject('user','pc');
+  const premiumOrder={...order,subject,plan:'month',amount:1.99};
+  Object.assign(invoice,{payload:`month:${order.code}:${subject}`,amount:'1.99',paid_at:new Date().toISOString()});
+  assert.equal((await transact(premiumOrder,{gateway})).url,link);
+  const result=await transact({...premiumOrder,id:'42'},{gateway});
+  assert(receipts.verify(result.receipt,env.BLISS_PREMIUM_PUBLIC_KEY,'user','pc').active);
+  assert.equal((await transact({...premiumOrder,id:'42',subject:'0'.repeat(64)},{gateway})).paid,false);
+  Object.assign(invoice,{payload:order.code,amount:'5.00'});
   invoice.bot_invoice_url='https://example.org';
   await assert.rejects(transact(order,{gateway}));
   env.CREATE_LIMIT={limit:async()=>({success:false})};

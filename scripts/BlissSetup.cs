@@ -72,7 +72,10 @@ class BlissSetup {
         // Антивирус/индексатор может держать только что записанные файлы — повторяем каждый файл отдельно,
         // а не падаем всей распаковкой (ExtractToDirectory сдаётся на первом же локе).
         foreach (var entry in zip.Entries) {
-            var path = Path.Combine(dest, entry.FullName);
+            var path = Path.GetFullPath(Path.Combine(dest, entry.FullName));
+            if (entry.FullName.Contains(":") || Path.IsPathRooted(entry.FullName) ||
+                !path.StartsWith(Path.GetFullPath(dest) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Недопустимый путь пакета.");
             if (entry.FullName.EndsWith("/") || string.IsNullOrEmpty(entry.Name)) { Directory.CreateDirectory(path); continue; }
             Directory.CreateDirectory(Path.GetDirectoryName(path));
             for (int i = 0; ; i++) {
@@ -121,7 +124,11 @@ class BlissSetup {
             string backup = stage + ".old";
             if (Directory.Exists(Root)) {
                 foreach (var d in Directory.GetDirectories(Root)) {
-                    if (Path.GetFileName(d).EndsWith(".old", StringComparison.OrdinalIgnoreCase)) { try { Directory.Delete(d, true); } catch { } }
+                    Guid oldId;
+                    if (Directory.Exists(Target) && Path.GetExtension(d)==".old" &&
+                        Guid.TryParseExact(Path.GetFileNameWithoutExtension(d),"D",out oldId) &&
+                        (File.GetAttributes(d) & FileAttributes.ReparsePoint)==0 &&
+                        File.Exists(Path.Combine(d,".bliss-install"))) { try { Directory.Delete(d, true); } catch { } }
                 }
             }
             Directory.CreateDirectory(stage);
