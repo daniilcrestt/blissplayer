@@ -1,4 +1,15 @@
 const key = 'bliss.lastVersion';
+export const releaseNotes = {
+  '1.5.3': [
+    'Исправления в Bliss 1.5.3',
+    '',
+    '• Восстановили воспроизведение YouTube и устранили ошибку «utf-8 is not a valid URL».',
+    '• В общем поиске треки YouTube и SoundCloud теперь чередуются. Первые результаты появляются сразу после ответа одного из сервисов.',
+    '• Один профиль эквалайзера теперь действует для всех источников. Профили наушников и колонок сохранены.',
+    '• В панели текста остались перевод, жалоба и поиск. Редактирование таймингов и ИИ-проверка доступны администраторам.',
+    '• Исправили акцент по обложке, в том числе для чёрно-белых изображений.'
+  ].join('\n')
+};
 const valid = v => /^\d+\.\d+\.\d+$/.test(v);
 export function shouldShow(previous, current, installed) {
   if (!valid(current)) return false;
@@ -33,7 +44,7 @@ export function showRelease(version, installed) {
     dialog.className = 'release-news';
     dialog.innerHTML = '<small>ОБНОВЛЕНИЕ УСТАНОВЛЕНО</small><h2></h2><p></p><button autofocus>Понятно</button>';
     dialog.querySelector('h2').textContent = 'Что нового в Bliss ' + version;
-    dialog.querySelector('p').textContent = version === '1.5.2'
+    dialog.querySelector('p').textContent = releaseNotes[version] ?? (version === '1.5.2'
       ? 'Поиск показывает первые результаты по мере загрузки. Онлайн-треки запускаются без предварительного сохранения на диск. В эквалайзере теперь 15 полос. Обновлены «Каскад», профили и смарт-подборки. В «Пульсе» скрывается фон отсутствующего текста.'
       : version === '1.4.1'
       ? 'В Bliss добавлено 9 акцентных цветов с применением по всему интерфейсу. Исправлен тёмный выпадающий список эквалайзера и обновление смарт-подборки после добавления трека. Администраторы получают Premium автоматически. Добавлен первый совместимый Rust-сервис для локального health/status контроля.'
@@ -55,7 +66,7 @@ export function showRelease(version, installed) {
       ? '• Светлая и тёмная темы в настройках оформления.\n• В «Пульсе» теперь пять визуалов. «Рельеф» заменил «Тор», добавлен «Каскад».\n• После обновления Bliss показывает список изменений.'
       : localStorage.getItem('bliss.notes.' + version) || (!previous
         ? 'После обновления Bliss теперь показывает установленную версию и список изменений. Это окно появится один раз для каждой новой версии.'
-        : 'Версия обновлена с ' + previous + ' до ' + version + '. Подробное описание изменений в обновлении отсутствует.');
+        : 'Версия обновлена с ' + previous + ' до ' + version + '. Подробное описание изменений в обновлении отсутствует.'));
     dialog.querySelector('button').onclick = () => dialog.close();
     dialog.onclose = () => dialog.remove();
     document.body.append(dialog);

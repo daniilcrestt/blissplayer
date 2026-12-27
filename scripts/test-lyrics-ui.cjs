@@ -25,6 +25,7 @@ app.whenReady().then(async()=>{
     ${section('const accents=', 'let wasInstalled')}
     ${section('function getOffsetSec()', '/* ------------------------------------------------- pulse')}
     document.querySelector('main').innerHTML=lyricsHeaderMarkup(state.lyricsData);
+    if([...$$('main [data-action]')].map(el=>el.dataset.action).join(',')!=='lyrics-ru,lyrics-report,lyrics-search') throw Error('unexpected user actions');
     admin=true;
     document.querySelector('aside').innerHTML=lyricsHeaderMarkup(state.lyricsData);
     if(!document.querySelector('main [data-action=lyrics-report]') || !document.querySelector('aside [data-action=lyrics-pin]')) throw Error('roles');
@@ -34,7 +35,7 @@ app.whenReady().then(async()=>{
       state.store.settings.accent=accent;
       for(const theme of ['light','dark']) {
         applyTheme(theme);
-        if(document.documentElement.style.getPropertyValue('--accent')!==accents[accent][theme==='light'?2:1]) throw Error('accent');
+        if(getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()!==accents[accent][theme==='light'?2:1]) throw Error('accent');
       }
     }
     document.addEventListener('click',e=>{

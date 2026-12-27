@@ -4,6 +4,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { audioFiles } = require('../src/audio-cache');
+const { coverResponse } = require('../src/cover');
+const { EventEmitter } = require('node:events');
+const { PassThrough } = require('node:stream');
 const src = fs.readFileSync(path.join(__dirname, '../renderer/app.js'),'utf8').replaceAll('\r\n','\n');
 
 // Exercise the actual controller functions with deterministic media and IPC adapters.
@@ -26,6 +29,75 @@ vm.runInContext('let searchGeneration=0,searchDebounce;\n'+[
   'stripTrack','playQueue','playNext','extendWave','toggleShuffle','addToQueue',
   'removeQueueItem','searchSources','runSearch','cancelSearch','loadAudioSource'
 ].map(controller).join('\n'),ctx);
+
+async function testYoutube(main) {
+  const calls=[];
+  const context={
+    URL, crypto, clearTimeout, setTimeout, process:{env:{}}, fs:{existsSync:()=>true},
+    YTDLP:'yt-dlp', findNodeBinary:()=> 'node', access:{guard:noop},
+    store:{settings:{},downloads:[]}, isPremiumActive:()=>false,
+    spawn(_,args){
+      calls.push(args);
+      const child=Object.assign(new EventEmitter(),{stdout:new PassThrough(),stderr:new PassThrough()});
+      setImmediate(()=>{
+        child.stdout.end(args.includes('--get-url') ? 'https://video.googlevideo.com/fixture\n' :
+          JSON.stringify({entries:[
+            {id:'abcdefghijk',title:'First',thumbnails:[null,{url:'https://i.ytimg.com/sddefault.jpg'}]},
+            {id:'01234567890',title:'Second',thumbnails:[]}, null
+          ]}));
+        child.emit('close',0);
+      });
+      return child;
+    }
+  };
+  function section(start,end){
+    const i=main.indexOf(start), j=main.indexOf(end,i);
+    assert(i>=0 && j>i,start);
+    return main.slice(i,j);
+  }
+  vm.runInNewContext([
+    section('const YTDLP_SLOTS', 'const VERSION_RE'),
+    section('function pickThumb(', '/* ---'),
+    section('const searchCache=', 'async function related('),
+    section('const streams=new Map()', '/* ---')
+  ].join('\n'),context);
+  const rows=await context.search('тест','yt',2);
+  assert.equal(rows.length,2);
+  assert.match(rows[0].cover,/sddefault/);
+  assert.match(rows[1].cover,/01234567890\/hqdefault/);
+  delete rows[0].url;
+  assert.match((await context.resolveTrack(rows[0])).src,/^bliss:\/\/app\/stream\//);
+  assert.equal(calls.length,2);
+  for(const [index,args] of calls.entries()){
+    const end=args.indexOf('--');
+    assert(end>args.indexOf('utf-8') && args.includes('--encoding'));
+    assert.equal(end,args.length-2);
+    assert.equal(args.at(-1),index?'https://www.youtube.com/watch?v=abcdefghijk':'ytsearch2:тест');
+  }
+  ctx.bliss.search=async(_,src)=>src==='yt'?rows:[{id:'sc:1'},{id:'sc:2'}];
+  const mixed=await ctx.searchSources('тест','all',noop);
+  assert.equal(mixed.map(t=>t.id).join(','),'yt:abcdefghijk,sc:1,yt:01234567890,sc:2');
+  ctx.bliss.search=async(_,src)=>{if(src==='sc') throw Error('offline');return rows;};
+  assert.equal((await ctx.searchSources('тест','all',noop)).length,2);
+}
+
+async function testCover(){
+  let requests=0;
+  const load=async(_,options)=>{
+    requests++;
+    assert.equal(options.credentials,'omit');
+    assert.equal(options.redirect,'error');
+    return new Response('image',{headers:{'Content-Type':'image/jpeg'}});
+  };
+  for(const url of ['https://ytimg.com.invalid/test','https://user@i.ytimg.com/test','http://i.ytimg.com/test','https://localhost/test'])
+    assert.equal((await coverResponse(url,null,load)).status,403);
+  assert.equal(requests,0);
+  const cdn='https://i1.sndcdn.com/test';
+  assert.equal(await (await coverResponse(cdn,null,load)).text(),'image');
+  assert.equal((await coverResponse(cdn,null,async()=>new Response('html'))).status,415);
+  const large=()=>new Response(new Uint8Array(4194305),{headers:{'Content-Type':'image/png'}});
+  assert.equal((await coverResponse(cdn,null,large)).status,413);
+}
 
 async function run() {
   const dir=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'bliss-audio-'));
@@ -93,6 +165,8 @@ async function run() {
   await first;
   assert.deepEqual(starts,['B']);
   const main=fs.readFileSync(path.join(__dirname,'../src/main.js'),'utf8');
+  await testYoutube(main);
+  await testCover();
   const stream={URL,crypto,access:{guard:noop},store:{downloads:[],settings:{}},
     isPremiumActive:()=>false,runYtdlp:async args=>{
       assert(args.includes('--get-url')&&!args.includes('-o'));
@@ -100,6 +174,6 @@ async function run() {
     }};
   vm.runInNewContext(main.slice(main.indexOf('const streams=new Map()'),main.indexOf('/* ---',main.indexOf('async function resolveTrack'))),stream);
   assert.match((await stream.resolveTrack(list[0])).src,/^bliss:\/\/app\/stream\//);
-  console.log('Queue, repeat, paused playback, cache and search OK');
+  console.log('Queue, repeat, paused playback, cache, YouTube search and streams, cover fallback OK');
 }
 run().catch(err=>{console.error(err);process.exitCode=1});

@@ -1,35 +1,52 @@
 const root=document.documentElement;
 let lastCover,sequence=0;
-export function artwork(settings,cover,reset=false){
-  if(!reset && lastCover===cover) return;
-  lastCover=cover;
+async function sampleCover(url){
+  const img=new Image();
+  img.crossOrigin='anonymous';
+  img.src=url;
+  await img.decode();
+  const c=document.createElement('canvas');
+  c.width=c.height=16;
+  const ctx=c.getContext('2d');
+  ctx.drawImage(img,0,0,16,16);
+  const pixels=ctx.getImageData(0,0,16,16).data;
+  let best=8,color,gray=0,count=0;
+  for(let i=0;i<pixels.length;i+=4){
+    if(pixels[i+3]<128) continue;
+    const r=pixels[i],g=pixels[i+1],b=pixels[i+2];
+    const sat=Math.max(r,g,b)-Math.min(r,g,b);
+    gray+=(r+g+b)/3;
+    count++;
+    if(sat>best){color=[r,g,b];best=sat;}
+  }
+  // Monochrome artwork still has a usable shade. Ignore transparent padding.
+  return color || (count ? Array(3).fill(gray/count) : null);
+}
+export async function artwork(settings,cover,reset=false){
+  const source=settings.coverAccent && typeof cover==='string' ? cover : '';
+  if(!reset && lastCover===source) return;
+  lastCover=source;
   const stamp=++sequence;
   root.style.removeProperty('--art');
   root.removeAttribute('data-art');
-  if(!settings.coverAccent || !cover) return;
-  const img=new Image();
-  img.crossOrigin='anonymous';
-  img.onload=()=>{
+  if(!source) return;
+  const candidates=[source];
+  if(/^https:\/\//i.test(source)){
+    candidates.push('bliss://app/cover?url='+encodeURIComponent(source));
+    const yt=source.match(/^https:\/\/[\w.-]+\.ytimg\.com\/vi(?:_webp)?\/([\w-]{11})\//i);
+    if(yt && !source.includes('/hqdefault.jpg'))
+      candidates.push('bliss://app/cover?url='+encodeURIComponent('https://i.ytimg.com/vi/'+yt[1]+'/hqdefault.jpg'));
+  }
+  for(const url of candidates){
+    const color=await sampleCover(url).catch(()=>null);
     if(stamp!==sequence) return;
-    try{
-      const c=document.createElement('canvas');
-      c.width=c.height=16;
-      const ctx=c.getContext('2d');
-      ctx.drawImage(img,0,0,16,16);
-      const pixels=ctx.getImageData(0,0,16,16).data;
-      let best=8,color;
-      for(let i=0;i<pixels.length;i+=4){
-        const rgb=Array.from(pixels.slice(i,i+3));
-        const sat=Math.max(...rgb)-Math.min(...rgb);
-        if(sat>best){color=rgb;best=sat;}
-      }
-      if(!color) return;
-      const adjusted=color.map(v=>Math.round(settings.theme==='light'?v*.45:120+v*.53));
-      root.style.setProperty('--art','rgb('+adjusted.join(' ')+')');
-      root.setAttribute('data-art','');
-    }catch{}
-  };
-  img.src=cover;
+    if(!color) continue;
+    const adjusted=color.map(v=>Math.round(settings.theme==='light'?v*.45:120+v*.53));
+    root.style.setProperty('--art','rgb('+adjusted.join(' ')+')');
+    root.setAttribute('data-art','');
+    return;
+  }
+  lastCover=undefined;
 }
 export function backdrop(settings,id){
   const image=localStorage.getItem('bliss.wall.'+id);

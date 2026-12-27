@@ -86,7 +86,14 @@ jobs:
           }
           gh release view $tag --json tagName
           if ($LASTEXITCODE -ne 0) {
-            gh release create $tag --verify-tag --title "Bliss $version" --generate-notes @files
+            $notes = node --input-type=module -e "import { releaseNotes } from './renderer/release.mjs'; console.log(releaseNotes[process.argv[1]] || '')" $version
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot read release notes' }
+            if ($notes) {
+              $notes | Set-Content -LiteralPath dist/release-notes.txt -Encoding utf8
+              gh release create $tag --verify-tag --title "Bliss $version" --notes-file dist/release-notes.txt @files
+            } else {
+              gh release create $tag --verify-tag --title "Bliss $version" --generate-notes @files
+            }
           } else {
             gh release upload $tag @files --clobber
           }
