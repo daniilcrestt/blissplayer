@@ -437,7 +437,7 @@ function currentAccountId() {
 
 const subscription = require('./premium');
 function isPremiumActive() {
-  return premiumStatus().active;
+  return currentRole()==='admin' || premiumStatus().active;
 }
 
 function premiumStatus() {

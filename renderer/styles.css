@@ -855,6 +855,11 @@ body.playing .np-cover { transform: scale(1.02); }
 .access-box [hidden] { display:none!important }
 .access-box input { min-width:0 }
 .access-box select { width:100%; border:1px solid var(--line-2);border-radius:14px;background:rgb(var(--tone-32));color:var(--text);padding:12px }
+.pop-eq, .pop-eq select, .pop-eq option { font-family:var(--body); }
+.pop-eq select { background:var(--surface-2); color:var(--text); color-scheme:dark; }
+.pop-eq select option { background:#171719; color:#f4f1ed; }
+html[data-theme="light"] .pop-eq select { color-scheme:light; }
+html[data-theme="light"] .pop-eq select option { background:#ffffff; color:#171719; }
 :root[data-theme="light"] :is(.login-err,.pp-switch-x:hover,.pop-profile button.danger:hover) { color:#a42121 !important }
 .access-box p { white-space:pre-line;overflow-wrap:anywhere;line-height:1.6;font-size:13px;color:var(--dim);margin:12px 0 }
 .access-box #ac-status { padding:12px 16px;border-radius:16px;background:var(--surface-2);color:var(--text) }

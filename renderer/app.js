@@ -1276,8 +1276,8 @@ function formatGeniusPlain(plain) {
 
 /* ------------------------------------------------- support / premium */
 const FREE_DOWNLOAD_LIMIT = 10;
-const isPremium = () => !!state.store.premium?.active &&
-  (state.store.premium.expiresAt === undefined || state.store.premium.expiresAt > Date.now());
+const isPremium = () => isAdmin() || (!!state.store.premium?.active &&
+  (state.store.premium.expiresAt === undefined || state.store.premium.expiresAt > Date.now()));
 const premiumUntil = p => p.expiresAt ? 'Активна до ' + new Date(p.expiresAt).toLocaleString('ru-RU', {dateStyle:'medium',timeStyle:'short'}) : 'Активна бессрочно';
 const isDonor = () => !!(state.store.support?.donor ?? (Number(state.store.support?.total) >= 5));
 const isAdmin = () => state.store.role === 'admin';
@@ -4032,6 +4032,10 @@ function openAddTracksModal(targetPlId) {
 
   const toggleTrackInTarget = track => {
     if (!track) return false;
+    if (targetPl.smart) {
+      targetPl.smart = null;
+      targetPl.tracks = Array.isArray(targetPl.tracks) ? targetPl.tracks : [];
+    }
     const arr = getTargetTracks();
     const idx = arr.findIndex(t => t.id === track.id);
     let added = false;
@@ -4043,6 +4047,7 @@ function openAddTracksModal(targetPlId) {
       added = true;
     }
     persistTarget();
+    if (state.route === 'playlist' && state.playlistId === targetPlId) renderView();
     return added;
   };
 
@@ -5269,7 +5274,9 @@ function wireEvents() {
 const accents={
   mono:['Монохром','#ffffff','#000000'], violet:['Фиолетовый','#c1a4ff','#6836bd'],
   blue:['Синий','#82c4ff','#105fba'],mint:['Мята','#62e4bc','#007458'],
-  amber:['Янтарный','#ffca68','#974900'],rose:['Розовый','#ff9cc9','#ae2264']
+  amber:['Янтарный','#ffca68','#974900'],rose:['Розовый','#ff9cc9','#ae2264'],
+  cyan:['Циан','#74e8ff','#087b9d'], lime:['Лайм','#b8ef72','#4f8c16'],
+  coral:['Коралловый','#ff9b82','#b74332']
 };
 function applyTheme(value) {
   const theme = value === 'light' ? 'light' : 'dark';

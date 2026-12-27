@@ -50,7 +50,7 @@ export function controls(s,account,enabled){
   </div></div>
   <div class="h2">Bliss DJ</div><div class="set-group">
     <div class="set-row"><div><b>Плавный переход</b><small>Для локальных и кэшированных треков в очереди</small></div>
-    <div class="seg">${[0,3,6,10].map(v=>`<button data-fade="${v}" class="${Number(s.djFade||0)===v?'active':''}">${v?v+' с':'Выкл.'}</button>`).join('')}</div></div>
+    <div class="seg">${[0,-1,3,6,10].map(v=>`<button data-fade="${v}" class="${Number(s.djFade||0)===v?'active':''}">${v===-1?'Авто':v?v+' с':'Выкл.'}</button>`).join('')}</div></div>
     ${toggle('djLevel','ReplayGain','Выравнивать громкость по тегам трека')}
     ${toggle('djTempo','Подгон темпа','Во время перехода, до ±8% при наличии BPM')}
   </div>`;
