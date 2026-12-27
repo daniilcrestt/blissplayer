@@ -99,7 +99,27 @@ async function testCover(){
   assert.equal((await coverResponse(cdn,null,large)).status,413);
 }
 
+async function testYoutubeSwitch(){
+  const commands={},events=[],loads=[];
+  let current='old', pauses=0;
+  const video={paused:false,readyState:4,currentTime:1,duration:30,volume:.8,addEventListener:noop,pause(){pauses++;}};
+  const player={getVideoData:()=>({video_id:current}),loadVideoById(id){loads.push(id);current=id;}};
+  const document={querySelector:q=>q.startsWith('video')?video:null,getElementById:()=>player};
+  const electron={ipcRenderer:{on:(key,fn)=>commands[key]=fn,sendToHost:(key,data)=>events.push(data)},
+    webFrame:{executeJavaScript:async code=>vm.runInNewContext(code,{document,URL,location:ctx.location})}};
+  const ctx={setInterval:noop,document,location:{href:'https://www.youtube.com/watch?v=old'},URL,
+    require:name=>name==='electron'?electron:{normalize:x=>x,create:()=>({})}};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../src/yt-preload.js'),'utf8'),ctx);
+  await commands['yt:load']({},{vid:'new',seq:1});
+  for(let i=0;i<8;i++){video.currentTime++;await ctx.checkPlayerHealth();}
+  assert.deepEqual(loads,['new']);
+  assert.equal(pauses,0);
+  assert.equal(video.muted,false);
+  assert.equal(events.at(-1).cur,9);
+}
+
 async function run() {
+  await testYoutubeSwitch();
   const dir=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'bliss-audio-'));
   try {
     fs.mkdirSync(path.join(dir,'Cache_Data'));
@@ -151,7 +171,7 @@ async function run() {
     state:{loadToken:0,store:{settings:{}},currentTracksMap:new Map()},
     document:{body:{classList:{add:noop,remove:noop}}},
     audio:{pause:noop,hasAttribute:()=>false,play(){starts.push(this.src)}},
-    ytEngine:{stop:noop},isCached:()=>false,desktopGraph:null,
+    ytEngine:{stop:noop},isCached:()=>false,desktopGraph:null,hlsPlayer:null,
     bliss:{resolve:t=>new Promise(resolve=>deferred.set(t.id,resolve))}
   };
   for(const name of ['stopMix','updatePlayerChrome','highlightCurrentRows','fetchLyricsFor',
@@ -169,11 +189,14 @@ async function run() {
   await testCover();
   const stream={URL,crypto,access:{guard:noop},store:{downloads:[],settings:{}},
     isPremiumActive:()=>false,runYtdlp:async args=>{
-      assert(args.includes('--get-url')&&!args.includes('-o'));
-      return 'https://media.sndcdn.com/fixture';
+      assert(args.includes('--print')&&!args.includes('-o'));
+      assert(args[args.indexOf('-f')+1].includes('[protocol^=m3u8]'));
+      return 'https https://media.sndcdn.com/fixture';
     }};
   vm.runInNewContext(main.slice(main.indexOf('const streams=new Map()'),main.indexOf('/* ---',main.indexOf('async function resolveTrack'))),stream);
   assert.match((await stream.resolveTrack(list[0])).src,/^bliss:\/\/app\/stream\//);
+  stream.runYtdlp=async()=> 'm3u8_native https://cf-hls-media.sndcdn.com/test.m3u8';
+  assert.equal((await stream.resolveTrack(list[0])).hls,true);
   console.log('Queue, repeat, paused playback, cache, YouTube search and streams, cover fallback OK');
 }
 run().catch(err=>{console.error(err);process.exitCode=1});

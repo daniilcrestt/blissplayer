@@ -1,6 +1,5 @@
 import '../src/windows-eq.js';
-// Фоновый движок YouTube WebView: мгновенное воспроизведение и управление
-// плеером YouTube на фоне, пока yt-dlp параллельно кэширует трек для оффлайна.
+// Фоновый движок YouTube WebView.
 
 export function createYtEngine(webview, handlers = {}) {
   let domReady = false;
@@ -16,6 +15,7 @@ export function createYtEngine(webview, handlers = {}) {
   let desiredPlaying = false;
   let startOffset = 0;
   let seekGuardUntil = 0;
+  let waitingSince = null;
 
   let volume = 0.8;
   let muted = false;
@@ -88,6 +88,8 @@ export function createYtEngine(webview, handlers = {}) {
         const prevBuffering = buffering;
         paused = !!msg.paused;
         buffering = !!msg.buffering;
+        if(msg.ad || (!paused && !buffering)) waitingSince=null;
+        else if(desiredPlaying) waitingSince ??= now;
 
         if (buffering && !prevBuffering) handlers.onWaiting?.();
         if (!buffering && !paused && (prevBuffering || prevPaused)) handlers.onPlaying?.();
@@ -159,6 +161,11 @@ export function createYtEngine(webview, handlers = {}) {
   }
 
   setInterval(() => {
+    if(active && desiredPlaying && waitingSince!==null && performance.now()-waitingSince>10000){
+      waitingSince=null;
+      handlers.onError?.('YouTube не начал воспроизведение');
+      return;
+    }
     if (active && !paused && !buffering) handlers.onTimeUpdate?.();
   }, 180);
 
@@ -182,6 +189,7 @@ export function createYtEngine(webview, handlers = {}) {
       paused = !autoplay;
       buffering = true;
       desiredPlaying = !!autoplay;
+      waitingSince = autoplay ? performance.now() : null;
       startOffset = startAt || 0;
       handlers.onWaiting?.();
 
@@ -199,9 +207,17 @@ export function createYtEngine(webview, handlers = {}) {
       } else {
         const wasReady = domReady;
         domReady = false;
-        const url = `https://www.youtube.com/watch?v=${encodeURIComponent(vid)}`;
+        // Use the landing URL directly to avoid YouTube's extra theme refresh navigation.
+        const url = `https://www.youtube.com/watch?v=${encodeURIComponent(vid)}&themeRefresh=1`;
         if (wasReady) {
-          try { webview.loadURL(url); return; } catch {}
+          const request=seq;
+          try {
+            webview.loadURL(url).catch(e=>{
+              if(active && request===seq && e.errno!==-3 && !/ERR_ABORTED/.test(e.code+' '+e.message))
+                handlers.onError?.('Ошибка загрузки YouTube');
+            });
+            return;
+          } catch {}
         }
         webview.src = url;
       }
@@ -210,6 +226,7 @@ export function createYtEngine(webview, handlers = {}) {
     play() {
       if (!active) return;
       desiredPlaying = true;
+      waitingSince = performance.now();
       buffering = true;
       lastStateAt = performance.now();
       send('yt:play');

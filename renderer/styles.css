@@ -870,3 +870,10 @@ html[data-theme="light"] .pop-eq select option { background:#ffffff; color:#1717
 .access-box #ac-apply { margin:14px 0;width:100% }
 .access-box #ac-reason { margin-top:10px }
 .access-box summary { cursor:pointer;font-size:13px }
+/* Crop the bars baked into 4:3 YouTube previews. */
+[style*="ytimg.com/vi"][style*="/hqdefault."],
+[style*="ytimg.com/vi"][style*="/sddefault."],
+[style*="ytimg.com/vi"][style*="/default."] {
+  background-size: auto 133.333%;
+  background-position: center;
+}

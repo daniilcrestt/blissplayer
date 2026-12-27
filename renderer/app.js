@@ -642,6 +642,34 @@ function updateDownloadStatusUI() {
 }
 
 
+let hlsPlayer;
+async function playSoundCloudHls(src, roomStart, token){
+  const {default:Hls}=await import('../node_modules/hls.js/dist/hls.light.mjs');
+  if(token!==state.loadToken) return;
+  if(!Hls.isSupported()) throw Error('HLS не поддерживается');
+  const player=hlsPlayer=new Hls({enableWorker:false,maxBufferLength:24,
+    startPosition:Math.max(0,roomStart?.pos||0),
+    xhrSetup(xhr,target){
+      const url=new URL(target);
+      if(url.protocol!=='https:' || !/(^|\.)sndcdn\.com$/.test(url.hostname)) throw Error('Недопустимый источник SoundCloud');
+    }
+  });
+  player.on(Hls.Events.ERROR,(_,error)=>{
+    if(!error.fatal || token!==state.loadToken || player!==hlsPlayer) return;
+    player.destroy();
+    hlsPlayer=null;
+    document.body.classList.remove('loading','playing');
+    toast('Не удалось воспроизвести поток SoundCloud');
+  });
+  await new Promise((resolve,reject)=>{
+    player.once(Hls.Events.DESTROYING,()=>reject(Error('Загрузка SoundCloud прервана')));
+    player.once(Hls.Events.MEDIA_ATTACHED,resolve);
+    player.attachMedia(audio);
+  });
+  if(token!==state.loadToken || hlsPlayer!==player) return;
+  player.loadSource(src);
+  if(roomStart?.playing!==false) await audio.play();
+}
 async function loadAudioSource(src, roomStart) {
   audio.src = src;
   if (roomStart?.playing === false) audio.load();
@@ -651,6 +679,7 @@ async function loadAudioSource(src, roomStart) {
 
 async function loadAndPlay(track, roomStart = null) {
   if (!track) return;
+  if(hlsPlayer){hlsPlayer.destroy();hlsPlayer=null;}
   stopMix();
   tags={};
   desktopGraph?.level(audio,1);
@@ -713,7 +742,8 @@ async function loadAndPlay(track, roomStart = null) {
     state.backend = 'audio';
     ensureAudioGraph();
     if (!res || !res.src) throw new Error(res?.error || 'Не удалось получить поток');
-    await loadAudioSource(res.src, roomStart);
+    if(res.hls) await playSoundCloudHls(res.src,roomStart,token);
+    else await loadAudioSource(res.src, roomStart);
     if (token !== state.loadToken) return;
     pushHistory(track);
     document.body.classList.remove('loading');
@@ -810,6 +840,7 @@ function finishMix(){
   }
   const {next,meta}=mix;
   mix=preparing=null;
+  if(typeof hlsPlayer!=='undefined' && hlsPlayer){hlsPlayer.destroy();hlsPlayer=null;}
   [audio,spareAudio]=[spareAudio,audio];
   [desktopGraph,spareGraph]=[spareGraph,desktopGraph];
   tags=meta;

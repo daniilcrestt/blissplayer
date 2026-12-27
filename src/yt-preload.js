@@ -4,6 +4,8 @@ const { ipcRenderer, webFrame } = require('electron');
 const windowsEq = require('./windows-eq');
 
 let activeVid = null;
+let playerVid = '';
+let lastVolume = '';
 let loadSeq = 0;
 let desiredPlaying = false;
 let hostVolume = 0.8;
@@ -109,10 +111,13 @@ function applyVolumeToVideo(video) {
     return;
   }
   video.loop = false;
-  const effMuted = hostMuted || hostVolume <= 0 || !activeVid;
+  const effMuted = hostMuted || hostVolume <= 0 || !activeVid || playerVid!==activeVid;
   if (video.muted !== effMuted) video.muted = effMuted;
   const vol = Math.max(0, Math.min(1, hostVolume));
   if (Math.abs(video.volume - vol) > 0.005) video.volume = vol;
+  const key = [loadSeq,effMuted,vol].join('/');
+  if(lastVolume===key) return;
+  lastVolume=key;
   runInPage(`(() => {
     const p = document.getElementById('movie_player');
     if (!p) return;
@@ -143,6 +148,7 @@ function bindVideoEvents(video) {
       return;
     }
     tuneYoutubePlayer();
+    if(playerVid!==activeVid) checkPlayerHealth();
     applyVolumeToVideo(video);
     applyRateToVideo(video);
     ensureAudioHook(video);
@@ -190,8 +196,7 @@ function bindVideoEvents(video) {
 
   video.addEventListener('ended', () => {
     if (!activeVid || isAdShowing()) return;
-    const uVid = currentUrlVid();
-    if (uVid && uVid !== activeVid) return;
+    if (playerVid !== activeVid || video !== getVideo()) return;
     if (endedSentForSeq === loadSeq) return;
     endedSentForSeq = loadSeq;
     desiredPlaying = false;
@@ -205,8 +210,7 @@ function sendState() {
   if (!activeVid) return;
   const v = getVideo();
   const ad = isAdShowing();
-  const uVid = currentUrlVid();
-  const wrongPage = Boolean(uVid && uVid !== activeVid);
+  const wrongPage = playerVid !== activeVid;
   if (!v || ad || wrongPage) {
     ipcRenderer.sendToHost('yt:state', {
       vid: activeVid,
@@ -236,29 +240,30 @@ function sendState() {
 let errorTicks = 0;
 async function checkPlayerHealth() {
   if (!activeVid) return;
+  const seq=loadSeq;
   tryDismissPromptsAndAds();
   const v = getVideo();
   if (v) {
     bindVideoEvents(v);
-    applyVolumeToVideo(v);
   }
 
-  // Guard against YouTube autonav wandering to another video
-  const uVid = currentUrlVid();
-  if (uVid && uVid !== activeVid) {
-    if (v) try { v.pause(); } catch {}
-    await runInPage(`(() => {
-      const p = document.getElementById('movie_player');
-      if (p && typeof p.loadVideoById === 'function') { p.loadVideoById(${JSON.stringify(activeVid)}); return true; }
-      return false;
-    })()`);
+  if (isAdShowing()) {
+    if(v) applyVolumeToVideo(v);
+    sendState();
+    return;
+  }
+  // loadVideoById changes the player, but can leave location.search on the previous video.
+  const id=await runInPage("document.getElementById('movie_player')?.getVideoData?.()?.video_id");
+  if(seq!==loadSeq || !activeVid) return;
+  playerVid=id || currentUrlVid();
+  if(v) applyVolumeToVideo(v);
+  if(playerVid!==activeVid){
+    sendState();
     return;
   }
 
-  if (isAdShowing()) return;
-
   // Check if video is paused when we asked it to play (e.g. initial load ready)
-  if (v && desiredPlaying && v.paused && v.readyState >= 2 && endedSentForSeq !== loadSeq) {
+  if (v && desiredPlaying && v.paused && !v.ended && v.readyState >= 2 && endedSentForSeq !== loadSeq) {
     v.play().catch(() => {
       runInPage(`(() => { const p = document.getElementById('movie_player'); try { p && p.playVideo && p.playVideo(); } catch {} })()`);
     });
@@ -282,7 +287,7 @@ async function checkPlayerHealth() {
   // Backup ended check via #movie_player state === 0
   if (v && durReachedEnd(v) && endedSentForSeq !== loadSeq) {
     const st = await runInPage(`(() => { const p = document.getElementById('movie_player'); return p && p.getPlayerState ? p.getPlayerState() : -9; })()`);
-    if (st === 0) {
+    if (seq===loadSeq && activeVid && st === 0 && endedSentForSeq!==seq) {
       endedSentForSeq = loadSeq;
       desiredPlaying = false;
       try { v.pause(); } catch {}
@@ -323,6 +328,7 @@ setInterval(checkPlayerHealth, 350);
 /* ----------------------------------------------------------- IPC commands */
 ipcRenderer.on('yt:load', async (e, { vid, seq, startAt = 0, autoplay = true }) => {
   activeVid = vid;
+  playerVid = '';
   loadSeq = seq;
   endedSentForSeq = -1;
   readySentForSeq = -1;
@@ -335,7 +341,8 @@ ipcRenderer.on('yt:load', async (e, { vid, seq, startAt = 0, autoplay = true }) 
     if (p && typeof p.loadVideoById === 'function') {
       try { p.setAutonavState && p.setAutonavState(1); } catch {}
       const curId = (p.getVideoData && p.getVideoData() && p.getVideoData().video_id) || '';
-      if (curId !== ${JSON.stringify(vid)}) {
+      const pageId = new URL(location.href).searchParams.get('v');
+      if ((curId || pageId) !== ${JSON.stringify(vid)}) {
         p.loadVideoById(${JSON.stringify(vid)}, ${Number(startAt) || 0});
       } else {
         if (${Number(startAt) > 0.5 ? 'true' : 'false'}) { try { p.seekTo && p.seekTo(${Number(startAt) || 0}, true); } catch {} }
@@ -348,6 +355,7 @@ ipcRenderer.on('yt:load', async (e, { vid, seq, startAt = 0, autoplay = true }) 
     return false;
   })()`);
 
+  if (loadSeq!==seq || activeVid!==vid) return;
   if (loadedViaSpa) {
     pendingSeek = null;
     const v = getVideo();
@@ -355,7 +363,7 @@ ipcRenderer.on('yt:load', async (e, { vid, seq, startAt = 0, autoplay = true }) 
       bindVideoEvents(v);
       applyVolumeToVideo(v);
     }
-    sendState();
+    checkPlayerHealth();
     return;
   }
 

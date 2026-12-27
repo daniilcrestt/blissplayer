@@ -423,10 +423,16 @@ async function resolveTrack(track,download=false) {
   const target = /^yt:[\w-]{11}$/.test(track.id)
     ? 'https://www.youtube.com/watch?v=' + track.id.slice(3) : track.url;
   if(!download){
-    const format=fmt.split('/').map(f=>f+'[protocol=https]').join('/');
-    const direct=await runYtdlp(['--no-playlist','-f',format,'--get-url','--',target],{timeout:25000,priority:true});
+    const sc=track.source==='sc', formats=fmt.split('/');
+    const format=formats.map(f=>f+'[protocol=https]').concat(sc ?
+      formats.map(f=>f+'[protocol^=m3u8]') : []).join('/');
+    const output=sc ? ['--print','%(protocol)s %(url)s'] : ['--get-url'];
+    const raw=await runYtdlp(['--no-playlist','-f',format,...output,'--',target],{timeout:25000,priority:true});
+    const [protocol,direct]=sc ? raw.trim().split(/\s+/) : ['https',raw];
     const url=new URL(direct.trim());
     if(url.protocol!=='https:' || !/(^|\.)(googlevideo\.com|sndcdn\.com)$/.test(url.hostname)) throw Error('Недоступный источник аудио');
+    if(sc && protocol.startsWith('m3u8') && /(^|\.)sndcdn\.com$/.test(url.hostname))
+      return {src:url.href,hls:true};
     const id=crypto.randomUUID();
     streams.set(id,url.href);
     if(streams.size>8) streams.delete(streams.keys().next().value);
@@ -1911,6 +1917,7 @@ function setupAutoUpdater() {
 /* ---------------------------------------------------------------- window */
 function setupYoutubeWebviewSession() {
   const ytSes = session.fromPartition('persist:bliss-yt');
+  ytSes.preconnect({url:'https://www.youtube.com',numSockets:2});
   const cleanUA = (ytSes.getUserAgent() || '')
     .replace(/\s*Electron\/\S+/gi, '')
     .replace(/\s*Bliss\/\S+/gi, '')

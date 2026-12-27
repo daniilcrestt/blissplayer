@@ -12,6 +12,14 @@ app.whenReady().then(async()=>{
       return new Response(src.replace('get:()=>api','get:(o,k)=>k==="repairTiming"?async()=>[{line:2,seconds:4.215}]:api')+`
         window.test152=async()=>{
           const check=(ok,label)=>{if(!ok)throw Error(label)};
+          const {default:Hls}=await import('../node_modules/hls.js/dist/hls.light.mjs');
+          check(Hls.isSupported(),'HLS support');
+          const thumb=document.createElement('div');
+          thumb.className='trk-img';
+          thumb.style.backgroundImage='url("https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg")';
+          document.body.append(thumb);
+          check(getComputedStyle(thumb).backgroundSize.includes('133.33'),'YT thumbnail crop');
+          thumb.remove();
           const a={id:'sc:1',source:'sc',title:'Alpha',artist:'Fixture'},b={...a,id:'sc:2',title:'Beta'};
           state.store.likes=[a];
           createPlaylistModal(a);
