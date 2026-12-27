@@ -82,9 +82,10 @@ async function dj(){
   ctx.state.store.settings.djFade=6;
   ctx.audio.currentTime=115;
   Object.assign(ctx.state.store.settings,{eqDevice:'phones',eqBySource:true,eqProfiles:{
-    'phones/sc':{preset:'bass'},'phones/all':{preset:'flat'},'speakers/sc':{preset:'rock'}
+    'phones/sc':{preset:'bass'},'phones/all':{preset:'flat'},'speakers/all':{preset:'rock'}
   }});
-  assert.equal(ctx.profileFor({source:'sc'}).preset,'bass');
+  assert.equal(ctx.profileFor({source:'sc'}).preset,'flat');
+  assert.equal(ctx.profileFor({source:'yt'}).preset,'flat');
   assert.equal(ctx.profileFor({source:'local'}).preset,'flat');
   ctx.state.store.settings.eqDevice='speakers';
   assert.equal(ctx.profileFor({source:'sc'}).preset,'rock');

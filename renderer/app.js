@@ -65,6 +65,7 @@ async function reloadStore() {
     if (winEq && fresh.settings && state.store.settings?.eq) fresh.settings.eq = state.store.settings.eq;
     Object.assign(state.store, fresh);
     applyTheme(state.store.settings?.theme);
+    if (!isAdmin() && $('#modal .lyrics-ai-box, #ly-edit-save')) closeModal();
     refreshLyricActions();
     applyPerformanceMode();
     applyRate(state.store.settings?.playbackRate || 1, false);
@@ -282,7 +283,7 @@ const ytEngine = createYtEngine($('#yt-webview'), {
     try {
       const stream=await bliss.resolve(track);
       if(token!==state.loadToken) return;
-      if(!stream?.src) throw Error(reason || 'Поток недоступен');
+      if(!stream?.src) throw Error(stream?.error || reason || 'Поток недоступен');
       ensureAudioGraph();
       await loadAudioSource(stream.src,start);
     } catch(e) {
@@ -663,7 +664,6 @@ async function loadAndPlay(track, roomStart = null) {
     audio.load();
   }
   state.current = track;
-  if(state.store.settings.eqDevice) loadSoundProfile(track);
   state.currentTracksMap.set(track.id, track);
   document.body.classList.remove('no-track');
   document.body.classList.add('loading');
@@ -744,18 +744,16 @@ function readLevel(){
     desktopGraph.level(audio,levelFor(tags),.2);
   }).catch(()=>{});
 }
-function profileKey(track){
-  const s=state.store.settings;
-  const source=s.eqBySource && ['yt','sc','local'].includes(track?.source)?track.source:'all';
-  return (s.eqDevice||'default')+'/'+source;
+function profileKey(){
+  return (state.store.settings.eqDevice||'default')+'/all';
 }
-function profileFor(track){
+function profileFor(){
   const s=state.store.settings;
-  return s.eqProfiles?.[profileKey(track)] ?? s.eqProfiles?.[(s.eqDevice||'default')+'/all'] ?? s.eqProfiles?.['default/all'] ?? s.eq;
+  return s.eqProfiles?.[profileKey()] ?? s.eqProfiles?.['default/all'] ?? s.eq;
 }
-function loadSoundProfile(track){
+function loadSoundProfile(){
   const s=state.store.settings;
-  s.eq=structuredClone(profileFor(track));
+  s.eq=structuredClone(profileFor());
   applyEq();
   syncControlStates();
   const pop=document.querySelector('#eq-device')?.closest('.pop-eq')?.parentElement;
@@ -792,7 +790,7 @@ async function prepareMix(){
     mix={next,meta,job};
     spareAudio.src=hit.src;
     spareAudio.volume=audio.volume;
-    spareGraph.set(profileFor(next));
+    spareGraph.set(state.store.settings.eq);
     if(!spareGraph.attach(spareAudio)) return stopMix();
     spareGraph.level(spareAudio,0);
     const ratio=state.store.settings.djTempo && tags.bpm && meta.bpm ? tags.bpm/meta.bpm : 1;
@@ -817,7 +815,6 @@ function finishMix(){
   tags=meta;
   state.current=next;
   state.index++;
-  if(state.store.settings.eqDevice) loadSoundProfile(next);
   state.loadToken++;
   state.currentTracksMap.set(next.id,next);
   audio.playbackRate=state.playbackRate||1;
@@ -1342,17 +1339,17 @@ function lyricsHeaderMarkup(d) {
     </div>
     <div class="ly-head-acts">
       ${d.synced?.length?'<button class="btn btn-ghost sm" data-action="lyrics-ru" title="Отправить текст в Bliss для перевода на русский">'+(d.translating?'Перевожу…':d.showRu?'Скрыть перевод':'Перевести')+'</button>':''}
-      <button class="icon-btn sm" data-action="lyrics-ai" title="Проверить текст и тайминги (ИИ)">${icon('sparkle')}</button>
       ${isAdmin()
-        ? '<button class="icon-btn sm" data-action="lyrics-pin" title="Подтвердить и закрепить текст для всех">'+icon('check')+'</button>'
+        ? `<button class="icon-btn sm" data-action="lyrics-ai" title="Проверить текст и тайминги (ИИ)">${icon('sparkle')}</button>
+           <button class="icon-btn sm" data-action="lyrics-pin" title="Подтвердить и закрепить текст для всех">${icon('check')}</button>`
         : '<button class="icon-btn sm" data-action="lyrics-report" title="Пожаловаться на текст или тайминг">'+icon('flag')+'</button>'}
       <button class="icon-btn sm" data-action="lyrics-search" title="Уточнить песню на Genius">${icon('search')}</button>
-      <div class="ly-offset">
+      ${isAdmin() ? `<div class="ly-offset">
         <button class="icon-btn sm xsmall" data-action="offset-minus" title="Сдвинуть текст на -0.5s">-0.5s</button>
         <span class="ly-offset-val" data-offset-val>${curOffset}s</span>
         <button class="icon-btn sm xsmall" data-action="offset-plus" title="Сдвинуть текст на +0.5s">+0.5s</button>
         <button class="icon-btn sm xsmall" data-action="offset-edit" title="Редактировать тайминги строк">${icon('edit')}</button>
-      </div>
+      </div>` : ''}
     </div>
   </div>`;
 }
@@ -1535,6 +1532,7 @@ function openGeniusSearchModal() {
 }
 
 function openLyricEditorModal() {
+  if (!isAdmin()) return;
   const d = state.lyricsData;
   if (!d || !d.synced?.length) return;
   const trackId = lyricKey();
@@ -1577,6 +1575,7 @@ function openLyricEditorModal() {
   };
   const playBtn = $('#ly-edit-play', m), seek = $('#ly-edit-seek', m);
   const refreshPlayer = () => {
+    if (!playBtn.isConnected) return;
     const now = curTime(), duration = curDuration() || 0;
     $('#ly-edit-now', m).textContent = fmt(now);
     $('#ly-edit-duration', m).textContent = fmt(duration);
@@ -1586,6 +1585,7 @@ function openLyricEditorModal() {
   };
   let playerFrame = 0;
   const animatePlayerTime = () => {
+    if (!playBtn.isConnected) return;
     refreshPlayer();
     playerFrame = requestAnimationFrame(animatePlayerTime);
   };
@@ -1596,6 +1596,7 @@ function openLyricEditorModal() {
   let dirty = draft.length > 0;
   let draftSaveTimer = 0;
   const persistDraft = () => {
+    if (!playBtn.isConnected || !isAdmin() || d!==state.lyricsData || trackId!==lyricKey()) return;
     const values = [];
     $$('.ly-edit-t', m).forEach(input => { values[Number(input.dataset.idx)] = Number(input.value.replace(',', '.')); });
     const drafts = state.store.settings.lyricTimingDrafts || {};
@@ -1611,6 +1612,7 @@ function openLyricEditorModal() {
   const closeEditor = () => {
     if (dirty && !confirm('Есть несохранённые тайминги. Закрыть редактор? Черновик сохранится.')) return;
     clearTimeout(draftSaveTimer);
+    if (dirty) persistDraft();
     cancelAnimationFrame(playerFrame);
     closeModal();
   };
@@ -1641,6 +1643,7 @@ function openLyricEditorModal() {
   $('#ly-edit-close').onclick = closeEditor;
   $('#ly-edit-cancel').onclick = closeEditor;
   $('#ly-edit-save').onclick = () => {
+    if (!isAdmin()) return closeModal();
     if(d!==state.lyricsData || trackId!==lyricKey()) return closeEditor();
     const inputs = $$('.ly-edit-t', m);
     const newEdits = [];
@@ -1659,6 +1662,7 @@ function openLyricEditorModal() {
     const offs = state.store.settings.lyricEdits || {};
     offs[trackId] = newEdits;
     state.store.settings.lyricEdits = offs;
+    clearTimeout(draftSaveTimer);
     const drafts = state.store.settings.lyricTimingDrafts || {};
     delete drafts[trackId];
     state.store.settings.lyricTimingDrafts = drafts;
@@ -1673,9 +1677,6 @@ function openLyricEditorModal() {
     const reopened = $('.ly-edit-list', $('#modal'));
     if (reopened) reopened.scrollTop = keepScroll;
   };
-  document.addEventListener('keydown', function lyEditEsc(e) {
-    if (e.key === 'Escape') { closeEditor(); document.removeEventListener('keydown', lyEditEsc); }
-  });
 }
 
 function openSupportModal() { openCheckout(false); }
@@ -1777,8 +1778,9 @@ function openTimingChanges(track,data,changes){
   $('#diff-edit').onclick=()=>{closeModal();if(state.current===track && state.lyricsData===data) openLyricEditorModal();};
 }
 function openAiLyricsModal(res, track) {
+  if (!isAdmin()) return;
   const m=$('#modal'),data=state.lyricsData,key=lyricKey(),owner=accountKey();
-  const current=()=>state.current===track && state.lyricsData===data && lyricKey()===key && accountKey()===owner;
+  const current=()=>isAdmin() && state.current===track && state.lyricsData===data && lyricKey()===key && accountKey()===owner;
   const flags=problemRows(res.issues||[],data.synced);
   if(flags.length) markTiming(flags);
   const issues = (res.issues || []).length
@@ -1916,6 +1918,7 @@ function getOffsetSec() {
 }
 
 function setOffsetSec(delta) {
+  if (!isAdmin()) return;
   if(!state.lyricsData?.synced?.length) return toast('Нет синхронизированного текста');
   setOffsetSecAbs(getOffsetSec()+delta);
 }
@@ -2892,15 +2895,21 @@ function searchBodyHtml() {
 
 async function searchSources(q,source,preview,scope='main'){
   if(source!=='all') return bliss.search(q,source,scope);
-  const items=[];
-  const results=await Promise.allSettled(['yt','sc'].map(async src=>{
+  let previewed=false;
+  const [yt,sc]=await Promise.allSettled(['yt','sc'].map(async src=>{
     const rows=await bliss.search(q,src,scope);
-    if(!rows?.length) return;
-    const first=!items.length;
-    items.push(...rows);
-    if(first) preview(items.slice());
+    if(!previewed && rows?.length){
+      previewed=true;
+      preview(rows.slice());
+    }
+    return rows;
   }));
-  if(!items.length && results.every(r=>r.status==='rejected')) throw results[0].reason;
+  if(yt.status==='rejected' && sc.status==='rejected') throw yt.reason;
+  const videos=yt.value||[], tracks=sc.value||[], items=[];
+  for(let i=0;i<Math.max(videos.length,tracks.length);i++){
+    if(videos[i]) items.push(videos[i]);
+    if(tracks[i]) items.push(tracks[i]);
+  }
   return items;
 }
 
@@ -3819,6 +3828,11 @@ async function importAudio(mode) {
 function closeMenu() { $('#menu').hidden = true; }
 function closePopover() { $('#popover').hidden = true; state.popType = null; }
 function closeModal() { if ($('#sup-go')) bliss.support.payCancel().catch(() => {}); $('#modal').hidden = true; $('#modal').innerHTML = ''; $('#modal').onclick = null; }
+function dismissModal() {
+  const closeEditor = $('#ly-edit-close');
+  if (closeEditor) closeEditor.click();
+  else closeModal();
+}
 
 function positionPopup(el, anchor) {
   const r = anchor.getBoundingClientRect();
@@ -4492,8 +4506,8 @@ function clearSleep() {
 function renderEqPop(pop) {
   const s=state.store.settings;
   function rememberProfile(){
-    (s.eqProfiles??={})[profileKey(state.current)]=structuredClone(s.eq);
-    if(mix) spareGraph.set(profileFor(mix.next));
+    (s.eqProfiles??={})[profileKey()]=structuredClone(s.eq);
+    if(mix) spareGraph.set(s.eq);
     saveSettings();
   }
   const eq = state.store.settings.eq || { enabled: false, preset: 'flat', gains: Array(EQ_FREQS.length).fill(0) };
@@ -4506,10 +4520,9 @@ function renderEqPop(pop) {
       <button class="toggle ${eq.enabled ? 'on' : ''}" id="eq-toggle"></button>
     </div>
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin:8px 0;font-size:12px">
-      <select id="eq-device" class="set-input" aria-label="Профиль звука" style="width:auto">
+      <select id="eq-device" class="set-input" aria-label="Профиль звука" style="width:100%">
         <option value="default">Основной</option><option value="phones">Наушники</option><option value="speakers">Колонки</option>
       </select>
-      <label><input type="checkbox" id="eq-source"> Отдельно для ${({yt:'YouTube',sc:'SoundCloud',local:'файлов'})[state.current?.source]||'источников'}</label>
     </div>
     <div class="eq-bands" id="eq-bands">
       <svg class="eq-curve" id="eq-curve" viewBox="0 0 420 148" preserveAspectRatio="none">
@@ -4526,14 +4539,12 @@ function renderEqPop(pop) {
     </div>
   </div>`;
 
-  const device=$('#eq-device',pop), separate=$('#eq-source',pop);
+  const device=$('#eq-device',pop);
   device.value=s.eqDevice||'default';
-  separate.checked=!!s.eqBySource;
-  device.onchange=separate.onchange=()=>{
-    (s.eqProfiles??={})[profileKey(state.current)]=structuredClone(s.eq);
+  device.onchange=()=>{
+    (s.eqProfiles??={})[profileKey()]=structuredClone(s.eq);
     s.eqDevice=device.value;
-    s.eqBySource=separate.checked;
-    loadSoundProfile(state.current);
+    loadSoundProfile();
     rememberProfile();
   };
   const updateCurve = () => {
@@ -4930,7 +4941,7 @@ function wireEvents() {
     if (!e.target.closest('#popover') && !e.target.closest('[data-pop]')) closePopover();
 
     // Backdrop close modal
-    if (e.target.id === 'modal') closeModal();
+    if (e.target.id === 'modal') dismissModal();
 
     // Quick search chip
     const qq = e.target.closest('[data-quick-q]');
@@ -5147,6 +5158,7 @@ function wireEvents() {
       else if (a === 'support-open') openSupportModal();
       else if (a === 'lyrics-ru') toggleTranslation();
       else if (a === 'lyrics-ai') {
+        if (!isAdmin()) return;
         const d = state.lyricsData;
         if (!d?.synced?.length || !state.current) { toast('Нет синхронизированного текста для проверки'); return; }
         const track=state.current;
@@ -5221,7 +5233,7 @@ function wireEvents() {
       return;
     }
     if (e.key === 'Escape') {
-      if (!$('#modal').hidden) closeModal();
+      if (!$('#modal').hidden) dismissModal();
       else if (!$('#menu').hidden) closeMenu();
       else if (!$('#popover').hidden) closePopover();
       else if (state.pulseOpen) closePulse();
@@ -5260,7 +5272,7 @@ function applyTheme(value) {
   const root=document.documentElement;
   const key=Object.hasOwn(accents,state.store.settings?.accent)?state.store.settings.accent:'mono';
   root.toggleAttribute('data-colored',key!=='mono');
-  root.style.setProperty('--accent',accents[key][theme==='light'?2:1]);
+  root.style.setProperty('--base-accent',accents[key][theme==='light'?2:1]);
   $$('[data-accent-choice]').forEach(btn=>btn.setAttribute('aria-pressed',String(btn.dataset.accentChoice===key)));
   document.documentElement.dataset.theme = theme;
   backdrop(state.store.settings,accountKey());

@@ -18,6 +18,7 @@ const YTDLP = path.join(BIN_DIR, 'yt-dlp.exe');
 // Windows treats "cache" and Chromium's "Cache" as the same directory.
 const CACHE_DIR = path.join(USER, 'cache');
 const { audioFiles } = require('./audio-cache');
+const { coverResponse } = require('./cover');
 const COVERS_DIR = path.join(USER, 'covers');
 const STORE_FILE = path.join(USER, 'bliss-store.json');
 const YTDLP_URL = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe';
@@ -160,7 +161,8 @@ function runYtdlp(args, { timeout = 120000, signal, priority=false } = {}) {
   return acquireYtdlpSlot(priority).then(() => new Promise((resolve, reject) => {
     if(signal?.aborted){releaseYtdlpSlot();return reject(signal.reason);}
     const nodeBin = findNodeBinary();
-    const fullArgs = [...args, '--js-runtimes', `node:${nodeBin}`, '--no-warnings', '--encoding', 'utf-8'];
+    // Callers terminate options with "--". Everything after it is treated as a URL.
+    const fullArgs = ['--ignore-config', '--js-runtimes', `node:${nodeBin}`, '--no-warnings', '--encoding', 'utf-8', ...args];
     const t0 = Date.now();
     ytdlpDbg('SPAWN argv0=' + args[0] + ' timeout=' + timeout);
     const p = spawn(YTDLP, fullArgs, { windowsHide: true });
@@ -239,7 +241,7 @@ function pickThumb(thumbs, prefer) {
 }
 
 function mapYt(e) {
-  if (!e || !e.id || e.id.length !== 11) return null;
+  if (typeof e?.id !== 'string' || !/^[\w-]{11}$/.test(e.id)) return null;
   let title = cleanTitle(e.title), artist = (e.channel || e.uploader || '').replace(/ - Topic$/, '');
   const m = title.match(/^(.+?)\s+[-–—]\s+(.+)$/);
   if (m) { artist = m[1].trim(); title = m[2].trim(); }
@@ -249,16 +251,10 @@ function mapYt(e) {
   // Пока что оставим artist как есть, но почистим «Topic» и доверяем parsed-title.
 
   if (e.duration && e.duration > 900) return null; // скорее всего не трек, а сборник
-  // Thumbnail: пытаемся взять maxresdefault (1280×720), а если нет — hqdefault (480×360)
-  const hasMax = e.thumbnails && e.thumbnails.some(t => /maxresdefault/.test(t.url));
-  const thumbUrl = hasMax
-    ? e.thumbnails.find(t => /maxresdefault/.test(t.url)).url
-    : (e.thumbnails && e.thumbnails.find(t => /hqdefault/.test(t.url))?.url || '');
-  // fallback: sddefault (medium, 480×360) если ничего Else нет
-  if (!thumbUrl && e.thumbnails) {
-    const sd = e.thumbnails.find(t => /sddefault/.test(t.url));
-    thumbUrl = sd ? sd.url : '';
-  }
+  const thumbs = Array.isArray(e.thumbnails) ? e.thumbnails.filter(t => t?.url) : [];
+  const thumbUrl = thumbs.find(t => /maxresdefault/.test(t.url))?.url
+    || thumbs.find(t => /hqdefault/.test(t.url))?.url
+    || pickThumb(thumbs) || e.thumbnail;
   return {
     id: 'yt:' + e.id, source: 'yt', title, artist,
     duration: e.duration || 0,
@@ -280,7 +276,7 @@ function mapSc(e) {
 }
 
 async function flat(target, limit, signal) {
-  const out = await runYtdlp([target, '--flat-playlist', '-J', '--playlist-end', String(limit)],{signal});
+  const out = await runYtdlp(['--flat-playlist', '-J', '--playlist-end', String(limit), '--', target],{signal});
   return JSON.parse(out).entries || [];
 }
 
@@ -322,7 +318,7 @@ function scMapApi(t) {
     title: cleanTitle(t.title),
     artist: (t.user && (t.user.username || t.user.uri)) || 'SoundCloud',
     duration: Math.round((t.duration || 0) / 1000),
-    cover: (t.artwork_url || '').replace('-large', '-t300x300'),
+    cover: (t.artwork_url || t.user?.avatar_url || '').replace('-large', '-t300x300'),
     url: t.permalink_url
   };
 }
@@ -366,7 +362,7 @@ async function search(query,source='all',limit=20,signal,scope='background'){
   const pendingKey=scope+key;
   if(searching.has(pendingKey) && !searching.get(pendingKey).signal?.aborted) return searching.get(pendingKey).job;
   const job=(async()=>{
-    const raw=source==='yt'? (await flat(`ytmusicsearch${limit}:${query}`,limit,signal)).map(mapYt)
+    const raw=source==='yt'? (await flat(`ytsearch${limit}:${query}`,limit,signal)).map(mapYt)
       : await scSearchApi(query,limit,signal).catch(async()=>{
           signal?.throwIfAborted();
           return (await flat(`scsearch${limit}:${query}`,limit,signal)).map(mapSc);
@@ -424,9 +420,11 @@ async function resolveTrack(track,download=false) {
   const FMT_128 = 'bestaudio[ext=m4a][abr<=128]/bestaudio[abr<=128]/bestaudio[ext=mp3]/bestaudio';
   const qpref = store.settings?.audioQuality;
   const fmt = !isPremiumActive() ? FMT_128 : qpref === '128' ? FMT_128 : qpref === '256' ? FMT_256 : FMT_MAX;
+  const target = /^yt:[\w-]{11}$/.test(track.id)
+    ? 'https://www.youtube.com/watch?v=' + track.id.slice(3) : track.url;
   if(!download){
     const format=fmt.split('/').map(f=>f+'[protocol=https]').join('/');
-    const direct=await runYtdlp(['--no-playlist','-f',format,'--get-url','--',track.url],{timeout:25000,priority:true});
+    const direct=await runYtdlp(['--no-playlist','-f',format,'--get-url','--',target],{timeout:25000,priority:true});
     const url=new URL(direct.trim());
     if(url.protocol!=='https:' || !/(^|\.)(googlevideo\.com|sndcdn\.com)$/.test(url.hostname)) throw Error('Недоступный источник аудио');
     const id=crypto.randomUUID();
@@ -436,8 +434,8 @@ async function resolveTrack(track,download=false) {
   }
   const job = (async () => {
     const tpl = path.join(CACHE_DIR, track.id.replace(':', '_') + '.%(ext)s');
-    const out = await runYtdlp([track.url, '-f', fmt,
-      '-o', tpl, '--part', '--no-playlist', '--no-mtime', '--print', 'after_move:filepath'], { timeout: 180000 });
+    const out = await runYtdlp(['-f', fmt,
+      '-o', tpl, '--part', '--no-playlist', '--no-mtime', '--print', 'after_move:filepath', '--', target], { timeout: 180000 });
     const file = out.trim().split(/\r?\n/).pop();
     if (!file || !fs.existsSync(file)) throw new Error('Не удалось загрузить трек');
     return { src: mediaUrl(file) };
@@ -860,6 +858,9 @@ function setupProtocol() {
   protocol.handle('bliss', async request => {
     try {
       const u = new URL(request.url);
+      if(u.host==='app' && u.pathname==='/cover'){
+        return coverResponse(u.searchParams.get('url'), request.signal, (url,options)=>net.fetch(url,options));
+      }
       if(u.pathname.startsWith('/stream/')){
         const url=streams.get(u.pathname.slice(8));
         if(!url) return new Response(null,{status:404});
@@ -1584,6 +1585,7 @@ function setupIpc() {
   ipcMain.handle('lyrics:search', (e, q) => searchGeniusCandidates(q));
   ipcMain.handle('lyrics:repair',async(_,payload)=>{
     access.guard();
+    if(currentRole()!=='admin') throw Error('Нет прав администратора');
     const res=await fetch(SERVICES_URL+'/repair',{method:'POST',redirect:'error',
       headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:AbortSignal.timeout(90000)});
     if(!res.ok) throw Error(res.status===429?'Лимит ИИ. Повторите через минуту':'Не удалось исправить тайминги ('+res.status+')');
@@ -1798,7 +1800,11 @@ function setupIpc() {
   ipcMain.handle('support:status', () => supportStatus());
     ipcMain.handle('support:pay-start', (e, amount, plan) => startPaymentFlow(amount, plan));
   ipcMain.handle('support:pay-cancel', () => { stopPaymentServer(); return true; });
-  ipcMain.handle('lyrics:ai-check', async (e, track, synced, durationSec) => aiCheckLyrics(track, synced, durationSec));
+  ipcMain.handle('lyrics:ai-check', async (e, track, synced, durationSec) => {
+    access.guard();
+    if(currentRole()!=='admin') throw Error('Нет прав администратора');
+    return aiCheckLyrics(track, synced, durationSec);
+  });
   ipcMain.handle('lyrics:report', async (e, track, kind, comment, synced, durationSec) => {
     const ai = await aiCheckLyrics(track, synced, durationSec);
     store.moderation = Array.isArray(store.moderation) ? store.moderation : [];
