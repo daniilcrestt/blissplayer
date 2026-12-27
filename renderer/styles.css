@@ -487,11 +487,12 @@ body.playing .np-cover { transform: scale(1.02); }
 #menu .i { width: 17px; height: 17px; color: var(--dim); }
 #menu hr { border: 0; border-top: 1px solid var(--line); margin: 5px 6px; }
 #menu .mlabel { font-size: 10px; letter-spacing: .25em; text-transform: uppercase; color: var(--dimmer); padding: 8px 12px 4px; font-weight: 700; }
-.pop-eq { padding: 18px 20px; width: 460px; }
+.pop-eq { padding: 18px 20px; width: min(550px,calc(100vw - 20px)); max-height:calc(100vh - 32px); overflow:auto; }
 .pop-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
 .pop-head b { font-family: var(--display); font-weight: 500; }
 .eq-bands { position: relative; display: flex; justify-content: space-between; height: 170px; margin: 10px 0 4px; }
-.eq-band { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center; gap: 8px; width: 34px; }
+.eq-bands { min-width:345px; }
+.eq-band { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center; gap: 8px; flex:1; min-width:0; }
 .eq-band .vs { flex: 1; width: 18px; position: relative; cursor: ns-resize; }
 .eq-band .vs::before { content: ''; position: absolute; left: 8px; width: 2px; top: 0; bottom: 0; background: rgb(var(--tone-255) / 0.12); border-radius: 2px; }
 .eq-band .vs::after { content: ''; position: absolute; left: 3px; right: 3px; top: 50%; height: 1px; background: rgb(var(--tone-255) / 0.2); }
@@ -856,7 +857,10 @@ body.playing .np-cover { transform: scale(1.02); }
 .access-box [hidden] { display:none!important }
 .access-box input { min-width:0 }
 .access-box select { width:100%; border:1px solid var(--line-2);border-radius:14px;background:rgb(var(--tone-32));color:var(--text);padding:12px }
-.pop-eq, .pop-eq select, .pop-eq option { font-family:var(--body); }
+:is(.profile-chip,.pop-profile,.acct-row,#login-profiles,.pp-switch-main,.pop-eq),
+:is(.profile-chip,.pop-profile,.acct-row,#login-profiles,.pp-switch-main,.pop-eq) :is(button,input,select,option,b,small,span,h2,h3) { font-family:var(--body); }
+.eq-band .vs { touch-action:none; }
+.eq-band .vs i { background:var(--accent,var(--text)); }
 .pop-eq select { background:var(--surface-2); color:var(--text); color-scheme:dark; }
 .pop-eq select option { background:#171719; color:#f4f1ed; }
 html[data-theme="light"] .pop-eq select { color-scheme:light; }

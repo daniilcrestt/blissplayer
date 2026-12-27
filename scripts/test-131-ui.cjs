@@ -10,6 +10,33 @@ app.whenReady().then(async()=>{
       const src=fs.readFileSync(file,'utf8').replace('const bliss = window.bliss;', 'const empty=async()=>({});const api=new Proxy({}, {get:()=>empty}); const bliss=new Proxy({},{get:()=>api});')
         .replace(/\ninit\(\);\s*$/, '\nwindow.runTest=()=>{wireEvents();state.store.accounts={discord:{user:{id:"111111111111111111"}}};renderSettings($("#view"));showRelease("1.3.1",true);};');
       return new Response(src.replace('get:()=>api','get:(o,k)=>k==="repairTiming"?async()=>[{line:2,seconds:4.215}]:api')+`
+        window.test152=async()=>{
+          const check=(ok,label)=>{if(!ok)throw Error(label)};
+          const a={id:'sc:1',source:'sc',title:'Alpha',artist:'Fixture'},b={...a,id:'sc:2',title:'Beta'};
+          state.store.likes=[a];
+          createPlaylistModal(a);
+          $('#pl-new-name').value='Fixture';
+          $('[data-pltype="liked-recent"]').click();
+          $('#pl-new-ok').click();
+          const pl=state.store.playlists[0];
+          go('playlist',{playlistId:pl.id});
+          openTrackMenu(b,{clientX:30,clientY:30});
+          $('[data-m="pl"]').click();
+          check($('#view').textContent.includes('Beta') && pl.smart,'immediate smart update');
+          state.store.playlists=JSON.parse(JSON.stringify(state.store.playlists));
+          renderView();
+          const original=loadAndPlay;
+          loadAndPlay=async t=>{state.current=t;};
+          $('#pl-play-all').click();
+          check(state.queue.length===2 && state.queue[1].id===b.id,'playlist queue');
+          loadAndPlay=original;
+          renderEqPop($('#popover'));
+          check($$('.eq-band').length===15,'EQ bands');
+          for(const synced of [[{text:'A',t:1}],[],[{text:'B',t:1}]]){
+            state.lyricsData={synced}; renderLyricsTargets();
+            check(($('#pulse-lyric').style.visibility==='hidden')===!synced.length,'lyric visibility');
+          }
+        };
         window.testTiming=async()=>{
           state.current={id:"sc:98",duration:10,title:"Fixture"};
           state.lyricsData={revision:12,synced:[{t:1,text:"A"},{t:1,text:"B"},{t:7,text:"C"}]};
@@ -41,6 +68,8 @@ app.whenReady().then(async()=>{
   console.log(res);
   await w.webContents.executeJavaScript('testTiming()');
   console.log('Timing changes, persistence, editor and unchanged response OK');
+  await w.webContents.executeJavaScript('test152()');
+  console.log('Smart playlist, queue, bands and lyric visibility OK');
   if(res[0]!==2 || res[1]!=='6 с'||!res[2])throw Error('Settings');
   app.exit(0);
 }).catch(e=>{console.error(e);app.exit(1);});

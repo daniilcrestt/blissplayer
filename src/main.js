@@ -37,7 +37,7 @@ const DEFAULT_STORE = {
   history: [],
   playlists: [],
   localFiles: [],
-  settings: { volume: 0.8, eq: { enabled: false, preset: 'flat', gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }, sources: { yt: true, sc: true }, lyricsOpen: true, autoWave: true, ytWebview: true, pulseMode: 0, audioQuality: 'max', roomServerUrl: '', performance: 'auto', playbackRate: 1 },
+  settings: { volume: 0.8, eq: { enabled: false, preset: 'flat', gains: Array(15).fill(0) }, sources: { yt: true, sc: true }, lyricsOpen: true, autoWave: true, ytWebview: true, pulseMode: 0, audioQuality: 'max', roomServerUrl: '', performance: 'auto', playbackRate: 1 },
   // Аккаунты: токены хранятся только здесь, рендерер их не видит (см. publicStore)
   account: { seen: false, via: '' },   // вход в приложение: 'discord' | 'guest'
   discord: null,                       // { access, refresh, expires, user }
@@ -139,9 +139,9 @@ function findNodeBinary() {
 const YTDLP_SLOTS = 2;
 let ytdlpActive = 0;
 const ytdlpQueue = [];
-function acquireYtdlpSlot() {
+function acquireYtdlpSlot(priority) {
   if (ytdlpActive < YTDLP_SLOTS) { ytdlpActive++; return Promise.resolve(); }
-  return new Promise(res => ytdlpQueue.push(res));
+  return new Promise(res => priority ? ytdlpQueue.unshift(res) : ytdlpQueue.push(res));
 }
 function releaseYtdlpSlot() {
   const next = ytdlpQueue.shift();
@@ -155,9 +155,10 @@ function ytdlpDbg(msg) {
   try { fs.appendFileSync(path.join(os.tmpdir(), 'bliss_ytdlp_debug.log'), `[${new Date().toISOString()}] ${msg}\n`); } catch {}
 }
 
-function runYtdlp(args, { timeout = 120000 } = {}) {
+function runYtdlp(args, { timeout = 120000, signal, priority=false } = {}) {
   if (!fs.existsSync(YTDLP)) return Promise.reject(new Error('yt-dlp не установлен'));
-  return acquireYtdlpSlot().then(() => new Promise((resolve, reject) => {
+  return acquireYtdlpSlot(priority).then(() => new Promise((resolve, reject) => {
+    if(signal?.aborted){releaseYtdlpSlot();return reject(signal.reason);}
     const nodeBin = findNodeBinary();
     const fullArgs = [...args, '--js-runtimes', `node:${nodeBin}`, '--no-warnings', '--encoding', 'utf-8'];
     const t0 = Date.now();
@@ -167,10 +168,13 @@ function runYtdlp(args, { timeout = 120000 } = {}) {
     const done = (fn, val) => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener('abort',abort);
       clearTimeout(t);
       releaseYtdlpSlot();
       fn(val);
     };
+    const abort=()=>{p.kill();done(reject,signal.reason);};
+    signal?.addEventListener('abort',abort,{once:true});
     p.stdout.setEncoding('utf8'); p.stderr.setEncoding('utf8');
     p.stdout.on('data', d => (out += d));
     p.stderr.on('data', d => (err += d));
@@ -275,8 +279,8 @@ function mapSc(e) {
   };
 }
 
-async function flat(target, limit) {
-  const out = await runYtdlp([target, '--flat-playlist', '-J', '--playlist-end', String(limit)]);
+async function flat(target, limit, signal) {
+  const out = await runYtdlp([target, '--flat-playlist', '-J', '--playlist-end', String(limit)],{signal});
   return JSON.parse(out).entries || [];
 }
 
@@ -288,7 +292,11 @@ const SC_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHT
 let scClientId = null;
 let scClientIdAt = 0;
 
-async function scApiClientId() {
+let scDiscovery;
+function scApiClientId(){
+  return scDiscovery ??= discoverClient().finally(()=>{scDiscovery=null;});
+}
+async function discoverClient() {
   if (scClientId && Date.now() - scClientIdAt < 15 * 60 * 1000) return scClientId;
   const html = await fetch('https://soundcloud.com/', {
     headers: { 'user-agent': SC_UA, 'accept-language': 'en-US,en;q=0.9' }
@@ -319,7 +327,7 @@ function scMapApi(t) {
   };
 }
 
-async function scApiGet(pathname, params) {
+async function scApiGet(pathname, params, signal) {
   const cid = await scApiClientId();
   if (!cid) throw new Error('SoundCloud: нет client_id');
   const u = new URL('https://api-v2.soundcloud.com' + pathname);
@@ -327,13 +335,13 @@ async function scApiGet(pathname, params) {
   u.searchParams.set('app_version', '1766000000');
   u.searchParams.set('app_locale', 'en');
   for (const [k, v] of Object.entries(params || {})) u.searchParams.set(k, String(v));
-  const res = await fetch(u, { headers: { 'user-agent': SC_UA, accept: 'application/json' } });
+  const res = await fetch(u, { signal, headers: { 'user-agent': SC_UA, accept: 'application/json' } });
   if (!res.ok) throw new Error('SoundCloud API ' + res.status);
   return res.json();
 }
 
-async function scSearchApi(query, limit) {
-  const j = await scApiGet('/search/tracks', { q: query, limit });
+async function scSearchApi(query, limit, signal) {
+  const j = await scApiGet('/search/tracks', { q: query, limit },signal);
   return (j.collection || []).map(scMapApi).filter(Boolean);
 }
 
@@ -344,28 +352,37 @@ async function scRelatedApi(track) {
   return arr.map(scMapApi).filter(Boolean).filter(t => t.id !== track.id);
 }
 
-const searchCache = new Map();
-async function search(query, source = 'all', limit = 20) {
-  const cacheKey = `${source}:${limit}:${String(query).trim().toLowerCase()}`;
-  const cached = searchCache.get(cacheKey);
-  if (cached && Date.now() - cached.at < 30000) return cached.items;
-  const jobs = [];
-  if (source === 'all' || source === 'yt') jobs.push(flat(`ytmusicsearch${limit}:${query}`, limit).then(es => es.map(mapYt)).catch(() => []));
-  else jobs.push(Promise.resolve([]));
-  if (source === 'all' || source === 'sc') {
-    // Сначала быстрый API, при любой ошибке — запасной yt-dlp
-    jobs.push(scSearchApi(query, limit)
-      .catch(() => flat(`scsearch${limit}:${query}`, limit).then(es => es.map(mapSc)))
-      .catch(() => []));
-  } else jobs.push(Promise.resolve([]));
-  const [yt, sc] = (await Promise.all(jobs)).map(a => a.filter(Boolean));
-  if (source !== 'all') { const items=yt.concat(sc).sort((a, b) => (a.source === 'sc' && a.duration > 0 && a.duration <= 31 ? 1 : 0) - (b.source === 'sc' && b.duration > 0 && b.duration <= 31 ? 1 : 0)); searchCache.set(cacheKey,{at:Date.now(),items}); return items; }
-  const res = [];
-  for (let i = 0; i < Math.max(yt.length, sc.length); i++) { if (yt[i]) res.push(yt[i]); if (sc[i]) res.push(sc[i]); }
-  const items=res.sort((a, b) => (a.source === 'sc' && a.duration > 0 && a.duration <= 31 ? 1 : 0) - (b.source === 'sc' && b.duration > 0 && b.duration <= 31 ? 1 : 0));
-  searchCache.set(cacheKey,{at:Date.now(),items});
-  if (searchCache.size > 80) searchCache.delete(searchCache.keys().next().value);
-  return items;
+const searchCache=new Map(), searching=new Map();
+async function search(query,source='all',limit=20,signal,scope='background'){
+  query=String(query).trim();
+  if(!query) return [];
+  if(source==='all'){
+    const [yt,sc]=await Promise.all(['yt','sc'].map(s=>search(query,s,limit).catch(()=>[])));
+    return Array.from({length:Math.max(yt.length,sc.length)},(_,i)=>[yt[i],sc[i]]).flat().filter(Boolean);
+  }
+  const key=JSON.stringify([source,limit,query.toLowerCase()]);
+  const hit=searchCache.get(key);
+  if(hit && Date.now()-hit.at<30000) return hit.items;
+  const pendingKey=scope+key;
+  if(searching.has(pendingKey) && !searching.get(pendingKey).signal?.aborted) return searching.get(pendingKey).job;
+  const job=(async()=>{
+    const raw=source==='yt'? (await flat(`ytmusicsearch${limit}:${query}`,limit,signal)).map(mapYt)
+      : await scSearchApi(query,limit,signal).catch(async()=>{
+          signal?.throwIfAborted();
+          return (await flat(`scsearch${limit}:${query}`,limit,signal)).map(mapSc);
+        });
+    const items=raw.filter(Boolean);
+    const preview=t=>Number(t.duration>0 && t.duration<=31);
+    if(source==='sc') items.sort((a,b)=>preview(a)-preview(b));
+    if(items.length){
+      searchCache.delete(key);
+      searchCache.set(key,{at:Date.now(),items});
+      if(searchCache.size>80) searchCache.delete(searchCache.keys().next().value);
+    }
+    return items;
+  })();
+  searching.set(pendingKey,{job,signal});
+  try{return await job;}finally{if(searching.get(pendingKey)?.job===job) searching.delete(pendingKey);}
 }
 
 async function related(track) {
@@ -391,21 +408,32 @@ function cachedFile(track) {
 }
 function mediaUrl(file) { return 'bliss://app/media?p=' + encodeURIComponent(file); }
 
-async function resolveTrack(track) {
+const streams=new Map();
+async function resolveTrack(track,download=false) {
   access.guard();
   if (track.source === 'local') {
     if (!track.path || !fs.existsSync(track.path)) throw new Error('Файл не найден. Проверьте путь или импортируйте трек заново.');
     return { src: mediaUrl(track.path) };
   }
-  const hit = cachedFile(track);
+  const hit = store.downloads.includes(track.id) && cachedFile(track);
   if (hit) return { src: mediaUrl(hit), cached: true };
-  if (pending.has(track.id)) return pending.get(track.id);
+  if (download && pending.has(track.id)) return pending.get(track.id);
   // Качество: Free ограничено 128 кбит/с, Premium — до максимума источника (или выбор юзера)
   const FMT_MAX = 'bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio[acodec=opus]/bestaudio/best';
   const FMT_256 = 'bestaudio[ext=m4a][abr<=256]/bestaudio[abr<=256]/bestaudio[ext=mp3]/bestaudio';
   const FMT_128 = 'bestaudio[ext=m4a][abr<=128]/bestaudio[abr<=128]/bestaudio[ext=mp3]/bestaudio';
   const qpref = store.settings?.audioQuality;
   const fmt = !isPremiumActive() ? FMT_128 : qpref === '128' ? FMT_128 : qpref === '256' ? FMT_256 : FMT_MAX;
+  if(!download){
+    const format=fmt.split('/').map(f=>f+'[protocol=https]').join('/');
+    const direct=await runYtdlp(['--no-playlist','-f',format,'--get-url','--',track.url],{timeout:25000,priority:true});
+    const url=new URL(direct.trim());
+    if(url.protocol!=='https:' || !/(^|\.)(googlevideo\.com|sndcdn\.com)$/.test(url.hostname)) throw Error('Недоступный источник аудио');
+    const id=crypto.randomUUID();
+    streams.set(id,url.href);
+    if(streams.size>8) streams.delete(streams.keys().next().value);
+    return {src:'bliss://app/stream/'+id};
+  }
   const job = (async () => {
     const tpl = path.join(CACHE_DIR, track.id.replace(':', '_') + '.%(ext)s');
     const out = await runYtdlp([track.url, '-f', fmt,
@@ -832,6 +860,16 @@ function setupProtocol() {
   protocol.handle('bliss', async request => {
     try {
       const u = new URL(request.url);
+      if(u.pathname.startsWith('/stream/')){
+        const url=streams.get(u.pathname.slice(8));
+        if(!url) return new Response(null,{status:404});
+        const range=request.headers.get('range');
+        const upstream=await net.fetch(url,{cache:'no-store',signal:request.signal,headers:range?{Range:range}:{}});
+        const headers=new Headers({'Cache-Control':'no-store'});
+        for(const name of ['content-type','content-length','content-range','accept-ranges'])
+          if(upstream.headers.has(name)) headers.set(name,upstream.headers.get(name));
+        return new Response(upstream.body,{status:upstream.status,headers});
+      }
       if (u.pathname === '/media') {
         const file = u.searchParams.get('p');
         if (!file) return new Response('forbidden', { status: 403 });
@@ -1516,7 +1554,17 @@ function setupIpc() {
     }
     await installYtdlp(send); return true;
   });
-  ipcMain.handle('search', (e, q, src) => search(q, src));
+  const interactive=new Map();
+  ipcMain.handle('search', async (e,q,src,scope)=>{
+    if(!['main','picker'].includes(scope)||!['yt','sc'].includes(src)) return search(q,src);
+    const key=scope+src, previous=interactive.get(key);
+    if(previous?.q===q) return previous.job;
+    previous?.controller.abort();
+    const controller=new AbortController();
+    const job=search(q,src,20,controller.signal,scope);
+    interactive.set(key,{q,controller,job});
+    try{return await job;}finally{if(interactive.get(key)?.job===job) interactive.delete(key);}
+  });
   ipcMain.handle('related', (e, t) => related(t));
   ipcMain.handle('resolve', async (e, t) => {
     try { return await resolveTrack(t); }
@@ -1713,13 +1761,16 @@ function setupIpc() {
     for (const f of audioFiles(CACHE_DIR)) { try { size += (await fsp.stat(path.join(CACHE_DIR, f))).size; count++; } catch {} }
     return { size, count, dir: CACHE_DIR };
   });
-  ipcMain.handle('cache:list', () => audioFiles(CACHE_DIR).map(f => f.replace(/\.[^.]+$/, '').replace('_', ':')));
+  ipcMain.handle('cache:list', () => {
+    const saved=new Set(store.downloads);
+    return audioFiles(CACHE_DIR).map(f=>f.replace(/\.[^.]+$/, '').replace('_', ':')).filter(id=>saved.has(id));
+  });
   ipcMain.handle('cache:lookup', (e, track) => {
     if (!track || !track.id) return null;
     if (track.source === 'local') {
       return track.path && fs.existsSync(track.path) ? { src: mediaUrl(track.path), cached: true } : null;
     }
-    const hit = cachedFile(track);
+    const hit = store.downloads.includes(track.id) && cachedFile(track);
     return hit ? { src: mediaUrl(hit), cached: true } : null;
   });
   ipcMain.handle('cache:clear', async () => {
@@ -1735,7 +1786,7 @@ function setupIpc() {
       return { ok: false, limit: true, error: `Лимит Free-версии: ${FREE_DOWNLOAD_LIMIT} скачиваний. Оформите Premium для безлимитного офлайна` };
     }
     try {
-      const res = await resolveTrack(track);
+      const res = await resolveTrack(track,true);
       if (!res?.src) return { ok: false, error: res?.error || 'Не удалось скачать трек' };
       if (!store.downloads.includes(track.id)) store.downloads.push(track.id);
       saveStore();

@@ -12,7 +12,7 @@ async function test() {
   function check(value,msg) { if (!value) throw Error(msg); }
   const eq = (db,enabled=true) => ({enabled,gains:Array.from({length:10},(_,i)=>i===5?db:0)});
   const saved = normalize(JSON.parse(JSON.stringify(eq(6))));
-  check(saved.gains[5]===6 && saved.enabled && saved.preset==='custom','profile reload');
+  check(saved.gains.length===15 && saved.gains[10]===6 && saved.enabled && saved.preset==='custom','profile reload');
   const repaired=normalize({preset:'bass',gains:[99,-99,null]},[{id:'bass',gains:Array(10).fill(4)}]);
   check(repaired.gains.slice(0,3).join()==='12,-12,4','repair');
   const results=[];

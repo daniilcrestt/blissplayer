@@ -20,7 +20,7 @@ export function createYtEngine(webview, handlers = {}) {
   let volume = 0.8;
   let muted = false;
   let rate = 1;
-  let eq = { enabled: false, gains: Array(10).fill(0) };
+  let eq = globalThis.BlissWindowsEQ.normalize({});
 
   const freqData = new Uint8Array(256);
   const waveData = new Uint8Array(512).fill(128);
@@ -210,10 +210,10 @@ export function createYtEngine(webview, handlers = {}) {
     play() {
       if (!active) return;
       desiredPlaying = true;
-      paused = false;
+      buffering = true;
       lastStateAt = performance.now();
       send('yt:play');
-      handlers.onPlay?.();
+      handlers.onWaiting?.();
     },
 
     pause() {
@@ -268,7 +268,7 @@ export function createYtEngine(webview, handlers = {}) {
       if (!nextEq) return;
       eq = {
         enabled: !!nextEq.enabled,
-        gains: Array.isArray(nextEq.gains) ? nextEq.gains.slice(0, 10) : Array(10).fill(0)
+        gains: globalThis.BlissWindowsEQ.normalize(nextEq).gains
       };
       send('yt:eq', eq);
     },

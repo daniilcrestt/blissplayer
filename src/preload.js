@@ -20,7 +20,7 @@ contextBridge.exposeInMainWorld('bliss', {
     finish: localOnly => ipcRenderer.invoke('setup:finish', localOnly),
     onProgress: cb => ipcRenderer.on('setup:progress', (e, p) => cb(p))
   },
-  search: (q, src) => ipcRenderer.invoke('search', q, src),
+  search: (q, src, scope) => ipcRenderer.invoke('search', q, src, scope),
   related: t => ipcRenderer.invoke('related', t),
   resolve: t => ipcRenderer.invoke('resolve', t),
   djTags:t=>ipcRenderer.invoke('dj:tags',t),

@@ -14,7 +14,7 @@ async function verify() {
   let timer, finish;
   const code = read('../src/main.js');
   const ctx = vm.createContext({
-    app, store, STORE_FILE:'test', process:{pid:1}, console,
+    app, store, STORE_FILE:'test', process:{pid:1}, console, encryptSnapshot:value=>value,
     setTimeout:fn => { timer=fn; }, clearTimeout:()=>{timer=null;},
     fs:{writeFileSync:(p,data)=>files.set(p,data),renameSync:(p,d)=>files.set(d,files.get(p))},
     fsp:{writeFile:(p,data)=>new Promise(resolve=>{finish=()=>{files.set(p,data); resolve();};})}
@@ -37,12 +37,12 @@ async function verify() {
   let failures=0;
   const create = vm.runInNewContext(read('../renderer/yt-engine.js')
     .replace(/^import .*$/m,'').replace('export function','function')+'\ncreateYtEngine',
-    {performance,setInterval:()=>{}});
+    {performance,BlissWindowsEQ:{normalize},setInterval:()=>{}});
   const player=create(view,{onEqError:()=>failures++});
   player.setEq(profile);
   player.load('test',{autoplay:false});
   view.emit('dom-ready');
-  assert.deepEqual(sent.map(x=>x[0]),['yt:volume','yt:eq','yt:load']);
+  assert.deepEqual(sent.map(x=>x[0]),['yt:volume','yt:eq','yt:rate','yt:load']);
   assert.deepEqual(JSON.parse(JSON.stringify(sent[1][1])).gains,profile.gains);
   const fail=seq=>view.emit('ipc-message',{channel:'yt:eq-error',args:[{vid:'test',seq}]});
   fail(0);
@@ -52,9 +52,9 @@ async function verify() {
   assert.equal(player.wantsPlayback,false);
   view.emit('did-start-navigation',{isMainFrame:true});
   player.setEq(store.settings.eq);
-  assert.equal(sent.length,3);
+  assert.equal(sent.length,4);
   view.emit('dom-ready');
-  assert.equal(sent[4][1].enabled,false);
+  assert.equal(sent.filter(([name])=>name==='yt:eq').at(-1)[1].enabled,false);
   fail(1);
   assert.equal(failures,1);
   console.log('EQ quit during save, YouTube profile replay, fallback guards OK');

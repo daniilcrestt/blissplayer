@@ -340,6 +340,7 @@ function modeCascade() {
   const QS = [1, .72, .52, .38];
   let q = 1, emaMs = 0, cool = 0;
   let ptsBuf = new Float32Array(0);
+  const waves = new Float64Array(112*6);
   return { draw(g, width, height, dpr, A) {
     clear(g,width,height);
     g.save();
@@ -350,21 +351,27 @@ function modeCascade() {
     const t=A.t,p=Math.min(1,.32+A.level*.8+A.mid*.3),beat=A.beat*.6+A.bass*.4;
 
       const ROWS=Math.max(28,Math.round(82*q)), COLS=Math.max(70,Math.round(220*q));
-      if (ptsBuf.length < (COLS + 1) * 2) ptsBuf = new Float32Array((COLS + 1) * 2);
-      const yAt = (x, z, i) => {
-        const v = x * 5 + t - z * 4;
-        return ((z - .5) * 1.11 + (.22 + p * .32 + beat * .09 + A.S[i] * .12) * sin(v + sin(2 * x + t * .38)) * cos(x * 2 + z * 3 - t * .4) + .08 * sin(3 * v + t)) * r;
-      };
+      const count=Math.ceil(COLS/2)+1;
+      if (ptsBuf.length!==count*2) ptsBuf=new Float32Array(count*2);
+      // Separate column phases from row phases using angle addition.
+      for(let j=0;j<count;j++){
+        const x=Math.min(1,4*j/COLS-1), k=j*6;
+        const a=x*5+t+sin(2*x+t*.38), b=2*x-t*.4, c=15*x+4*t;
+        ptsBuf[2*j]=x*w*.51;
+        waves[k]=sin(a); waves[k+1]=cos(a);
+        waves[k+2]=cos(b); waves[k+3]=sin(b);
+        waves[k+4]=sin(c); waves[k+5]=cos(c);
+      }
       for(let i=0;i<ROWS;i++){
-        const z=i/(ROWS-1);
-        let n=0;
-        for(let j=0;j<=COLS;j+=2){
-          const x=j/(COLS/2)-1;
-          ptsBuf[n++]=x*w*.51; ptsBuf[n++]=yAt(x,z,i);
+        const z=i/(ROWS-1), amp=.22+p*.32+beat*.09+A.S[i]*.12;
+        const u=cos(4*z),v=sin(4*z),m=cos(3*z),n=sin(3*z),s=cos(12*z),l=sin(12*z);
+        for(let j=0;j<count;j++){
+          const k=j*6;
+          ptsBuf[2*j+1]=r*((z-.5)*1.11+amp*(waves[k]*u-waves[k+1]*v)*
+            (waves[k+2]*m-waves[k+3]*n)+.08*(waves[k+4]*s-waves[k+5]*l));
         }
-        if (COLS % 2 === 1) { ptsBuf[n++]=w*.51; ptsBuf[n++]=yAt(1,z,i); }
         g.beginPath();
-        smoothPath(g, ptsBuf.subarray(0, n));
+        smoothPath(g,ptsBuf);
         g.strokeStyle='rgba(237,232,255,'+(.18+.8*Math.pow(cos(7*z-t),4))+')';g.lineWidth=.8+z;g.stroke();
       }
     g.restore();

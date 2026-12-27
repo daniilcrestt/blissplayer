@@ -108,8 +108,8 @@ function setCoverEl(el, cover, fallbackIcon = 'disc') {
 }
 
 /* ------------------------------------------------------------------- eq */
-const EQ_FREQS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
-const EQ_LABELS = ['31', '62', '125', '250', '500', '1k', '2k', '4k', '8k', '16k'];
+const EQ_FREQS = globalThis.BlissWindowsEQ.bands;
+const EQ_LABELS = EQ_FREQS.map(f=>f>=1000?f/1000+'k':String(f));
 const EQ_PRESETS = [
   { id: 'flat', name: 'Ровный', gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
   { id: 'bass', name: 'Басы', gains: [6, 5, 4, 2, 0, 0, 0, 1, 2, 2] },
@@ -120,6 +120,7 @@ const EQ_PRESETS = [
   { id: 'bright', name: 'Яркость', gains: [-1, -1, 0, 0, 1, 2, 3, 4, 5, 5] }
 ];
 const QUICK_SEARCHES = ['The Weeknd', 'phonk 2026', 'synthwave', 'Miyagi', 'lo-fi chill', 'electronic'];
+for(const preset of EQ_PRESETS) preset.gains=globalThis.BlissWindowsEQ.expand(preset.gains);
 
 function parseTimeInput(raw) {
   const s = String(raw || '').trim();
@@ -140,7 +141,7 @@ const state = {
     history: [],
     playlists: [],
     localFiles: [],
-    settings: { volume: 0.8, eq: { enabled: false, preset: 'flat', gains: Array(10).fill(0) }, sources: { yt: true, sc: true }, lyricsOpen: true, autoWave: true, ytWebview: true, pulseMode: 0, offsets: {}, lyricEdits: {}, audioQuality: 'max', roomServerUrl: '' }
+    settings: { volume: 0.8, eq: { enabled: false, preset: 'flat', gains: Array(EQ_FREQS.length).fill(0) }, sources: { yt: true, sc: true }, lyricsOpen: true, autoWave: true, ytWebview: true, pulseMode: 0, offsets: {}, lyricEdits: {}, audioQuality: 'max', roomServerUrl: '' }
   },
   backend: 'audio', // 'audio' | 'yt'
   route: 'home',
@@ -160,7 +161,6 @@ const state = {
   prevVol: 0.8,
   loadToken: 0,
   cachedIds: new Set(),
-  downloadingIds: new Set(),
   ytFailedIds: new Set(),
   trending: [],
   trendingLoading: false,
@@ -191,7 +191,6 @@ const state = {
   pulseMode: 0,
   seeking: false,
   popType: null,
-  lastPrefetchId: null,
   listContexts: {},
   currentTracksMap: new Map(),
   selTracks: new Set(),
@@ -242,9 +241,6 @@ const ytEngine = createYtEngine($('#yt-webview'), {
   onPlay() {
     if (state.backend !== 'yt') return;
     publishRoomState();
-    document.body.classList.add('playing');
-    updateHeroWaveLabel();
-    if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
   },
   onPause() {
     if (state.backend !== 'yt') return;
@@ -255,6 +251,7 @@ const ytEngine = createYtEngine($('#yt-webview'), {
   },
   onWaiting() {
     if (state.backend !== 'yt') return;
+    document.body.classList.remove('playing');
     document.body.classList.add('loading');
   },
   onPlaying() {
@@ -278,22 +275,19 @@ const ytEngine = createYtEngine($('#yt-webview'), {
     if (state.backend !== 'yt' || !state.current) return;
     const track = state.current;
     state.ytFailedIds.add(track.id);
-    const cached = await bliss.cache.lookup(track).catch(() => null);
-    if (cached && cached.src && state.current?.id === track.id) {
-      ytEngine.stop();
-      state.backend = 'audio';
+    const token=state.loadToken;
+    const start={pos:ytEngine.currentTime,playing:ytEngine.wantsPlayback};
+    ytEngine.stop();
+    state.backend='audio';
+    try {
+      const stream=await bliss.resolve(track);
+      if(token!==state.loadToken) return;
+      if(!stream?.src) throw Error(reason || 'Поток недоступен');
       ensureAudioGraph();
-      audio.src = cached.src;
-      await audio.play().catch(() => {});
-      document.body.classList.remove('loading');
-      updateDownloadStatusUI();
-      return;
-    }
-    if (!state.downloadingIds.has(track.id)) {
-      document.body.classList.remove('loading');
-      document.body.classList.remove('playing');
-      toast(reason || 'Видео недоступно на YouTube', 3500);
-    }
+      await loadAudioSource(stream.src,start);
+    } catch(e) {
+      if(token===state.loadToken) {document.body.classList.remove('playing');toast(ipcErr(e));}
+    } finally { if(token===state.loadToken) document.body.classList.remove('loading'); }
   }
 });
 
@@ -374,7 +368,7 @@ function ensureAudioGraph() {
 }
 
 function applyEq() {
-  const eq = state.store.settings.eq || { enabled: false, gains: Array(10).fill(0) };
+  const eq = state.store.settings.eq || { enabled: false, gains: Array(EQ_FREQS.length).fill(0) };
   const summary = $('#eq-summary');
   if (summary) summary.textContent = eqSummary(eq);
   ytEngine.setEq(eq);
@@ -559,8 +553,8 @@ function toggleLike(track) {
   save('likes');
   syncLikeButtons();
   renderSideLib();
-  if (state.route === 'library' && state.libTab === 'likes') renderView();
-  if (state.route === 'playlist' && state.playlistId === 'likes') renderView();
+  if (state.route === 'library' && ['likes','playlists'].includes(state.libTab)) renderView();
+  if (state.route === 'playlist' && (state.playlistId === 'likes' || getPlaylistObj(state.playlistId)?.smart)) renderView();
 }
 
 function syncLikeButtons() {
@@ -627,13 +621,8 @@ function updateDownloadStatusUI() {
       el.hidden = true;
       continue;
     }
-    const downloading = state.downloadingIds.has(t.id);
     const cached = isCached(t.id);
-    if (state.backend === 'yt' && downloading) {
-      el.hidden = false;
-      el.className = 'dl-pill live';
-      el.textContent = 'YT · кэшируется…';
-    } else if (state.backend === 'yt' && cached) {
+    if (state.backend === 'yt' && cached) {
       el.hidden = false;
       el.className = 'dl-pill offline';
       el.textContent = 'YT · сохранено оффлайн';
@@ -651,42 +640,6 @@ function updateDownloadStatusUI() {
   }
 }
 
-function startBackgroundDownload(track, token) {
-  if (!track || track.source === 'local' || isCached(track.id) || state.downloadingIds.has(track.id)) return;
-  state.downloadingIds.add(track.id);
-  updateDownloadStatusUI();
-  bliss.resolve(track).then(async res => {
-    state.downloadingIds.delete(track.id);
-    if (res && res.src) {
-      state.cachedIds.add(track.id);
-      highlightCurrentRows();
-      updateDownloadStatusUI();
-      if (state.current?.id === track.id && token === state.loadToken && state.ytFailedIds.has(track.id)) {
-        const resumeAt = ytEngine.currentTime || 0;
-        ytEngine.stop();
-        state.backend = 'audio';
-        ensureAudioGraph();
-        audio.src = res.src;
-        if (resumeAt > 0.5) {
-          audio.addEventListener('loadedmetadata', () => { audio.currentTime = resumeAt; }, { once: true });
-        }
-        await audio.play().catch(() => {});
-        document.body.classList.remove('loading');
-        updateDownloadStatusUI();
-      } else if (state.current?.id === track.id) {
-        toast('Сохранено для оффлайн-прослушивания', 2100);
-      }
-    }
-  }).catch(() => {
-    state.downloadingIds.delete(track.id);
-    updateDownloadStatusUI();
-    if (state.current?.id === track.id && state.ytFailedIds.has(track.id)) {
-      document.body.classList.remove('loading');
-      document.body.classList.remove('playing');
-      toast('Не удалось загрузить трек', 3500);
-    }
-  });
-}
 
 async function loadAudioSource(src, roomStart) {
   audio.src = src;
@@ -701,8 +654,10 @@ async function loadAndPlay(track, roomStart = null) {
   tags={};
   desktopGraph?.level(audio,1);
   const token = ++state.loadToken;
-  // Don't leave the previous track playing behind the new title during a download.
-  pausePlayback();
+  state.backend='pending';
+  ytEngine.stop();
+  audio.pause();
+  document.body.classList.remove('playing');
   if (audio.hasAttribute('src')) {
     audio.removeAttribute('src');
     audio.load();
@@ -721,8 +676,7 @@ async function loadAndPlay(track, roomStart = null) {
   captureSessionSoon();
 
   try {
-    // 1. Проверяем, скачан ли трек уже для оффлайна (или это локальный файл)
-    const cached = await bliss.cache.lookup(track).catch(() => null);
+    const cached = track.source==='local'||isCached(track.id) ? await bliss.cache.lookup(track).catch(()=>null) : null;
     if (token !== state.loadToken) return;
 
     if (cached && cached.src) {
@@ -736,12 +690,9 @@ async function loadAndPlay(track, roomStart = null) {
       document.body.classList.remove('loading');
       updateDownloadStatusUI();
       highlightCurrentRows();
-      prefetchNext();
       return;
     }
 
-    // 2. Для YouTube-треков без кэша: мгновенно запускаем видео на фоне в WebView,
-    //    передаём управление в YouTube и параллельно скачиваем файл для оффлайна
     if (track.source === 'yt' && state.store.settings.ytWebview !== false) {
       try { audio.pause(); audio.removeAttribute('src'); audio.load(); } catch {}
       state.backend = 'yt';
@@ -751,37 +702,29 @@ async function loadAndPlay(track, roomStart = null) {
       ytEngine.setEq(state.store.settings.eq);
       ytEngine.load(vid, { startAt: roomStart?.pos || 0, autoplay: roomStart?.playing ?? true });
       pushHistory(track);
-      startBackgroundDownload(track, token);
       updateDownloadStatusUI();
       highlightCurrentRows();
-      prefetchNext();
       return;
     }
 
-    // 3. SoundCloud или отключённый WebView: загружаем через yt-dlp и играем в <audio>
     ytEngine.stop();
+    const res = await bliss.resolve(track);
+    if (token !== state.loadToken) return;
     state.backend = 'audio';
     ensureAudioGraph();
-    state.downloadingIds.add(track.id);
-    updateDownloadStatusUI();
-    const res = await bliss.resolve(track);
-    state.downloadingIds.delete(track.id);
-    if (token !== state.loadToken) return;
     if (!res || !res.src) throw new Error(res?.error || 'Не удалось получить поток');
-    if (track.source !== 'local') state.cachedIds.add(track.id);
     await loadAudioSource(res.src, roomStart);
     if (token !== state.loadToken) return;
     pushHistory(track);
     document.body.classList.remove('loading');
     updateDownloadStatusUI();
     highlightCurrentRows();
-    prefetchNext();
   } catch (e) {
-    state.downloadingIds.delete(track.id);
     if (token !== state.loadToken) return;
     document.body.classList.remove('loading');
     document.body.classList.remove('playing');
     updateDownloadStatusUI();
+    if(state.backend==='pending') state.backend='audio';
     toast(ipcErr(e), 3500);
   }
 }
@@ -882,17 +825,12 @@ function finishMix(){
   desktopGraph.level(audio,levelFor(tags),.05);
   updatePlayerChrome();highlightCurrentRows();fetchLyricsFor(next);
   if(state.panelOpen && state.panelTab!=='lyrics') renderPanel();
-  updateMediaSession(next);notifyPresence();pushHistory(next);captureSessionSoon();prefetchNext();
+  updateMediaSession(next);notifyPresence();pushHistory(next);captureSessionSoon();
   return true;
-}
-function prefetchNext() {
-  const next = state.queue[state.index + 1];
-  if (!next || next.source === 'local' || isCached(next.id) || state.lastPrefetchId === next.id) return;
-  state.lastPrefetchId = next.id;
-  bliss.resolve(next).then(res => { if (res?.src) { state.cachedIds.add(next.id); highlightCurrentRows(); } }).catch(() => {});
 }
 
 async function togglePlay() {
+  if(state.backend==='pending') return;
   if (!state.current) {
     if (state.queue.length) return loadAndPlay(state.queue[Math.max(0, state.index)]);
     return startWave();
@@ -907,7 +845,8 @@ async function togglePlay() {
   }
   ensureAudioGraph();
   if (audio.paused) {
-    try { await audio.play(); } catch (e) { loadAndPlay(state.current); }
+    const token=state.loadToken;
+    try { await audio.play(); } catch (e) { if(token===state.loadToken && e.name!=='AbortError') toast(ipcErr(e)); }
   } else {
     audio.pause();
   }
@@ -1947,6 +1886,8 @@ function openReportModal() {
 }
 
 function renderLyricsTargets() {
+  const available=!!state.lyricsData?.synced?.some(line=>line.text?.trim());
+  for(const el of $$('.pulse-lyric-blur, #pulse-lyric')) el.style.visibility=available?'':'hidden';
   const html = lyricsMarkup();
   if (state.panelOpen && state.panelTab === 'lyrics') {
     const body = $('#panel-body');
@@ -2497,10 +2438,12 @@ function renderProfile() {
 function playlistTracks(pl) {
   if (!pl) return [];
   if (!pl.smart) return pl.tracks || [];
-  if (pl.smart.type === 'liked-recent') return state.store.likes.slice(0, 50);
+  const manual=pl.tracks||[];
+  const merge=auto=>[...new Map([...manual,...auto].map(t=>[t.id,t])).values()];
+  if (pl.smart.type === 'liked-recent') return merge(state.store.likes.slice(0,50));
   if (pl.smart.type === 'artist') {
     const needle = String(pl.smart.artist || '').trim().toLowerCase();
-    if (!needle) return [];
+    if (!needle) return manual;
     const seen = new Set(), out = [];
     const pool = [...state.store.likes, ...state.store.playlists.flatMap(p => p.tracks || []), ...state.store.localFiles];
     for (const t of pool) {
@@ -2509,7 +2452,7 @@ function playlistTracks(pl) {
       out.push(t);
       if (out.length >= 100) break;
     }
-    return out;
+    return merge(out);
   }
   return pl.tracks || [];
 }
@@ -2576,7 +2519,7 @@ function openSelPlaylistPicker() {
   const tracks = selTracksList();
   if (!tracks.length) return;
   const m = $('#modal');
-  const items = state.store.playlists.filter(pl => !pl.smart).map(pl => `<button class="btn btn-ghost sm" data-sel-pl="${esc(pl.id)}" style="width:100%;justify-content:flex-start">${esc(pl.name)} · ${trackWord(playlistTracks(pl).length)}</button>`).join('');
+  const items = state.store.playlists.map(pl => `<button class="btn btn-ghost sm" data-sel-pl="${esc(pl.id)}" style="width:100%;justify-content:flex-start">${esc(pl.name)} · ${trackWord(playlistTracks(pl).length)}</button>`).join('');
   m.innerHTML = `<div class="modal-box"><div class="picker-head"><h3>В какой плейлист?</h3><button class="icon-btn sm" id="sel-pl-close">${icon('x')}</button></div><div style="display:flex;flex-direction:column;gap:6px;padding:4px 12px 12px">${items}<button class="btn btn-white sm" id="sel-pl-new">Новый плейлист</button></div></div>`;
   m.hidden = false;
   $('#sel-pl-close').onclick = closeModal;
@@ -2592,7 +2535,7 @@ function openSelPlaylistPicker() {
     toast(`Добавлено в «${pl.name}»: ${added}`);
     clearSelTracks();
     renderSideLib();
-    if (state.route === 'playlist') renderView();
+    if (state.route === 'playlist' || state.route==='library') renderView();
   });
   $('#sel-pl-new').onclick = () => { closeModal(); createPlaylistModal(tracks); };
 }
@@ -2890,13 +2833,15 @@ function renderSearch(root) {
     state.searchQuery = input.value;
     clearBtn.hidden = !state.searchQuery;
     cancelSearch();
+    state.searchResults=[];
+    $('#search-body').replaceChildren();
     if (!state.searchQuery.trim()) {
       state.searchResults = [];
       state.searchErr = '';
       $('#search-body').innerHTML = searchBodyHtml();
       return;
     }
-    searchDebounce = setTimeout(() => runSearch(), 140);
+    searchDebounce = setTimeout(runSearch, state.searchSource==='local'?0:110);
   });
   input.addEventListener('keydown', e => {
     if (e.key === 'Enter') {
@@ -2945,6 +2890,20 @@ function searchBodyHtml() {
   return `<div class="tracks">${state.searchResults.map((t, i) => trackRowHtml(t, i, { ctx: 'search-res' })).join('')}</div>`;
 }
 
+async function searchSources(q,source,preview,scope='main'){
+  if(source!=='all') return bliss.search(q,source,scope);
+  const items=[];
+  const results=await Promise.allSettled(['yt','sc'].map(async src=>{
+    const rows=await bliss.search(q,src,scope);
+    if(!rows?.length) return;
+    const first=!items.length;
+    items.push(...rows);
+    if(first) preview(items.slice());
+  }));
+  if(!items.length && results.every(r=>r.status==='rejected')) throw results[0].reason;
+  return items;
+}
+
 async function runSearch() {
   cancelSearch();
   const q = state.searchQuery.trim();
@@ -2982,7 +2941,14 @@ async function runSearch() {
   }
 
   try {
-    const online = await bliss.search(q, onlineSrc);
+    const preview=rows=>{
+      if(reqId!==searchGeneration || state.route!=='search') return;
+      state.searchResults=[...localHits,...rows];
+      state.searchLoading=false;
+      $('#search-body').innerHTML=searchBodyHtml();
+    };
+    if(localHits.length && state.searchSource==='all') preview([]);
+    const online = await searchSources(q, onlineSrc,preview);
     if (reqId !== searchGeneration) return;
     state.searchResults = state.searchSource === 'all' ? [...localHits, ...(online || [])] : (online || []);
   } catch (e) {
@@ -3210,7 +3176,7 @@ function renderPlaylist(root) {
         <div class="acts">
           <button class="btn btn-white" id="pl-play-all" ${tracks.length ? '' : 'disabled'}>${icon('play')}<span>Слушать</span></button>
           <button class="btn btn-ghost sm" id="pl-shuffle-all" ${pl.tracks.length ? '' : 'disabled'}>${icon('shuffle')}</button>
-          ${!pl.remote && pl.id !== 'local' && !pl.smart ? `<button class="btn btn-ghost sm" id="pl-add-tracks" title="Найти песни или добавить из других плейлистов">${icon('plus')}<span>Добавить</span></button>` : ''}
+          ${!pl.remote && pl.id !== 'local' ? `<button class="btn btn-ghost sm" id="pl-add-tracks" title="Найти песни или добавить из других плейлистов">${icon('plus')}<span>Добавить</span></button>` : ''}
           ${tracks.length ? `<button class="btn btn-ghost sm" id="pl-wave" title="Похожие">${icon('sparkle')}</button>` : ''}
           ${pl.id === 'local' ? `<button class="btn btn-ghost sm" data-action="import-files">${icon('plus')}<span>Добавить</span></button>` : ''}
           ${pl.remote ? `
@@ -3225,7 +3191,7 @@ function renderPlaylist(root) {
     </div>
     ${tracks.length
       ? `<div class="tracks">${tracks.map((t, i) => trackRowHtml(t, i, { ctx: 'pl-' + pl.id })).join('')}</div>`
-      : `<div class="empty"><div class="glyph">${icon(pl.icon || 'stack')}</div><b>Плейлист пуст</b><span>Найди песни через поиск или перенеси из других плейлистов</span>${!pl.remote && pl.id !== 'local' && !pl.smart ? `<button class="btn btn-white sm" id="pl-empty-add" style="margin-top:6px">${icon('plus')}<span>Добавить треки</span></button>` : ''}</div>`}
+      : `<div class="empty"><div class="glyph">${icon(pl.icon || 'stack')}</div><b>Плейлист пуст</b><span>Найди песни через поиск или перенеси из других плейлистов</span>${!pl.remote && pl.id !== 'local' ? `<button class="btn btn-white sm" id="pl-empty-add" style="margin-top:6px">${icon('plus')}<span>Добавить треки</span></button>` : ''}</div>`}
   </div>`;
 
   $('#pl-play-all')?.addEventListener('click', () => { state.shuffle = false; syncControlStates(); playQueue(tracks, 0); });
@@ -3536,7 +3502,7 @@ function renderSettings(root) {
     <div class="h2">Звук</div>
     <div class="set-group">
       <div class="set-row">
-        <div><b>10-полосный эквалайзер</b><small id="eq-summary">${esc(eqSummary(s.eq))}</small></div>
+        <div><b>15-полосный эквалайзер</b><small id="eq-summary">${esc(eqSummary(s.eq))}</small></div>
         <button class="btn btn-ghost sm" data-pop="eq">Открыть</button>
       </div>
       <div class="set-row">
@@ -3678,7 +3644,6 @@ function renderSettings(root) {
       return;
     }
     state.cachedIds.clear();
-    state.lastPrefetchId = '';
     updateDownloadStatusUI();
     toast('Кэш очищен');
     renderView();
@@ -3973,12 +3938,13 @@ function createPlaylistModal(seedTrack = null) {
     const name = $('#pl-new-name').value.trim();
     if (!name) return $('#pl-new-name').focus();
     const pl = { id: 'pl_' + uid(), name, tracks: [] };
-    if (type === 'normal') {
+    if (seedTrack) {
       if (Array.isArray(seedTrack)) pl.tracks = seedTrack.map(stripTrack);
       else if (seedTrack) pl.tracks = [stripTrack(seedTrack)];
-    } else if (type === 'liked-recent') {
+    }
+    if (type === 'liked-recent') {
       pl.smart = { type };
-    } else {
+    } else if(type==='artist') {
       const artist = $('#pl-new-artist').value.trim();
       if (!artist) return $('#pl-new-artist').focus();
       pl.smart = { type, artist };
@@ -4032,10 +3998,6 @@ function openAddTracksModal(targetPlId) {
 
   const toggleTrackInTarget = track => {
     if (!track) return false;
-    if (targetPl.smart) {
-      targetPl.smart = null;
-      targetPl.tracks = Array.isArray(targetPl.tracks) ? targetPl.tracks : [];
-    }
     const arr = getTargetTracks();
     const idx = arr.findIndex(t => t.id === track.id);
     let added = false;
@@ -4047,7 +4009,6 @@ function openAddTracksModal(targetPlId) {
       added = true;
     }
     persistTarget();
-    if (state.route === 'playlist' && state.playlistId === targetPlId) renderView();
     return added;
   };
 
@@ -4111,6 +4072,8 @@ function openAddTracksModal(targetPlId) {
   };
 
   const runPickerSearch = async () => {
+    clearTimeout(picker.debounce);
+    const req = ++picker.reqId;
     const q = picker.q.trim();
     const listEl = $('#picker-list');
     if (!q) {
@@ -4120,7 +4083,6 @@ function openAddTracksModal(targetPlId) {
       if (listEl) listEl.innerHTML = renderSearchListHtml();
       return;
     }
-    const req = ++picker.reqId;
     picker.loading = true;
     picker.err = '';
     if (listEl) listEl.innerHTML = renderSearchListHtml();
@@ -4148,7 +4110,12 @@ function openAddTracksModal(targetPlId) {
       }
     }
     try {
-      const online = await bliss.search(q, onlineSrc);
+      const online = await searchSources(q, onlineSrc,rows=>{
+        if(req!==picker.reqId || picker.tab!=='search'||!listEl?.isConnected) return;
+        picker.loading=false;
+        picker.results=[...localHits,...rows];
+        listEl.innerHTML=renderSearchListHtml();
+      },'picker');
       if (req !== picker.reqId) return;
       picker.results = picker.src === 'all' ? [...localHits, ...(online || [])] : (online || []);
     } catch (e) {
@@ -4157,7 +4124,7 @@ function openAddTracksModal(targetPlId) {
       picker.results = localHits;
     }
     picker.loading = false;
-    if (picker.tab === 'search' && $('#picker-list')) $('#picker-list').innerHTML = renderSearchListHtml();
+    if (picker.tab === 'search' && listEl?.isConnected) listEl.innerHTML = renderSearchListHtml();
   };
 
   const renderPlaylistsTabHtml = () => {
@@ -4221,6 +4188,9 @@ function openAddTracksModal(targetPlId) {
     $('#picker-close', m).onclick = closeModal;
     $$('[data-picker-tab]', m).forEach(b => {
       b.onclick = () => {
+        clearTimeout(picker.debounce);
+        picker.reqId++;
+        picker.loading=false;
         picker.tab = b.dataset.pickerTab;
         renderModalBody();
       };
@@ -4234,11 +4204,14 @@ function openAddTracksModal(targetPlId) {
         picker.q = inp.value;
         clr.hidden = !picker.q;
         clearTimeout(picker.debounce);
+        picker.reqId++;
+        picker.results=[];
+        $('#picker-list',m)?.replaceChildren();
         if (!picker.q.trim()) {
           runPickerSearch();
           return;
         }
-        picker.debounce = setTimeout(runPickerSearch, 380);
+        picker.debounce = setTimeout(runPickerSearch,110);
       });
       inp?.addEventListener('keydown', e => {
         if (e.key === 'Enter') {
@@ -4407,7 +4380,7 @@ function openTrackMenu(track, anchor, opts = {}) {
       else { pl.tracks.push(stripTrack(track)); toast(`Добавлено в «${pl.name}»`); }
       save('playlists');
       renderSideLib();
-      if (state.route === 'playlist' && state.playlistId === pl.id) renderView();
+      if (state.route === 'playlist' || state.route==='library') renderView();
     } else if (act === 'rm-pl') {
       const pl = state.store.playlists.find(p => p.id === opts.playlistId);
       if (!pl) return;
@@ -4523,9 +4496,9 @@ function renderEqPop(pop) {
     if(mix) spareGraph.set(profileFor(mix.next));
     saveSettings();
   }
-  const eq = state.store.settings.eq || { enabled: false, preset: 'flat', gains: Array(10).fill(0) };
+  const eq = state.store.settings.eq || { enabled: false, preset: 'flat', gains: Array(EQ_FREQS.length).fill(0) };
   state.store.settings.eq = eq;
-  if (!Array.isArray(eq.gains) || eq.gains.length !== 10) eq.gains = Array(10).fill(0);
+  eq.gains=winEq.normalize(eq,EQ_PRESETS).gains;
 
   pop.innerHTML = `<div class="pop-eq ${eq.enabled ? '' : 'off'}">
     <div class="pop-head">
@@ -4540,7 +4513,7 @@ function renderEqPop(pop) {
     </div>
     <div class="eq-bands" id="eq-bands">
       <svg class="eq-curve" id="eq-curve" viewBox="0 0 420 148" preserveAspectRatio="none">
-        <path id="eq-path" fill="none" stroke="rgba(255,255,255,.55)" stroke-width="1.8" stroke-linecap="round"/>
+        <path id="eq-path" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round"/>
       </svg>
       ${eq.gains.map((g, i) => `
         <div class="eq-band" data-band="${i}">
@@ -4566,7 +4539,7 @@ function renderEqPop(pop) {
   const updateCurve = () => {
     const pathEl = $('#eq-path', pop);
     if (!pathEl) return;
-    const pts = eq.gains.map((g, i) => [17 + i * ((420 - 34) / 9), 74 - (g / 12) * 66]);
+    const pts = eq.gains.map((g, i) => [(i+.5)*420/eq.gains.length, 74 - (g / 12) * 74]);
     let d = `M ${pts[0][0].toFixed(1)} ${pts[0][1].toFixed(1)}`;
     for (let i = 1; i < pts.length; i++) {
       const mx = (pts[i - 1][0] + pts[i][0]) / 2;
@@ -4885,11 +4858,11 @@ function wireEvents() {
   const listen=(name,handler)=>deck.addEventListener(name,event=>{
     if(deck===audio) handler(event);
   });
-  listen('play', () => {
+  listen('playing', () => {
     if (desktopGraph && state.backend === 'audio') ensureAudioGraph();
     publishRoomState();
     notifyPresence();
-    if (state.backend !== 'audio') return;
+    if (deck.paused || state.backend !== 'audio') return;
     document.body.classList.add('playing');
     updateHeroWaveLabel();
     if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
@@ -4904,7 +4877,11 @@ function wireEvents() {
     updateHeroWaveLabel();
     if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
   });
-  listen('waiting', () => { if (state.backend === 'audio') document.body.classList.add('loading'); });
+  listen('waiting', () => {
+    if(state.backend!=='audio') return;
+    document.body.classList.remove('playing');
+    document.body.classList.add('loading');
+  });
   listen('playing', () => { if (state.backend === 'audio') { document.body.classList.remove('loading'); highlightCurrentRows(); } });
   listen('canplay', () => { if (state.backend === 'audio') document.body.classList.remove('loading'); });
   listen('timeupdate', () => { if (state.backend === 'audio') { updateProgressUI(); syncLyricTime(); prepareMix(); } });
@@ -5305,13 +5282,15 @@ async function init() {
   if (!state.store.settings) state.store.settings = {};
   applyTheme(state.store.settings.theme);
   state.store.settings = Object.assign(
-    { volume: 0.8, eq: { enabled: false, preset: 'flat', gains: Array(10).fill(0) }, sources: { yt: true, sc: true }, lyricsOpen: true, autoWave: true, ytWebview: true, pulseMode: 0, audioQuality: 'max', roomServerUrl: '' },
+    { volume: 0.8, eq: { enabled: false, preset: 'flat', gains: Array(EQ_FREQS.length).fill(0) }, sources: { yt: true, sc: true }, lyricsOpen: true, autoWave: true, ytWebview: true, pulseMode: 0, audioQuality: 'max', roomServerUrl: '' },
     state.store.settings
   );
   if (!state.store.settings.sources) state.store.settings.sources = { yt: true, sc: true };
-  if (!state.store.settings.eq) state.store.settings.eq = { enabled: false, preset: 'flat', gains: Array(10).fill(0) };
+  if (!state.store.settings.eq) state.store.settings.eq = { enabled: false, preset: 'flat', gains: Array(EQ_FREQS.length).fill(0) };
 
   if (winEq) state.store.settings.eq = winEq.normalize(state.store.settings.eq, EQ_PRESETS);
+  for(const [key,profile] of Object.entries(state.store.settings.eqProfiles||{}))
+    state.store.settings.eqProfiles[key]=winEq.normalize(profile,EQ_PRESETS);
   const vol = typeof state.store.settings.volume === 'number' ? state.store.settings.volume : 0.8;
   audio.volume = vol;
   state.prevVol = vol || 0.8;

@@ -66,10 +66,29 @@ async function dj(){
     desktopGraph:graph, spareGraph:graph,tags:{bpm:125},mix:null,preparing:null,
     bliss:{cache:{lookup:async()=>({src:'fixture'})},djTags:async()=>({bpm:100,db:-6})}};
   for(const k of ['ensureAudioGraph','updatePlayerChrome','highlightCurrentRows','fetchLyricsFor','updateMediaSession','notifyPresence','pushHistory','captureSessionSoon','prefetchNext']) ctx[k]=noop;
-  require('node:vm').runInNewContext(source.slice(source.indexOf('function levelFor('),source.indexOf('function prefetchNext(')),ctx);
+  require('node:vm').runInNewContext(source.slice(source.indexOf('function levelFor('),source.indexOf('async function togglePlay(')),ctx);
   ctx.state.repeat='one';
   await ctx.prepareMix();assert(!ctx.mix);
   ctx.state.repeat='off';
+  ctx.state.store.settings.djFade=-1;
+  ctx.audio.currentTime=116;
+  await ctx.prepareMix();
+  assert(!ctx.mix);
+  ctx.audio.currentTime=116.3;
+  await ctx.prepareMix();
+  assert(ctx.mix);
+  ctx.stopMix();
+  calls.length=0;
+  ctx.state.store.settings.djFade=6;
+  ctx.audio.currentTime=115;
+  Object.assign(ctx.state.store.settings,{eqDevice:'phones',eqBySource:true,eqProfiles:{
+    'phones/sc':{preset:'bass'},'phones/all':{preset:'flat'},'speakers/sc':{preset:'rock'}
+  }});
+  assert.equal(ctx.profileFor({source:'sc'}).preset,'bass');
+  assert.equal(ctx.profileFor({source:'local'}).preset,'flat');
+  ctx.state.store.settings.eqDevice='speakers';
+  assert.equal(ctx.profileFor({source:'sc'}).preset,'rock');
+  delete ctx.state.store.settings.eqDevice;
   await ctx.prepareMix();
   assert.equal(ctx.spareAudio.playbackRate,1.08);
   assert.deepEqual(calls[1],[0,5]);

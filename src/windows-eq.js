@@ -2,11 +2,18 @@
 
 // Loaded in the Bliss renderer and in YouTube's isolated preload world.
 (() => {
-  const bands = [31,62,125,250,500,1000,2000,4000,8000,16000];
+  const bands = Object.freeze([31,44,62,88,125,180,250,350,500,710,1000,2000,4000,8000,16000]);
+  // Additional filters at zero preserve the response of legacy presets.
+  function expand(gains){
+    if(!Array.isArray(gains)) return [];
+    if(gains.length!==10) return gains;
+    return gains.flatMap((g,i)=>i<5?[g,0]:[g]);
+  }
   function normalize(profile, presets = []) {
     const preset = presets.find(p => p.id === profile?.preset);
+    const values=expand(profile?.gains);
     const gains = bands.map((_, i) => {
-      const value = profile?.gains?.[i];
+      const value = values?.[i];
       const n = typeof value === 'number' || (typeof value === 'string' && value.trim()) ? Number(value) : NaN;
       return Number.isFinite(n) ? Math.max(-12, Math.min(12,n)) : (preset?.gains[i] ?? 0);
     });
@@ -135,7 +142,7 @@
     }
     return {attach,set,resume,recover,level};
   }
-  const api = Object.freeze({normalize, build, create});
+  const api = Object.freeze({normalize, build, create, bands, expand});
   if (typeof module === 'object' && module.exports) module.exports = api;
   else globalThis.BlissWindowsEQ = api;
 })();
