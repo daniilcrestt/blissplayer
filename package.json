@@ -1,13 +1,13 @@
 {
-  "name": "bliss",
-  "productName": "Bliss",
-  "version": "1.5.4",
-  "description": "Bliss — музыкальный плеер: YouTube, SoundCloud и твои файлы в одном окне",
+  "name": "nuk",
+  "productName": "Nuk",
+  "version": "2.0.0",
+  "description": "Nuk — музыкальный плеер: YouTube, SoundCloud и твои файлы в одном окне",
   "main": "src/main.js",
   "scripts": {
     "prestart": "node scripts/build-preload.cjs",
     "predist": "node scripts/build-preload.cjs && node scripts/build-renderer.cjs",
-    "pretest": "node scripts/build-preload.cjs && node scripts/test-security.cjs && node scripts/release-notes.mjs",
+    "pretest": "node scripts/build-preload.cjs && node scripts/test-security.cjs && node scripts/test-youtube.cjs && node scripts/release-notes.mjs",
     "test:security-ui": "electron scripts/test-security-ui.cjs",
     "start": "electron .",
     "test": "node --check src/main.js && node --input-type=module --check < renderer/app.js && node scripts/test-payments.cjs && node scripts/test-roles.cjs && node scripts/test-access.cjs && node scripts/test-login.cjs && node scripts/test-services.cjs && node scripts/test-player.cjs && node scripts/test-131.cjs && node scripts/test-rooms.cjs",
@@ -15,7 +15,7 @@
     "release": "node -e \"throw Error('Use the protected Release workflow')\""
   },
   "keywords": [],
-  "author": "Bliss",
+  "author": "Nuk",
   "license": "ISC",
   "type": "commonjs",
   "devDependencies": {
@@ -27,6 +27,7 @@
     "@fontsource/manrope": "^5.3.2",
     "@fontsource/unbounded": "^5.3.1",
     "electron-updater": "^6.8.11",
+    "hls.js": "1.6.19",
     "mqtt": "^5.18.1",
     "music-metadata": "^13.6.2",
     "secure-remote-password": "^0.3.1",
@@ -53,7 +54,7 @@
       "onlyLoadAppFromAsar": true
     },
     "appId": "app.bliss.player",
-    "productName": "Bliss",
+    "productName": "Nuk",
     "files": [
       "src/**/*",
       "!src/internal/registry.js",

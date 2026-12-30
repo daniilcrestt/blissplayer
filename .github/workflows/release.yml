@@ -50,6 +50,7 @@ jobs:
           DISCORD_CLIENT_SECRET: ${{ secrets.DISCORD_CLIENT_SECRET }}
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
           SOUNDCLOUD_CLIENT_ID: ${{ secrets.SOUNDCLOUD_CLIENT_ID }}
           SOUNDCLOUD_CLIENT_SECRET: ${{ secrets.SOUNDCLOUD_CLIENT_SECRET }}
           BLISS_LOCAL_AI_KEY: ${{ secrets.BLISS_LOCAL_AI_KEY }}
@@ -76,17 +77,17 @@ jobs:
         shell: pwsh
         run: |
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          $setup = "dist/Bliss-Setup-$version.exe"
+          $setup = "dist/Nuk-Setup-$version.exe"
           $proc = Start-Process $setup -ArgumentList '--updated','--force-run' -PassThru
           if (!$proc.WaitForExit(180000)) { $proc.Kill(); throw 'Installer timed out (possible file-lock dialog)' }
           if ($proc.ExitCode -ne 0) { throw "Installer exit $($proc.ExitCode)" }
-          $exe = "$env:LOCALAPPDATA\Programs\BlissDesktop\app\Bliss.exe"
-          if (!(Test-Path $exe)) { throw 'Bliss.exe missing after install' }
+          $exe = "$env:LOCALAPPDATA\Programs\NukDesktop\app\Nuk.exe"
+          if (!(Test-Path $exe)) { throw 'Nuk.exe missing after install' }
           Start-Sleep -Seconds 10
-          $app = Get-Process Bliss -ErrorAction SilentlyContinue
-          if (!$app) { throw 'Bliss did not stay running after install' }
+          $app = Get-Process Nuk -ErrorAction SilentlyContinue
+          if (!$app) { throw 'Nuk did not stay running after install' }
           $app | Stop-Process -Force
-          if (!(Test-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\BlissDesktop')) { throw 'Uninstall registry entry missing after install' }
+          if (!(Test-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\NukDesktop')) { throw 'Uninstall registry entry missing after install' }
       - name: Publish and verify Windows release
         shell: pwsh
         env:
@@ -95,7 +96,7 @@ jobs:
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
           $tag = "v$version"
           if ($env:GITHUB_REF_NAME -ne 'dev/crestt119') { throw 'Wrong branch' }
-          $files = @("dist/Bliss-Setup-$version.exe", "dist/latest.yml")
+          $files = @("dist/Nuk-Setup-$version.exe", "dist/latest.yml")
           foreach ($file in $files) {
             if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing $file" }
           }

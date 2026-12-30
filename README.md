@@ -1,8 +1,8 @@
-# Blissplayer
+# Nuk
 
-**Latest development update:** [Bliss 1.5.4 — Behind the Silence](CHANGELOG.md)
+**Latest development update:** [Nuk 2.0.0 — Rebrand](CHANGELOG.md)
 
-**Blissplayer** is a minimalist desktop music player built with Electron featuring SoundCloud and YouTube integration, a live audio visualizer, synchronized lyrics, and an adaptive dark interface.
+**Nuk** is a minimalist desktop music player built with Electron featuring SoundCloud and YouTube integration, a live audio visualizer, synchronized lyrics, and an adaptive dark interface.
 
 ---
 

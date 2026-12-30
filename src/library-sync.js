@@ -17,7 +17,7 @@ function tracks(items) {
 }
 function snapshot(s) {
   const settings={};
-  for(const k of ['theme','accent','autoWave','playbackRate','djFade','djLevel','djTempo','coverAccent','wallOpacity'])
+  for(const k of ['theme','accent','autoWave','playbackRate','coverAccent','wallOpacity'])
     if(['string','number','boolean'].includes(typeof s.settings[k])) settings[k]=s.settings[k];
   return {likes:tracks(s.likes),history:tracks(s.history),playlists:s.playlists.map(p=>{
     if(!/^[\w-]{1,100}$/.test(p.id)) throw Error('Некорректный ID плейлиста');

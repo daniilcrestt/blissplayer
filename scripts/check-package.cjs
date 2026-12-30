@@ -11,7 +11,7 @@ for(const entry of entries){
   if(/gsk_[\w-]{15,}|AIza[\w-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(text))
     throw Error('Possible embedded credential in '+name);
 }
-for(const item of ['renderer/index.html','renderer/locked.html','renderer/app.js','src/yt-bundle.js','src/boundary.js'])
+for(const item of ['renderer/index.html','renderer/locked.html','renderer/app.js','renderer/library.mjs','renderer/visualizer.js','renderer/extras.mjs','src/yt-bundle.js','src/boundary.js'])
   assert(asar.extractFile(file,item).length);
 const trust=JSON.parse(asar.extractFile(file,'src/trust.json'));
 if (process.env.BLISS_RELEASE==='true') {

@@ -15,9 +15,29 @@ const youtube=['www.youtube.com','youtube.com','music.youtube.com','consent.yout
 const soundcloud=['www.soundcloud.com','soundcloud.com','m.soundcloud.com','api.soundcloud.com','api-v2.soundcloud.com'];
 const genius=['genius.com','www.genius.com'];
 const guest=url=>url==='about:blank'||https(url,youtube);
+function linkInfo(value){
+  if(!text(value,2048)) return null;
+  let u; try{u=new URL(value);}catch{return null;}
+  if(u.protocol!=='https:'||u.port||u.username||u.password) return null;
+  const host=u.hostname;
+  if(host==='youtu.be'||host.endsWith('.youtube.com')){
+    let id=host==='youtu.be'?u.pathname.split('/').filter(Boolean)[0]:u.searchParams.get('v');
+    if(!id){const m=u.pathname.match(/^\/(?:shorts|live|embed)\/([\w-]{11})/);id=m?.[1];}
+    return id&&/^[\w-]{11}$/.test(id)?{source:'yt',id:'yt:'+id,url:`https://www.youtube.com/watch?v=${id}`}:null;
+  }
+  if(['soundcloud.com','www.soundcloud.com','m.soundcloud.com'].includes(host)){
+    const parts=u.pathname.split('/').filter(Boolean);
+    if(parts.length!==2||!/^[\w-]+$/.test(parts[0])||!/^[\w-]+$/.test(parts[1])) return null;
+    if(['you','discover','upload','settings','stream','inbox','sets','tags','charts','search'].includes(parts[0].toLowerCase())) return null;
+    return {source:'sc',url:`https://soundcloud.com/${parts[0]}/${parts[1]}`};
+  }
+  return null;
+}
+const linkUrl=value=>!!linkInfo(value);
 const external=url=>https(url,[...youtube,...soundcloud,...genius,'youtu.be']) ||
   (https(url,['t.me']) && /^\/cryptobot$/i.test(new URL(url).pathname) && !!new URL(url).searchParams.get('start'));
-const resource=rel=>/^(?:renderer\/[\w.-]+\.(?:html|m?js|css|svg|png)|assets\/[\w.-]+\.(?:png|svg)|src\/windows-eq\.js|node_modules\/three\/build\/three\.(?:module|core)\.js|node_modules\/@fontsource\/(?:manrope|unbounded)\/(?:files\/)?[\w.-]+\.(?:woff2?|css))$/.test(rel);
+const resource=rel=>rel==='node_modules/hls.js/dist/hls.light.mjs' ||
+  /^(?:renderer\/[\w.-]+\.(?:html|m?js|css|svg|png)|assets\/[\w.-]+\.(?:png|svg)|src\/windows-eq\.js|node_modules\/three\/build\/three\.(?:module|core)\.js|node_modules\/@fontsource\/(?:manrope|unbounded)\/(?:files\/)?[\w.-]+\.(?:woff2?|css))$/.test(rel);
 function plain(value) {
   let size=0;
   function walk(v,depth) {
@@ -88,7 +108,7 @@ function valid(channel,args,media) {
   if (empty.has(channel)) return args.length===0;
   if (!plain(args)) return false;
   const [a,b]=args;
-  if (['resolve','related','cache:lookup','cache:download','lyrics','dj:tags'].includes(channel)) {
+  if (['resolve','related','cache:lookup','cache:download','lyrics'].includes(channel)) {
     if (!record(a) || !text(a.id,128)) return false;
     if (a.path || a.source==='local') return media.local(a) && !!media.resolve(a.path);
     return (a.source==='yt' && /^yt:[\w-]{11}$/.test(a.id)) ||
@@ -109,7 +129,7 @@ function valid(channel,args,media) {
     case 'lyrics:pick':return https(a?.url,genius)&&record(b);
     case 'lyrics:search':return text(a);
     case 'search':return text(a)&&['yt','sc','all'].includes(b);
-    case 'auth:remove-profile':case 'auth:switch-profile':return text(a,320)&&/^(discord|google|soundcloud):/.test(a)&&(b==null||text(b,32));
+    case 'auth:remove-profile':case 'auth:switch-profile':return text(a,320)&&(b==null||text(b,32));
     case 'auth:unlock':case 'auth:set-profile-pin':return args.every(x=>x==null||text(x,32));
     case 'setup:finish':return typeof a==='boolean';
     case 'store:set':return libraryValue(a,b) && (a!=='localFiles'||b.every(media.local));
@@ -118,6 +138,7 @@ function valid(channel,args,media) {
     case 'room:join':return text(a,12);
     case 'lyrics:translate':return Array.isArray(a)&&a.length<=2000;
     case 'lyrics:repair':case 'access:manage':return record(a);
+    case 'link:lookup':return !!linkInfo(a);
     case 'open:external':return external(a);
     case 'open:folder':return text(a);
     case 'win':return ['min','max','close'].includes(a);
@@ -143,4 +164,4 @@ function bridge(ipc,getWin,media,locked=()=>false) {
     on:(key,fn)=>ipc.on(key,(e,...args)=>{if (allow(e,key,args)) fn(e,...args);})
   };
 }
-module.exports={bridge,trusted,plain,libraryValue,mediaPolicy,guest,external,resource,valid};
+module.exports={bridge,trusted,plain,libraryValue,mediaPolicy,guest,external,resource,valid,linkInfo,linkUrl};

@@ -19,15 +19,17 @@ const noop=()=>{};
 const state={store:{settings:{autoWave:true,sources:{}},localFiles:[],history:[]},sleep:{},loadToken:1};
 const body={};
 const ctx=vm.createContext({
-  state,toast:noop,renderPanel:noop,syncControlStates:noop,publishRoomState:noop,
-  document:{body:{classList:{toggle:noop}}}, shuffleArr:a=>a.reverse(),
-  loadAndPlay(t){state.current=t;}, clearTimeout, bliss:{}, $:()=>body,
+  state,toast:noop,renderPanel:noop,syncControlStates:noop,publishRoomState:noop,captureSessionSoon:noop,updateHeroWaveLabel:noop,
+  document:{body:{classList:{toggle:noop,add:noop,remove:noop}}}, shuffleArr:a=>a.reverse(),
+  loadAndPlay(t){state.loadToken++;state.current=t;}, clearTimeout, bliss:{}, $:()=>body,
+  prefetchNext:noop,trendingHtml:()=>'',
   searchBodyHtml:()=>state.searchResults.map(t=>t.id).join(','),
   audio:{play(){throw Error('unexpected audio playback')},load:noop}
 });
-vm.runInContext('let searchGeneration=0,searchDebounce;\n'+[
-  'stripTrack','playQueue','playNext','extendWave','toggleShuffle','addToQueue',
-  'removeQueueItem','searchSources','runSearch','cancelSearch','loadAudioSource'
+vm.runInContext('let searchGeneration=0,searchDebounce,pendingTrending;\n'+[
+  'loadTrending','fetchTrending',
+  'stripTrack','playQueue','playNext','startWave','extendWave','toggleShuffle','addToQueue',
+  'removeQueueItem','moveUpNext','clearUpcoming','searchSources','runSearch','cancelSearch','loadAudioSource'
 ].map(controller).join('\n'),ctx);
 
 async function testYoutube(main) {
@@ -101,6 +103,8 @@ async function testCover(){
 }
 
 async function run() {
+  const {matchingTracks,personalShelves}=await import('../renderer/library.mjs');
+  ctx.matchingTracks=matchingTracks;
   const dir=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'bliss-audio-'));
   try {
     fs.mkdirSync(path.join(dir,'Cache_Data'));
@@ -109,6 +113,19 @@ async function run() {
     assert.deepEqual(audioFiles(dir).sort(),['sc_19.mp3','yt_a-b_c.webm']);
   } finally {fs.rmSync(dir,{recursive:true,force:true});}
   const list=['a','b','c'].map(id=>({id,source:'sc',title:id}));
+  const tracks=list.map((t,i)=>({...t,artist:i?'Artist':'Solo'}));
+  const shelves=personalShelves({likes:[tracks[0]],history:tracks,localFiles:[]},new Set(['b']),1);
+  assert.equal(shelves.favourites[0].name,'Solo');
+  assert.deepEqual(shelves.picks[0].tracks.map(t=>t.id),['b','c','a']);
+  assert.equal(shelves.picks.at(-1).tracks[0].id,'b');
+  await ctx.playQueue(list);
+  ctx.moveUpNext(2);
+  assert.equal(state.queue[1].id,'c');
+  assert.deepEqual(state.queue,state.origQueue);
+  ctx.clearUpcoming();
+  assert.equal(state.queue.length,1);
+  assert.equal(state.origQueue.length,1);
+  assert.equal(state.current.id,'a');
   await ctx.playQueue(list,0);
   ctx.addToQueue([{id:'x'},{id:'y'}],true);
   for(const queue of [state.queue,state.origQueue]) assert.equal(queue.map(t=>t.id).join(','),'a,x,y,b,c');
@@ -147,6 +164,31 @@ async function run() {
   state.searchSource='local';
   await ctx.runSearch();
   assert.equal(body.innerHTML,'b');
+  state.store.localFiles=[{id:'local:1',artist:'Тёплый свет',title:'Ночь'}];
+  state.searchQuery='НОЧЬ   теплый';
+  await ctx.runSearch();
+  assert.equal(body.innerHTML,'local:1');
+  ctx.bliss.related=()=>new Promise(resolve=>{release=resolve;});
+  const wave=ctx.startWave({...list[0],source:'sc'});
+  assert.equal(state.current.id,'a');
+  assert.equal(state.queue.length,1);
+  await ctx.playQueue(list,1);
+  release([list[2]]);
+  await wave;
+  assert.equal(state.current.id,'b');
+  assert.equal(state.queue.length,3);
+  assert(!state.wave && !state.waveLoading);
+  ctx.bliss.related=async()=>[list[1],list[0],list[1],list[2]];
+  Object.assign(state,{route:'home',trending:[]});
+  state.store.likes=[];
+  let requests=0;
+  ctx.bliss.trending=()=>new Promise(resolve=>{requests++;release=resolve;});
+  const home=ctx.loadTrending();
+  const initialWave=ctx.startWave();
+  assert.equal(requests,1);
+  release([list[0]]);
+  await Promise.all([home,initialWave]);
+  for(const queue of [state.queue,state.origQueue]) assert.equal(queue.map(t=>t.id).join(','),'a,b,c');
   const starts=[], deferred=new Map();
   const playback={
     state:{loadToken:0,store:{settings:{}},currentTracksMap:new Map()},
@@ -155,9 +197,9 @@ async function run() {
     ytEngine:{stop:noop},isCached:()=>false,desktopGraph:null,
     bliss:{resolve:t=>new Promise(resolve=>deferred.set(t.id,resolve))}
   };
-  for(const name of ['stopMix','updatePlayerChrome','highlightCurrentRows','fetchLyricsFor',
+  for(const name of ['updatePlayerChrome','highlightCurrentRows','fetchLyricsFor',
     'updateMediaSession','notifyPresence','captureSessionSoon','ensureAudioGraph','pushHistory',
-    'updateDownloadStatusUI']) playback[name]=noop;
+    'updateDownloadStatusUI','prefetchNext']) playback[name]=noop;
   vm.runInNewContext(controller('loadAudioSource')+'\n'+controller('loadAndPlay'),playback);
   const first=playback.loadAndPlay(list[0]),second=playback.loadAndPlay(list[1]);
   deferred.get('b')({src:'B'});
@@ -165,16 +207,106 @@ async function run() {
   deferred.get('a')({src:'A'});
   await first;
   assert.deepEqual(starts,['B']);
+  const players=[];
+  class FakeHls extends EventEmitter {
+    static Events={ERROR:'error',DESTROYING:'destroy',MEDIA_ATTACHED:'attach'};
+    static isSupported(){return true;}
+    constructor(options){super();this.options=options;players.push(this);}
+    attachMedia(){this.emit('attach');}
+    loadSource(url){this.url=url;}
+    destroy(){this.destroyed=true;this.emit('destroy');}
+  }
+  Object.assign(playback,{URL,Hls:FakeHls});
+  vm.runInNewContext(controller('playSoundCloudHls').replace(/const \{default:Hls\}=await import[^;]+;/,''),playback);
+  const paused=playback.loadAndPlay(list[0],{playing:false,pos:23});
+  deferred.get('a')({src:'https://media.sndcdn.com/test.m3u8',hls:true});
+  await paused;
+  assert.equal(players[0].options.startPosition,23);
+  assert.equal(players[0].url,'https://media.sndcdn.com/test.m3u8');
+  assert.throws(()=>players[0].options.xhrSetup({},'https://other.example/segment'));
+  assert.doesNotThrow(()=>players[0].options.xhrSetup({},'https://playback.media-streaming.soundcloud.cloud/segment'));
+  assert.throws(()=>players[0].options.xhrSetup({},'https://playback.media-streaming.soundcloud.cloud.example.org/segment'));
+  assert.deepEqual(starts,['B']);
+  const resumed=playback.loadAndPlay(list[1]);
+  assert(players[0].destroyed);
+  deferred.get('b')({src:'C'});
+  await resumed;
+  assert.deepEqual(starts,['B','C']);
+  // Seamless prefetch + auto-source helpers
+  const warmed=[], resolvedKeys=[], helperPlays=[];
+  const helpers={
+    isCached:()=>false,
+    state:{queue:[{id:'sc:1',source:'sc'},{id:'yt:abcdefghijk',source:'yt'}],index:0,backend:'audio',loadToken:5,autoSourceTried:new Set()},
+    ytEngine:{warm:vid=>warmed.push(vid)},
+    toast:noop,
+    loadAndPlay:async(t,start)=>{helperPlays.push([t.id,start]);},
+    bliss:{
+      resolve:async t=>{resolvedKeys.push(t.id);return {src:'x'};},
+      search:async()=>[
+        {id:'yt:zzzzzzzzzzz',source:'yt',title:'Totally Different',artist:'Someone Else',duration:999},
+        {id:'yt:abcdefghijk',source:'yt',title:'Song (Official Audio)',artist:'The Artist',duration:182}
+      ]
+    }
+  };
+  vm.runInNewContext(['prefetchNext','normKey','alternateSource','autoFallback'].map(controller).join('\n'),helpers);
+  helpers.prefetchNext();
+  assert.deepEqual(warmed,['abcdefghijk']);
+  assert.deepEqual(resolvedKeys,['yt:abcdefghijk']);
+  helpers.isCached=()=>true;
+  helpers.prefetchNext();
+  assert.equal(resolvedKeys.length,1);
+  const altTrack={id:'sc:42',source:'sc',title:'Song',artist:'The Artist',duration:180};
+  assert.equal((await helpers.alternateSource(altTrack)).id,'yt:abcdefghijk');
+  assert.equal(await helpers.autoFallback(altTrack,5,{pos:10,playing:true}),true);
+  assert.deepEqual(helperPlays,[['yt:abcdefghijk',{pos:10,playing:true}]]);
+  assert.equal(await helpers.autoFallback(altTrack,5,null),false);
   const main=fs.readFileSync(path.join(__dirname,'../src/main.js'),'utf8');
   await testYoutube(main);
   await testCover();
   const stream={URL,crypto,access:{guard:noop},store:{downloads:[],settings:{}},
     isPremiumActive:()=>false,runYtdlp:async args=>{
-      assert(args.includes('--get-url')&&!args.includes('-o'));
-      return 'https://media.sndcdn.com/fixture';
+      assert(args.includes('--print')&&!args.includes('-o'));
+      const fmt=args[args.indexOf('-f')+1];
+      assert(fmt.indexOf('[protocol=https]')>=0 && fmt.indexOf('[protocol^=m3u8]')>fmt.indexOf('[protocol=https]'));
+      return 'https https://media.sndcdn.com/fixture';
     }};
   vm.runInNewContext(main.slice(main.indexOf('const streams=new Map()'),main.indexOf('/* ---',main.indexOf('async function resolveTrack'))),stream);
   assert.match((await stream.resolveTrack(list[0])).src,/^bliss:\/\/app\/stream\//);
+  const sctrack=n=>({id:'sc:'+(1000+n),source:'sc',title:'t'+n,artist:'a',url:'https://soundcloud.com/x/y'+n});
+  stream.runYtdlp=async()=> 'm3u8_native https://cf-hls-media.sndcdn.com/test.m3u8';
+  assert.equal((await stream.resolveTrack(sctrack(1))).hls,true);
+  stream.runYtdlp=async()=> 'm3u8_native https://playback.media-streaming.soundcloud.cloud/test.m3u8';
+  const streaming=await stream.resolveTrack(sctrack(2));
+  assert.equal(streaming.hls,true);
+  assert.match(streaming.src,/^https:\/\/playback\.media-streaming\.soundcloud\.cloud\//);
+  stream.runYtdlp=async()=> 'm3u8_native https://sndcdn.com.example.org/test.m3u8';
+  await assert.rejects(stream.resolveTrack(sctrack(3)),/источник/);
+  stream.runYtdlp=async()=> 'm3u8_native https://playback.media-streaming.soundcloud.cloud.example.org/test.m3u8';
+  await assert.rejects(stream.resolveTrack(sctrack(4)),/источник/);
+  // Cached resolve: yt-dlp must not run again for the same track.
+  stream.runYtdlp=async()=>{throw Error('yt-dlp called');};
+  assert.match((await stream.resolveTrack(list[0])).src,/^bliss:\/\/app\/stream\//);
+  assert.equal((await stream.resolveTrack(sctrack(2))).hls,true);
+  // Fast SoundCloud API path: no yt-dlp at all.
+  Object.assign(stream,{
+    AbortSignal,SC_UA:'fixture-ua',
+    scApiClientId:async()=>'fixture-cid',
+    scApiGet:async()=>({media:{transcodings:[
+      {preset:'abr_sq',format:{protocol:'hls'},url:'https://api-v2.soundcloud.com/media/skip'},
+      {preset:'aac_96k',format:{protocol:'hls'},url:'https://api-v2.soundcloud.com/media/soundcloud:tracks:1005/x/stream/hls'},
+      {preset:'mp3_1_0',format:{protocol:'progressive'},url:'https://api-v2.soundcloud.com/media/soundcloud:tracks:1005/x/preview/progressive'}
+    ]}}),
+    fetch:async u=>{
+      assert.equal(new URL(u).searchParams.get('client_id'),'fixture-cid');
+      const target=u.pathname.endsWith('/hls')
+        ? 'https://playback.media-streaming.soundcloud.cloud/pl.m3u8'
+        : 'https://cf-preview-media.sndcdn.com/preview.mp3';
+      return {ok:true,headers:{get:()=>null},json:async()=>({url:target})};
+    }
+  });
+  const fast=await stream.resolveTrack(sctrack(5));
+  assert.equal(fast.hls,true,'Free tier should pick aac_96k HLS over preview MP3');
+  assert.match(fast.src,/^https:\/\/playback\.media-streaming\.soundcloud\.cloud\//);
   console.log('Queue, repeat, paused playback, cache, YouTube search and streams, cover fallback OK');
 }
 run().catch(err=>{console.error(err);process.exitCode=1});

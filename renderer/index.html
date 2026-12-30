@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; object-src 'none'; form-action 'none'; script-src 'self'; connect-src 'self'; img-src 'self' data: blob: https://*.ytimg.com https://*.sndcdn.com https://*.ggpht.com https://*.googleusercontent.com https://cdn.discordapp.com https://*.genius.com https://*.youtube.com; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; frame-src https://www.youtube.com https://consent.youtube.com about:;">
-  <title>Bliss</title>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; object-src 'none'; form-action 'none'; script-src 'self'; connect-src 'self' https://*.sndcdn.com https://playback.media-streaming.soundcloud.cloud; img-src 'self' data: blob: https://*.ytimg.com https://*.sndcdn.com https://*.ggpht.com https://*.googleusercontent.com https://cdn.discordapp.com https://*.genius.com https://*.youtube.com; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; frame-src https://www.youtube.com https://consent.youtube.com about:;">
+  <title>Nuk</title>
   <link rel="stylesheet" href="../node_modules/@fontsource/manrope/cyrillic-400.css">
   <link rel="stylesheet" href="../node_modules/@fontsource/manrope/cyrillic-500.css">
   <link rel="stylesheet" href="../node_modules/@fontsource/manrope/cyrillic-600.css">
@@ -39,11 +39,11 @@
   <!-- login -->
   <section id="login" class="screen" hidden>
     <div class="setup-left">
-      <div class="logo"><span>bliss</span><i class="logo-ring"></i></div>
+      <div class="logo"><span>nuk</span><i class="logo-ring"></i></div>
       <div class="setup-step">
         <div class="eyebrow">вход</div>
         <h1 class="setup-title">Твой <em>звук</em></h1>
-        <p class="setup-desc">Войди через Discord — Bliss запомнит сессию, подтянет профиль и сохранит твою коллекцию. Без регистрации и паролей.</p>
+        <p class="setup-desc">Войди через Discord — Nuk запомнит сессию, подтянет профиль и сохранит твою коллекцию. Без регистрации и паролей.</p>
         <div class="setup-actions">
           <button class="btn btn-white discord-btn" id="login-discord"><svg class="i"><use href="#i-discord"/></svg><span>Войти через Discord</span></button>
         </div>
@@ -51,7 +51,7 @@
         <div id="login-profiles"></div>
         <div class="login-err" id="login-err" hidden></div>
       </div>
-      <div class="setup-foot">© Bliss · локальный плеер · данные остаются на твоём устройстве</div>
+      <div class="setup-foot">© Nuk · локальный плеер · данные остаются на твоём устройстве</div>
     </div>
     <div class="setup-right"><canvas id="login-canvas"></canvas></div>
   </section>
@@ -59,10 +59,10 @@
   <!-- first-run installer -->
   <section id="setup" class="screen" hidden>
     <div class="setup-left">
-      <div class="logo"><span>bliss</span><i class="logo-ring"></i></div>
+      <div class="logo"><span>nuk</span><i class="logo-ring"></i></div>
       <div class="setup-step" data-step="intro">
         <div class="eyebrow">установка</div>
-        <h1 class="setup-title">Bliss<sup id="setup-version"></sup></h1>
+        <h1 class="setup-title">Nuk<sup id="setup-version"></sup></h1>
         <p class="setup-desc">YouTube, SoundCloud и твои файлы — в одном окне. Синхронные тексты, 15-полосный эквалайзер и визуализации в такт музыке.</p>
         <div class="setup-opts" hidden>
           <label class="check"><input type="checkbox" id="opt-yt" checked><span></span>YouTube</label>
@@ -79,7 +79,7 @@
         <div class="setup-bar"><i id="setup-fill"></i></div>
         <div class="setup-note" id="setup-note">Загружаю движок потоков…</div>
       </div>
-      <div class="setup-foot">© Bliss · локальный плеер · данные остаются на твоём устройстве</div>
+      <div class="setup-foot">© Nuk · локальный плеер · данные остаются на твоём устройстве</div>
     </div>
     <div class="setup-right"><canvas id="setup-canvas"></canvas></div>
   </section>
@@ -103,18 +103,16 @@
   <!-- main app -->
   <div id="app" hidden>
     <aside id="sidebar">
-      <div class="logo" data-go="home"><span>bliss</span><i class="logo-ring"></i></div>
-      <button class="side-search" data-go="search"><svg class="i"><use href="#i-search"/></svg><span>Поиск</span><kbd>Ctrl F</kbd></button>
+        <div class="logo" data-go="home"><span>nuk</span><i class="logo-ring"></i></div>
       <nav class="side-nav">
-        <a data-go="home"><svg class="i"><use href="#i-home"/></svg>Главная</a>
-        <a data-go="now"><svg class="i"><use href="#i-disc"/></svg>Сейчас играет</a>
-        <a data-go="library"><svg class="i"><use href="#i-stack"/></svg>Медиатека</a>
-        <a data-action="import"><svg class="i"><use href="#i-import"/></svg>Импорт</a>
+        <button data-go="home" title="Главная"><svg class="i"><use href="#i-home"/></svg>Главная</button>
+        <button data-go="search" title="Поиск (Ctrl+F)"><svg class="i"><use href="#i-search"/></svg>Поиск<kbd>Ctrl F</kbd></button>
+        <button data-go="library" title="Медиатека"><svg class="i"><use href="#i-stack"/></svg>Медиатека</button>
       </nav>
       <div class="side-head"><span>коллекция</span><button class="icon-btn sm" data-action="new-playlist" title="Новый плейлист"><svg class="i"><use href="#i-plus"/></svg></button></div>
       <div class="side-lib" id="side-lib"></div>
       <div class="side-bottom">
-        <a data-go="settings"><svg class="i"><use href="#i-gear"/></svg>Настройки</a>
+        <button data-go="settings" title="Настройки"><svg class="i"><use href="#i-gear"/></svg>Настройки</button>
         <button class="profile-chip" id="profile-chip" data-pop="profile">
           <span class="pf-ava guest" id="pf-ava"><svg class="i"><use href="#i-user"/></svg></span>
           <span class="pf-meta"><b id="pf-name">Гость</b><small id="pf-sub">Войти через Discord</small></span>
@@ -138,7 +136,7 @@
 
     <footer id="player">
       <div class="pl-left">
-        <div class="pl-cover" id="pl-cover" data-go="now"></div>
+        <button class="pl-cover" id="pl-cover" data-go="now" title="Сейчас играет"></button>
         <div class="pl-meta"><div class="pl-title" id="pl-title">Ничего не играет</div><div class="pl-artist-row"><span class="pl-artist" id="pl-artist">Выбери трек или запусти поток</span><span class="dl-pill" id="pl-dl-pill" hidden></span></div></div>
         <button class="icon-btn" id="pl-like" title="В любимое"><svg class="i"><use href="#i-heart"/></svg></button>
       </div>
@@ -149,16 +147,13 @@
           <button class="play-btn" data-ctl="play" title="Играть"><svg class="i ic-play"><use href="#i-play"/></svg><svg class="i ic-pause"><use href="#i-pause"/></svg><span class="spinner"></span></button>
           <button class="icon-btn" data-ctl="next" title="Далее"><svg class="i"><use href="#i-next"/></svg></button>
           <button class="icon-btn" data-ctl="repeat" title="Повтор"><svg class="i"><use href="#i-repeat"/></svg><b class="rep1">1</b></button>
-          <button class="icon-btn ctl-speed" data-ctl="speed" title="Скорость воспроизведения">1x</button>
         </div>
         <div class="pl-progress"><span class="t" id="t-cur">0:00</span><div class="slider has-tip" id="seek"><i class="fill"></i><i class="knob"></i><span class="seek-tip">0:00</span></div><span class="t" id="t-dur">0:00</span></div>
       </div>
       <div class="pl-right">
-        <button class="icon-btn" data-pop="sleep" title="Таймер сна"><svg class="i"><use href="#i-moon"/></svg></button>
         <button class="icon-btn" data-panel="lyrics" title="Текст"><svg class="i"><use href="#i-quote"/></svg></button>
         <button class="icon-btn" data-panel="queue" title="Очередь"><svg class="i"><use href="#i-list"/></svg></button>
-        <button class="icon-btn" data-pop="eq" title="Эквалайзер"><svg class="i"><use href="#i-eq"/></svg></button>
-        <button class="icon-btn" data-action="pulse" title="Пульс"><svg class="i"><use href="#i-pulse"/></svg></button>
+        <button class="icon-btn" data-pop="player" title="Ещё" aria-controls="popover" aria-expanded="false"><svg class="i"><use href="#i-more"/></svg></button>
         <div class="vol"><button class="icon-btn" id="vol-btn"><svg class="i"><use href="#i-vol"/></svg></button><div class="slider" id="vol"><i class="fill"></i><i class="knob"></i></div></div>
       </div>
     </footer>
@@ -175,6 +170,7 @@
       <button data-go="home"><svg class="i"><use href="#i-home"/></svg></button>
       <button data-go="search"><svg class="i"><use href="#i-search"/></svg></button>
       <button data-go="library"><svg class="i"><use href="#i-stack"/></svg></button>
+      <button data-go="settings" title="Настройки"><svg class="i"><use href="#i-gear"/></svg></button>
     </nav>
   </div>
 
@@ -245,7 +241,7 @@
   <div id="update-banner" hidden>
     <svg class="i upd-icon"><use href="#i-download"/></svg>
     <div class="upd-main">
-      <b id="upd-title">Доступно обновление Bliss</b>
+      <b id="upd-title">Доступно обновление Nuk</b>
       <small id="upd-sub">Новая версия уже готова</small>
       <div class="upd-bar-wrap" id="upd-bar-wrap" hidden><i id="upd-bar"></i></div>
     </div>
@@ -254,6 +250,12 @@
       <button class="btn btn-white sm" id="upd-install" hidden>Перезапустить</button>
       <button class="btn btn-white sm" id="upd-download">Обновить</button>
     </div>
+  </div>
+  <div id="link-offer" hidden>
+    <span id="link-offer-text"></span>
+    <button class="btn btn-white sm" id="link-offer-play">Играть</button>
+    <button class="btn btn-ghost sm" id="link-offer-queue">В очередь</button>
+    <button class="btn btn-ghost sm" id="link-offer-close" aria-label="Скрыть">✕</button>
   </div>
   <audio id="audio" preload="auto"></audio>
   <webview id="yt-webview" class="yt-bg-webview" partition="persist:bliss-yt" src="about:blank"></webview>

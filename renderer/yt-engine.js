@@ -1,6 +1,5 @@
 import '../src/windows-eq.js';
-// Фоновый движок YouTube WebView: мгновенное воспроизведение и управление
-// плеером YouTube на фоне, пока yt-dlp параллельно кэширует трек для оффлайна.
+// Фоновый движок YouTube WebView.
 
 export function createYtEngine(webview, handlers = {}) {
   let domReady = false;
@@ -16,6 +15,9 @@ export function createYtEngine(webview, handlers = {}) {
   let desiredPlaying = false;
   let startOffset = 0;
   let seekGuardUntil = 0;
+  let lastProgressAt = 0;
+  let adPlaying = false;
+  let warming = false;
 
   let volume = 0.8;
   let muted = false;
@@ -58,7 +60,8 @@ export function createYtEngine(webview, handlers = {}) {
   if (webview) {
     webview.addEventListener('dom-ready', () => {
       domReady = true;
-      try { webview.setAudioMuted(false); } catch {}
+      warming = false;
+      try { webview.setAudioMuted(!active); } catch {}
       hydrateGuest();
     });
 
@@ -80,10 +83,15 @@ export function createYtEngine(webview, handlers = {}) {
         if (msg.vid !== currentVid || msg.seq !== seq) return;
         const now = performance.now();
         if (msg.dur > 0) duration = msg.dur;
-        if (now >= seekGuardUntil) {
-          baseTime = msg.cur || 0;
+        adPlaying=!!msg.ad;
+        // Only actual media progress counts. A stuck player can report "playing" forever.
+        if (!adPlaying && now >= seekGuardUntil && Number.isFinite(msg.cur) && msg.cur>=0 &&
+            !(msg.buffering && !msg.dur && !msg.cur)) {
+          if (msg.cur>baseTime) lastProgressAt=now;
+          baseTime = msg.cur;
           lastStateAt = now;
         }
+        if (adPlaying) lastProgressAt=now;
         const prevPaused = paused;
         const prevBuffering = buffering;
         paused = !!msg.paused;
@@ -159,6 +167,11 @@ export function createYtEngine(webview, handlers = {}) {
   }
 
   setInterval(() => {
+    if(active && desiredPlaying && performance.now()-lastProgressAt>=10000){
+      lastProgressAt=performance.now();
+      handlers.onError?.('YouTube не начал воспроизведение');
+      return;
+    }
     if (active && !paused && !buffering) handlers.onTimeUpdate?.();
   }, 180);
 
@@ -171,13 +184,25 @@ export function createYtEngine(webview, handlers = {}) {
     get paused() { return !active || paused; },
     get buffering() { return active && buffering; },
 
+    warm(vid) {
+      if (!webview || !vid || domReady || warming) return;
+      warming = true;
+      active = false;
+      try { webview.setAudioMuted(true); } catch {}
+      webview.src = `https://www.youtube.com/watch?v=${encodeURIComponent(vid)}&themeRefresh=1`;
+    },
+
     load(vid, { startAt = 0, autoplay = true } = {}) {
       if (!webview || !vid) return;
       active = true;
+      try { webview.setAudioMuted(false); } catch {}
       currentVid = vid;
       seq++;
       baseTime = startAt || 0;
       lastStateAt = performance.now();
+      lastProgressAt=lastStateAt;
+      adPlaying=false;
+      seekGuardUntil=0;
       duration = 0;
       paused = !autoplay;
       buffering = true;
@@ -199,9 +224,16 @@ export function createYtEngine(webview, handlers = {}) {
       } else {
         const wasReady = domReady;
         domReady = false;
-        const url = `https://www.youtube.com/watch?v=${encodeURIComponent(vid)}`;
+        const url = `https://www.youtube.com/watch?v=${encodeURIComponent(vid)}&themeRefresh=1`;
         if (wasReady) {
-          try { webview.loadURL(url); return; } catch {}
+          const request=seq;
+          try {
+            Promise.resolve(webview.loadURL(url)).catch(e=>{
+              if(active && request===seq && e.errno!==-3 && !/ERR_ABORTED/.test(e.code+' '+e.message))
+                handlers.onError?.('Ошибка загрузки YouTube');
+            });
+            return;
+          } catch {}
         }
         webview.src = url;
       }
@@ -210,6 +242,7 @@ export function createYtEngine(webview, handlers = {}) {
     play() {
       if (!active) return;
       desiredPlaying = true;
+      lastProgressAt=performance.now();
       buffering = true;
       lastStateAt = performance.now();
       send('yt:play');
@@ -228,6 +261,7 @@ export function createYtEngine(webview, handlers = {}) {
     },
 
     stop() {
+      try { webview?.setAudioMuted(true); } catch {}
       if (!active && !currentVid) return;
       active = false;
       currentVid = '';
@@ -248,6 +282,7 @@ export function createYtEngine(webview, handlers = {}) {
       baseTime = target;
       lastStateAt = performance.now();
       seekGuardUntil = lastStateAt + 550;
+      lastProgressAt=lastStateAt;
       send('yt:seek', target);
       handlers.onTimeUpdate?.();
     },

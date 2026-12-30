@@ -45,7 +45,7 @@ async function transact(order, {token, gateway}) {
   const data = await post('https://pay.crypt.bot/api/'+(id?'getInvoices':'createInvoice'),
     id ? {invoice_ids:id} : {
       currency_type:'crypto',asset:'USDT',amount:amount.toFixed(2),
-      description:plan==='donation' ? 'Bliss — поддержка проекта' : 'Bliss Premium — '+plans[plan].label,payload,allow_comments:false,expires_in:600
+      description:plan==='donation' ? 'Nuk — поддержка проекта' : 'Nuk Premium — '+plans[plan].label,payload,allow_comments:false,expires_in:600
     },{'Crypto-Pay-API-Token':token});
   if (data.ok!==true || !data.result) throw Error('Crypto Pay request failed');
   if (!id) {

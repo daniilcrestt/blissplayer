@@ -209,6 +209,68 @@ function modeSphere() {
 }
 
 
+// Компактный «Шёлк»: один SVG-контур для всех нитей, без отдельного аудиографа.
+export function createHomeSilk(path, getLevel) {
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+  let frame = 0, last = 0, t = 0, level = 0;
+  let visible = false, stopped = false;
+
+  function draw() {
+    const swing = 1 + level * .4;
+    const x = 210 + 38 * Math.sin(t * .85);
+    const y = 52 + 10 * Math.sin(t * 1.4) * swing;
+    const left = 53 - 38 * Math.sin(t * 1.6);
+    const middle = 56 + 23 * Math.cos(t * 1.45);
+    const right = 45 + 25 * Math.sin(t * 1.25 - .5);
+    const end = 45.5 - 14 * Math.sin(t * 1.55);
+    const twist = (42 + 25.5 * Math.cos(t * 1.2)) * swing;
+    const spread = (22.5 + 16 * Math.sin(t * 1.2)) * swing;
+    let d = '';
+    for (let i = 0; i < 16; i++) {
+      const p = i / 7.5 - 1;
+      d += `M0 54 C95 ${left + p * 45} ${x - 100} ${middle - p * 60 * swing} ${x} ${y} S330 ${right + p * twist} 420 ${end - p * spread}`;
+    }
+    path.setAttribute('d', d);
+  }
+
+  function animate(now) {
+    frame = requestAnimationFrame(animate);
+    if (document.body.classList.contains('lowperf') && now - last < 32) return;
+    const dt = Math.min(.05, (now - last) / 1000);
+    last = now;
+    const target = getLevel();
+    level += (target - level) * (1 - Math.exp(-dt * (target > level ? 14 : 5)));
+    t += dt * (1 + level * .9);
+    draw();
+  }
+
+  function sync() {
+    const active = visible && !stopped && !document.hidden && !reduced.matches;
+    if (active && !frame) {
+      last = performance.now();
+      frame = requestAnimationFrame(animate);
+    } else if (!active && frame) {
+      cancelAnimationFrame(frame);
+      frame = 0;
+    }
+  }
+  draw();
+  const observer = new IntersectionObserver(([entry]) => {
+    visible = entry.isIntersecting;
+    sync();
+  });
+  observer.observe(path.ownerSVGElement);
+  reduced.addEventListener('change', sync);
+  document.addEventListener('visibilitychange', sync);
+  return { stop() {
+    stopped = true;
+    sync();
+    observer.disconnect();
+    reduced.removeEventListener('change', sync);
+    document.removeEventListener('visibilitychange', sync);
+  }};
+}
+
 // 4 · Шёлк — переплетённые ленты, амплитуда от середины и баса
 function modeSilk() {
   const wsm = new Float32Array(180);

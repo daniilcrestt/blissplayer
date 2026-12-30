@@ -31,6 +31,10 @@ app.whenReady().then(async()=>{
     if(!document.querySelector('main [data-action=lyrics-report]') || !document.querySelector('aside [data-action=lyrics-pin]')) throw Error('roles');
     refreshLyricActions();
     if($$('[data-action=lyrics-pin]').length!==2) throw Error('role refresh');
+    const tools=document.querySelector('main .ly-tools');
+    if(tools.open) throw Error('editing should be collapsed');
+    tools.querySelector('summary').click();
+    if(!tools.open) throw Error('cannot open editing tools');
     for(const accent of Object.keys(accents)) {
       state.store.settings.accent=accent;
       for(const theme of ['light','dark']) {

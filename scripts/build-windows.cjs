@@ -14,11 +14,11 @@ function sign(file) {
   run(path.join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe'),
     ['-NoProfile','-NonInteractive','-File',path.resolve('scripts/sign.ps1'),path.resolve(file)]);
 }
-const name = 'Bliss-Setup-' + version + '.exe';
-const zip = 'dist/Bliss.zip';
+const name = 'Nuk-Setup-' + version + '.exe';
+const zip = 'dist/Nuk.zip';
 // Reuse the multi-resolution Windows icon produced from the window's PNG.
 const icon = path.resolve('dist/.icon-ico/icon.ico');
-if (!fs.existsSync(icon)) throw Error('Missing Bliss Windows icon');
+if (!fs.existsSync(icon)) throw Error('Missing Nuk Windows icon');
 const { owner, repo } = build.publish;
 fs.writeFileSync(app + '/resources/app-update.yml',
   `provider: github\nowner: ${owner}\nrepo: ${repo}\nupdaterCacheDirName: bliss-updater\n`);
@@ -28,13 +28,13 @@ function compile(output, ...options) {
     '/out:' + path.resolve(output), ...options, path.resolve('scripts/BlissSetup.cs')]);
 }
 compile(app + '/Uninstall.exe', '/target:winexe','/define:REMOVE','/win32icon:' + icon);
-sign(app+'/Bliss.exe');
+sign(app+'/Nuk.exe');
 sign(app+'/Uninstall.exe');
 compile('dist/pack.exe','/define:PACK');
 fs.rmSync(zip, {force:true});
 try {
   run('dist/pack.exe',[app,zip]);
-  compile('dist/' + name,'/target:winexe','/win32icon:' + icon,'/resource:' + path.resolve(zip) + ',Bliss.zip');
+  compile('dist/' + name,'/target:winexe','/win32icon:' + icon,'/resource:' + path.resolve(zip) + ',Nuk.zip');
 } finally {
   fs.rmSync(zip, {force:true});
   fs.rmSync('dist/pack.exe', {force:true});

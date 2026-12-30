@@ -33,9 +33,10 @@ if (location.href==='bliss://app/renderer/locked.html') {
     onProgress: cb => ipcRenderer.on('setup:progress', (e, p) => cb(p))
   },
   search: (q, src, scope) => ipcRenderer.invoke('search', q, src, scope),
+  lookupLink: url => ipcRenderer.invoke('link:lookup', url),
+  onLinkOffer: cb => ipcRenderer.on('link:offer', (e, v) => cb(v)),
   related: t => ipcRenderer.invoke('related', t),
   resolve: t => ipcRenderer.invoke('resolve', t),
-  djTags:t=>ipcRenderer.invoke('dj:tags',t),
   lyrics: t => ipcRenderer.invoke('lyrics', t),
   translate:lines=>ipcRenderer.invoke('lyrics:translate',lines),
   repairTiming:payload=>ipcRenderer.invoke('lyrics:repair',payload),

@@ -1,5 +1,5 @@
 'use strict';
-const { app, BrowserWindow, ipcMain: electronIpc, protocol, dialog, shell, net, session, safeStorage } = require('electron');
+const { app, BrowserWindow, ipcMain: electronIpc, protocol, dialog, shell, net, session, safeStorage, clipboard } = require('electron');
 const boundary=require('./boundary');
 const path = require('path');
 const fs = require('fs');
@@ -13,7 +13,7 @@ const { resolveLyrics, searchGeniusCandidates, resolveLyricsByGenius, parseLrc, 
 
 const ROOT = path.join(__dirname, '..');
 if (!app.isPackaged && require.main===module) {
-  const isolated=path.join(app.getPath('appData'),'Bliss-Development');
+  const isolated=path.join(app.getPath('appData'),'Nuk-Development');
   fs.mkdirSync(isolated,{recursive:true});
   app.setPath('userData',isolated);
   app.setPath('sessionData',isolated);
@@ -86,21 +86,21 @@ function dlog(msg) {
 }
 /* Store на диске зашифрован (safeStorage/DPAPI): токены сессий не лежат открытым текстом.
    Старые незашифрованные файлы читаются как есть и перешифруются при следующей записи. */
-function encryptSnapshot(json) {
-  return vault.seal(safeStorage,json);
+async function encryptSnapshot(json) {
+  return await vault.seal(safeStorage,json);
 }
-function loadStore() {
+async function loadStore() {
   let raw;
   try { raw=fs.readFileSync(STORE_FILE,'utf8'); }
   catch (e) { if (e.code==='ENOENT') return; throw e; }
-  const data=JSON.parse(vault.open(safeStorage,raw));
+  const data=JSON.parse(await vault.open(safeStorage,raw));
   if (!data || Array.isArray(data) || typeof data!=='object' || Object.hasOwn(data,'__proto__') ||
       ['localFiles','likes','history','playlists'].some(k=>Object.hasOwn(data,k)&&!Array.isArray(data[k]))) throw Error('Invalid store');
   Object.assign(store,data,{room:null});
-  if (!raw.startsWith(vault.prefix)) flushStore();
+  if (!raw.startsWith(vault.prefix)) await flushStore();
 }
-function flushStore() {
-  const encrypted=encryptSnapshot(snapshotStore());
+async function flushStore() {
+  const encrypted=await encryptSnapshot(snapshotStore());
   const tmp=STORE_FILE+'.'+process.pid+'.flush.tmp';
   fs.writeFileSync(tmp,encrypted,{mode:0o600,flush:true});
   fs.renameSync(tmp,STORE_FILE);
@@ -120,7 +120,7 @@ function saveStore() {
     storeWrites = storeWrites.then(async () => {
       if (revision !== storeRevision) return;
       const temp = STORE_FILE + '.' + process.pid + '.tmp';
-      await fsp.writeFile(temp, encryptSnapshot(snapshotStore()));
+      await fsp.writeFile(temp, await encryptSnapshot(snapshotStore()));
       if (revision === storeRevision) {
         fs.renameSync(temp, STORE_FILE);
         savedRevision = revision;
@@ -128,15 +128,18 @@ function saveStore() {
     }).catch(error => { console.warn('Store write failed', error.code); dlog('store write failed: ' + error.code); });
   }, 300);
 }
-app.on('will-quit', () => {
+app.on('will-quit', async (event) => {
   if (savedRevision === storeRevision) return;
   clearTimeout(saveTimer);
   ++storeRevision;
   const temp = STORE_FILE + '.' + process.pid + '.exit.tmp';
+  event.preventDefault();
   try {
-    fs.writeFileSync(temp, encryptSnapshot(snapshotStore()));
+    fs.writeFileSync(temp, await encryptSnapshot(snapshotStore()));
     fs.renameSync(temp, STORE_FILE);
+    savedRevision = storeRevision;
   } catch (error) { console.warn('Store flush failed', error.code); }
+  app.quit();
 });
 
 /* ----------------------------------------------------------- yt-dlp utils */
@@ -425,6 +428,83 @@ function cachedFile(track) {
 function mediaUrl(file) { return 'bliss://app/media?p=' + encodeURIComponent(file); }
 
 const streams=new Map();
+const resolveCache=new Map(), resolveInflight=new Map();
+const RESOLVE_TTL=10*60*1000;
+function publicStream(hls,url){
+  if(hls) return {src:url,hls:true};
+  const id=crypto.randomUUID();
+  streams.set(id,url);
+  while(streams.size>32) streams.delete(streams.keys().next().value);
+  return {src:'bliss://app/stream/'+id};
+}
+function cachedResolve(key){
+  const hit=resolveCache.get(key);
+  if(!hit) return null;
+  if(Date.now()-hit.at>RESOLVE_TTL){resolveCache.delete(key);return null;}
+  return hit.hls?{src:hit.url,hls:true}:publicStream(false,hit.url);
+}
+/* Быстрый запуск SoundCloud без yt-dlp: api-v2 отдаёт transcoding-ссылки за
+   ~0,3с против ~4с у yt-dlp. При любой осечке вызывающий код уходит в yt-dlp. */
+async function scFastResolve(track,wantHi){
+  const vid=String(track.id||'').replace(/^sc:/,'');
+  if(!/^\d{1,20}$/.test(vid)) return null;
+  const j=await scApiGet(`/tracks/${vid}`,{},AbortSignal.timeout(8000));
+  const all=(j.media?.transcodings||[]).filter(t=>t?.url&&t.preset!=='abr_sq'&&t.format?.protocol);
+  if(!all.length) return null;
+  const score=t=>{
+    let s=t.format.protocol==='progressive'?5:0;
+    const p=t.preset||'';
+    if(p==='aac_96k') s+=wantHi?70:100;
+    else if(p==='aac_160k'||p==='aac_256k') s+=wantHi?100:55;
+    else if(/^mp3/.test(p)) s+=80;
+    else if(/^opus/.test(p)) s+=wantHi?90:65;
+    else s+=40;
+    return s;
+  };
+  all.sort((a,b)=>score(b)-score(a));
+  const t=all[0];
+  const cid=await scApiClientId();
+  const u=new URL(t.url);
+  if(cid&&!u.searchParams.has('client_id')) u.searchParams.set('client_id',cid);
+  const res=await fetch(u,{redirect:'manual',signal:AbortSignal.timeout(8000),headers:{'user-agent':SC_UA,accept:'application/json'}});
+  let direct=res.headers.get('location');
+  if(!direct){
+    if(!res.ok) return null;
+    const data=await res.json().catch(()=>null);
+    direct=data?.url;
+  }
+  if(!direct) return null;
+  const url=new URL(direct);
+  if(url.protocol!=='https:'||url.port||url.username||url.password||
+    !/(^|\.)sndcdn\.com$|^playback\.media-streaming\.soundcloud\.cloud$/.test(url.hostname)) return null;
+  return {hls:t.format.protocol==='hls',url:url.href};
+}
+async function lookupLink(raw){
+  const info=boundary.linkInfo(raw);
+  if(!info) return null;
+  if(info.source==='yt'){
+    try{
+      const raw=await runYtdlp(['--flat-playlist','-J','--playlist-end','1','--',info.url]);
+      const parsed=JSON.parse(raw);
+      const t=mapYt(parsed.entries?.[0]||parsed);
+      if(t) return t;
+    }catch{}
+    return {id:info.id,source:'yt',title:'YouTube',artist:'',duration:0,
+      cover:`https://i.ytimg.com/vi/${info.id.slice(3)}/hqdefault.jpg`,url:info.url};
+  }
+  try{
+    const j=await scApiGet('/resolve',{url:info.url},AbortSignal.timeout(10000));
+    const t=scMapApi(j)||scTrack(j);
+    if(t) return t;
+  }catch{}
+  try{
+    const rows=await flat(info.url,1);
+    const e=rows[0];
+    if(e) return scTrack({...e,permalink_url:e.webpage_url||e.url,
+      user:e.user||{username:e.channel||e.uploader||''},duration:(e.duration||0)*1000});
+  }catch{}
+  return null;
+}
 async function resolveTrack(track,download=false) {
   access.guard();
   if (track.source === 'local') {
@@ -443,14 +523,37 @@ async function resolveTrack(track,download=false) {
   const target = /^yt:[\w-]{11}$/.test(track.id)
     ? 'https://www.youtube.com/watch?v=' + track.id.slice(3) : track.url;
   if(!download){
-    const format=fmt.split('/').map(f=>f+'[protocol=https]').join('/');
-    const direct=await runYtdlp(['--no-playlist','-f',format,'--get-url','--',target],{timeout:25000,priority:true});
-    const url=new URL(direct.trim());
-    if(url.protocol!=='https:' || !/(^|\.)(googlevideo\.com|sndcdn\.com)$/.test(url.hostname)) throw Error('Недоступный источник аудио');
-    const id=crypto.randomUUID();
-    streams.set(id,url.href);
-    if(streams.size>8) streams.delete(streams.keys().next().value);
-    return {src:'bliss://app/stream/'+id};
+    const sc=track.source==='sc';
+    const key=[track.id,track.url||'',fmt].join('|');
+    const hit=cachedResolve(key);
+    if(hit) return hit;
+    if(resolveInflight.has(key)) return resolveInflight.get(key);
+    const job=(async()=>{
+      if(sc){
+        let fast=null;
+        try { fast=await scFastResolve(track,isPremiumActive()&&qpref!=='128'); } catch { fast=null; }
+        if(fast){
+          resolveCache.set(key,{at:Date.now(),hls:fast.hls,url:fast.url});
+          return publicStream(fast.hls,fast.url);
+        }
+      }
+      const formats=fmt.split('/');
+      const choices=formats.map(f=>f+'[protocol=https]');
+      if(sc) choices.push(...formats.map(f=>f+'[protocol^=m3u8]'));
+      const output=sc?['--print','%(protocol)s %(url)s']:['--get-url'];
+      const raw=await runYtdlp(['--no-playlist','-f',choices.join('/'),...output,'--',target],{timeout:25000,priority:true});
+      const [protocol,direct]=sc?raw.trim().split(/\s+/):['https',raw.trim()];
+      const url=new URL(direct);
+      const hosts=sc?/(^|\.)sndcdn\.com$|^playback\.media-streaming\.soundcloud\.cloud$/:/(^|\.)googlevideo\.com$/;
+      if(url.protocol!=='https:' || url.port || url.username || url.password || !hosts.test(url.hostname))
+        throw Error('Недоступный источник аудио');
+      const hls=sc&&['m3u8_native','m3u8'].includes(protocol);
+      if(!hls&&protocol!=='https') throw Error('Неизвестный формат потока');
+      resolveCache.set(key,{at:Date.now(),hls,url:url.href});
+      return publicStream(hls,url.href);
+    })();
+    resolveInflight.set(key,job);
+    try { return await job; } finally { resolveInflight.delete(key); }
   }
   const job = (async () => {
     const tpl = path.join(CACHE_DIR, track.id.replace(':', '_') + '.%(ext)s');
@@ -973,7 +1076,7 @@ async function downloadYtdlp(send) {
 
 /* ------------------------------------------------------------------- ipc */
 /* --------------------------------------------------------------- accounts
-   Вход в Bliss через Discord + подключение YouTube (Google) и SoundCloud.
+   Вход в Nuk через Discord + подключение YouTube (Google) и SoundCloud.
    В упакованном клиенте хранятся только публичные идентификаторы OAuth. */
 
 function loadEnvFile(p) {
@@ -1545,6 +1648,18 @@ async function syncSoundCloud() {
 
 function setupIpc() {
   const ipcMain=boundary.bridge(electronIpc,()=>win,media,()=>locked);
+  ipcMain.handle('link:lookup', async (e,url) => lookupLink(url));
+  let lastLinkOffer='', linkReading=false;
+  setInterval(async()=>{
+    if(linkReading||!win||win.isDestroyed()||locked) return;
+    linkReading=true;
+    try{
+      const text=String(await clipboard.readText()||'').trim().split(/\s+/)[0]||'';
+      if(!text||text===lastLinkOffer) return;
+      lastLinkOffer=text;
+      if(boundary.linkUrl(text)) win.webContents.send('link:offer',{url:text});
+    }catch{}finally{linkReading=false;}
+  },1500);
   ipcMain.handle('auth:unlock',(event,pin)=>{
     if (!locked || showingBan) throw Error('Профиль недоступен');
     vault.unlock(store.profiles[profileIdOf()],profileIdOf(),String(pin||''),flushStore);
@@ -1559,12 +1674,6 @@ function setupIpc() {
     else if (act === 'close') win.close();
   });
   ipcMain.handle('store:get', () => showingBan?{restriction:publicStore().restriction}:publicStore());
-  ipcMain.handle('dj:tags',async(_,track)=>{
-    const file=track.source==='local'?store.localFiles.find(t=>t.id===track.id)?.path:cachedFile(track);
-    if(!file) return {};
-    const {common}=await (await import('music-metadata')).parseFile(file,{skipCovers:true});
-    return {bpm:Number(common.bpm)||0,db:common.replayGainTrackGain?.dB,peak:common.replayGainTrackPeak?.ratio};
-  });
   ipcMain.handle('cloud:sync',(_,mode,id)=>{
     access.guard();
     if(id!==cloud.id() || !['upload','download','auto','off'].includes(mode)) throw Error('Проверьте аккаунт');
@@ -1595,7 +1704,7 @@ function setupIpc() {
   ipcMain.handle('auth:logout-all',async()=>{
     const account=store.discord;
     if (!account || !access.configured) throw Error('Подключите Discord');
-    const {response}=await dialog.showMessageBox(win,{type:'question',message:'Выйти из этого аккаунта на всех подключённых устройствах Bliss?',detail:'Другие устройства выйдут при следующей проверке сети. Авторизация в браузере сохранится.',buttons:['Отмена','Выйти'],cancelId:0,defaultId:0});
+    const {response}=await dialog.showMessageBox(win,{type:'question',message:'Выйти из этого аккаунта на всех подключённых устройствах Nuk?',detail:'Другие устройства выйдут при следующей проверке сети. Авторизация в браузере сохранится.',buttons:['Отмена','Выйти'],cancelId:0,defaultId:0});
     if (response!==1 || store.discord!==account) return;
     await access.refresh();
     if (store.discord!==account || account.sessionEpoch==null) throw Error('Сервер не поддерживает завершение сессий');
@@ -1605,7 +1714,7 @@ function setupIpc() {
   ipcMain.handle('auth:switch-profile', (e, id, pin) => switchProfile(id, pin));
   ipcMain.handle('auth:remove-profile', (e, id,pin) => removeProfile(id,pin));
   ipcMain.handle('auth:set-profile-pin', (e, pin,previous) => setProfilePin(pin,previous));
-  ipcMain.handle('diag:collect', () => {
+  ipcMain.handle('diag:collect', async () => {
     let storeBytes = null;
     try { storeBytes = fs.statSync(STORE_FILE).size; } catch {}
     let pending = null;
@@ -1614,10 +1723,11 @@ function setupIpc() {
       pending = updDir ? fs.readdirSync(updDir) : null;
     } catch {}
     let encrypted = false;
-    try { encrypted = safeStorage.isEncryptionAvailable(); } catch {}
+    try { encrypted = typeof safeStorage.isAsyncEncryptionAvailable === 'function'
+      ? await safeStorage.isAsyncEncryptionAvailable() : safeStorage.isEncryptionAvailable(); } catch {}
     const who = s => !!s;
     return JSON.stringify({
-      app: 'Bliss', version: app.getVersion(), packaged: app.isPackaged,
+      app: 'Nuk', version: app.getVersion(), packaged: app.isPackaged,
       electron: process.versions.electron, chrome: process.versions.chrome, node: process.versions.node,
       os: `${os.platform()} ${os.arch()} ${os.release()}`, uptimeMin: Math.round(process.uptime() / 60),
       storeBytes, storeEncrypted: encrypted,
@@ -1629,16 +1739,16 @@ function setupIpc() {
   });
   ipcMain.on('presence:update', (e, p) => presenceUpdate(p));
   ipcMain.handle('library:export', async () => {
-    const { canceled, filePath } = await dialog.showSaveDialog(win, { title: 'Экспорт библиотеки Bliss', defaultPath: 'bliss-library.json', filters: [{ name: 'Bliss library', extensions: ['json'] }] });
+    const { canceled, filePath } = await dialog.showSaveDialog(win, { title: 'Экспорт библиотеки Nuk', defaultPath: 'nuk-library.json', filters: [{ name: 'Nuk library', extensions: ['json'] }] });
     if (canceled || !filePath) return { ok: false };
     const data=Object.fromEntries(['likes','history','playlists','settings','localFiles','pinned'].map(k=>[k,store[k]]));
     data.settings={...data.settings,roomServerUrl:''};
-    const payload = { app: 'Bliss', kind: 'bliss-library', version: app.getVersion(), exportedAt: new Date().toISOString(), store: data };
+    const payload = { app: 'Nuk', kind: 'bliss-library', version: app.getVersion(), exportedAt: new Date().toISOString(), store: data };
     await fsp.writeFile(filePath, JSON.stringify(payload, null, 2));
     return { ok: true, filePath };
   });
   ipcMain.handle('library:import', async () => {
-    const { canceled, filePaths } = await dialog.showOpenDialog(win, { title: 'Импорт библиотеки Bliss', filters: [{ name: 'Bliss library', extensions: ['json'] }], properties: ['openFile'] });
+    const { canceled, filePaths } = await dialog.showOpenDialog(win, { title: 'Импорт библиотеки Nuk', filters: [{ name: 'Nuk library', extensions: ['json'] }], properties: ['openFile'] });
     if (canceled || !filePaths?.length) return { ok: false };
     try {
       if ((await fsp.stat(filePaths[0])).size>16*1024*1024) throw Error('Лимит библиотеки 16 МБ');
@@ -1996,7 +2106,7 @@ function setupIpc() {
   ipcMain.handle('updater:check', async () => {
     const au = getAutoUpdater();
     if (!au) return { ok: false, current: app.getVersion(), error: 'Модуль обновлений недоступен' };
-    if (!app.isPackaged) return { ok: false, current: app.getVersion(), error: 'Автообновление работает в установленной версии Bliss (npm start — dev-режим)' };
+    if (!app.isPackaged) return { ok: false, current: app.getVersion(), error: 'Автообновление работает в установленной версии Nuk (npm start — dev-режим)' };
     try {
       const r = await au.checkForUpdates();
       return { ok: true, current: app.getVersion(), latest: r?.updateInfo?.version || null };
@@ -2108,7 +2218,7 @@ function createWindow() {
   win = new BrowserWindow({
     width: 1320, height: 840, minWidth: 380, minHeight: 620,
     frame: false, backgroundColor: '#000000', show: false,
-    title: 'Bliss', icon: path.join(ROOT, 'assets', 'icon.png'),
+    title: 'Nuk', icon: path.join(ROOT, 'assets', 'icon.png'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       sandbox:true,webSecurity:true,
@@ -2150,7 +2260,7 @@ function createWindow() {
   const refreshTimer=setInterval(checkAccess,30000);
   win.once('closed',()=>clearInterval(refreshTimer));
   win.webContents.on('did-fail-load', (event, errorCode, errorDescription, validatedURL) => {
-    console.error('Bliss: page load failed', errorCode);
+    console.error('Nuk: page load failed', errorCode);
   });
 }
 
@@ -2165,10 +2275,11 @@ app.on('web-contents-created', (event, contents) => {
 });
 
 app.setAppUserModelId('app.bliss.player');
-app.whenReady().then(() => {
-  try { loadStore(); }
-  catch {
-    dialog.showErrorBox('Bliss','Не удалось открыть защищённое хранилище. Исходный файл сохранён. Проверьте профиль Windows и доступ к диску.');
+app.whenReady().then(async () => {
+  try { await loadStore(); }
+  catch (error) {
+    console.error('Nuk store open failed:', error);
+    dialog.showErrorBox('Nuk','Не удалось открыть защищённое хранилище. Исходный файл сохранён. Проверьте профиль Windows и доступ к диску.\n\n'+(error?.message || 'Unknown storage error'));
     return app.exit(1);
   }
   store.localFiles.forEach(media.grant);

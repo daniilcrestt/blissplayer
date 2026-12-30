@@ -26,9 +26,12 @@ app.once('browser-window-created',(_,win)=>{
       await run("document.querySelector('dialog[open]')?.close()");
       assert.equal(await theme(),'rgb(4, 4, 4)');
       await click('[data-go=settings]');
+      await click('#settings-appearance summary');
       await click('[data-theme-choice=light]');
       assert.equal(await theme(),'rgb(251, 251, 251)');
-      await click('[data-action=pulse]');
+      await click('[data-pop=player]');
+      await click('.player-tools [data-action=pulse]');
+      assert(await run("document.querySelector('#popover').hidden"));
       assert.equal(await run("document.querySelector('#pulse-modes .active').textContent"),'Каскад');
       assert.equal(await run("document.querySelectorAll('[data-pulse-mode]').length"),4);
       for(const i of [3]){
@@ -47,6 +50,7 @@ app.once('browser-window-created',(_,win)=>{
       await wait(2600);
       assert.equal(await theme(),'rgb(251, 251, 251)');
       await click('[data-go=settings]');
+      await click('#settings-appearance summary');
       await click('[data-theme-choice=dark]');
       assert.equal(await theme(),'rgb(4, 4, 4)');
       console.log('PASS theme change, reload, Tor migration, four modes, canvas');

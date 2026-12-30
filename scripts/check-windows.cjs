@@ -5,12 +5,12 @@ const crypto=require('node:crypto');
 const {getCurrentFuseWire,FuseV1Options}=require('@electron/fuses');
 const {version,build}=require('../package.json');
 async function check(){
-  const wire=await getCurrentFuseWire('dist/win-unpacked/Bliss.exe');
+  const wire=await getCurrentFuseWire('dist/win-unpacked/Nuk.exe');
   for (const [key,value] of Object.entries(build.electronFuses)) {
     const name=key[0].toUpperCase()+key.slice(1);
     assert.equal(wire[FuseV1Options[name]],value?49:48,name);
   }
-  const file=`dist/Bliss-Setup-${version}.exe`;
+  const file=`dist/Nuk-Setup-${version}.exe`;
   const hash=crypto.createHash('sha512');
   for await(const chunk of fs.createReadStream(file)) hash.update(chunk);
   const checksum=hash.digest('base64');

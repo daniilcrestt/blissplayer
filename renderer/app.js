@@ -1,9 +1,9 @@
-import { createTorusScene } from './scene.js';
-import { createCoverRing, createPulse, PULSE_MODES } from './visualizer.js';
+import { createCoverRing, createHomeSilk, createPulse, PULSE_MODES } from './visualizer.js';
 import { rememberRelease, showRelease } from './release.mjs';
 import { createYtEngine } from './yt-engine.js';
 import {problemRows,planTiming,stamp} from './timing.mjs';
-import { controls, bindExtras, artwork, backdrop } from './extras.mjs';
+import { appearanceControls, cloudControls, bindExtras, artwork, backdrop } from './extras.mjs';
+import { matchingTracks, personalShelves } from './library.mjs';
 
 const bliss = window.bliss;
 const $ = (s, root = document) => root.querySelector(s);
@@ -44,7 +44,14 @@ const plural = (n, a, b, c) => {
 const trackWord = n => `${n} ${plural(n, 'трек', 'трека', 'треков')}`;
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 const srcBadge = t => t.source === 'yt' ? '<span class="badge">YT</span>' : t.source === 'sc' ? '<span class="badge">SC</span>' : '<span class="badge local">FILE</span>';
-const isLiked = id => state.store.likes.some(t => t.id === id);
+let indexedLikes, likedIds;
+function isLiked(id) {
+  if (indexedLikes!==state.store.likes) {
+    indexedLikes=state.store.likes;
+    likedIds=new Set(indexedLikes.map(t=>t.id));
+  }
+  return likedIds.has(id);
+}
 const isCached = id => state.cachedIds.has(id);
 // Electron оборачивает ошибки IPC в «Error invoking remote method …» — убираем
 const ipcErr = e => String(e?.message || '').replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '') || 'Неизвестная ошибка';
@@ -142,7 +149,7 @@ function parseTimeInput(raw) {
 }
 
 /* ------------------------------------------------------------------ state */
-let audio = $('#audio');
+const audio = $('#audio');
 const state = {
   store: {
     installed: false,
@@ -171,6 +178,8 @@ const state = {
   loadToken: 0,
   cachedIds: new Set(),
   ytFailedIds: new Set(),
+  autoSourceTried: new Set(),
+  linkOfferUrl: '',
   trending: [],
   trendingLoading: false,
   trendingErr: '',
@@ -185,15 +194,13 @@ const state = {
   lyricsLoading: false,
   lyricsTrackId: null,
   activeLyricIdx: -1,
-  lyricUserScrollAt: 0,
   npLyricsOpen: false,
   roomApplying: false,
   roomMeId: '',
   roomBound: false,
   sleep: { mode: 0, endAt: 0, timer: null, interval: null },
   setupScene: null,
-  homeScene: null,
-  homeRaf: 0,
+  homeSilk: null,
   coverRing: null,
   pulse: null,
   pulseOpen: false,
@@ -217,7 +224,7 @@ let lastEqWarning = -Infinity;
 const makeGraph = () => winEq?.create({
   isPlaying: () => state.backend === 'audio' && !audio.paused,
   onError(error) {
-    console.warn('Bliss EQ', error);
+    console.warn('Nuk EQ', error);
     if (state.store.settings.eq?.enabled && performance.now() - lastEqWarning > 5000) {
       toast('Не удалось подключить эквалайзер к аудиоустройству');
       lastEqWarning = performance.now();
@@ -295,12 +302,15 @@ const ytEngine = createYtEngine($('#yt-webview'), {
       ensureAudioGraph();
       await loadAudioSource(stream.src,start);
     } catch(e) {
-      if(token===state.loadToken) {document.body.classList.remove('playing');toast(ipcErr(e));}
+      if(token===state.loadToken) {
+        document.body.classList.remove('playing');
+        if(!await autoFallback(track,token,start)) toast(ipcErr(e));
+      }
     } finally { if(token===state.loadToken) document.body.classList.remove('loading'); }
   }
 });
 
-let desktopGraph=makeGraph(), spareGraph, spareAudio, mix, preparing, tags={};
+const desktopGraph=makeGraph();
 function curTime() {
   return state.backend === 'yt' ? ytEngine.currentTime : (audio.currentTime || 0);
 }
@@ -322,7 +332,6 @@ function pausePlayback() {
 }
 
 function seekTo(sec) {
-  stopMix();
   const dur = curDuration();
   if (!state.current || dur <= 0) return;
   const target = Math.max(0, Math.min(dur, Number(sec) || 0));
@@ -390,6 +399,7 @@ function applyEq() {
   });
 }
 
+const silentSpectrum = new Uint8Array(256), silentWave = new Uint8Array(512).fill(128);
 let _freqCacheAt = 0, _freqCacheVal = null;
 function getFreq() {
   const nowMs = performance.now();
@@ -403,7 +413,7 @@ function getFreqRaw() {
   if (state.backend === 'yt') return ytEngine.getFreq();
   if (!analyser || audio.paused) {
     smoothLevel *= 0.9;
-    return { data: freqBuf || new Uint8Array(256), level: smoothLevel };
+    return { data: silentSpectrum, level: smoothLevel };
   }
   analyser.getByteFrequencyData(freqBuf);
   let bass = 0, mid = 0;
@@ -416,7 +426,7 @@ function getFreqRaw() {
 
 function getWave() {
   if (state.backend === 'yt') return ytEngine.getWave();
-  if (!analyser) return new Uint8Array(512).fill(128);
+  if (!analyser) return silentWave;
   analyser.getByteTimeDomainData(waveBuf);
   return waveBuf;
 }
@@ -456,7 +466,10 @@ window.addEventListener('beforeunload', () => captureSession());
 const SPEED_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2];
 function syncSpeedButtons() {
   const r = state.playbackRate || 1;
-  $$('[data-ctl="speed"]').forEach(b => { b.textContent = r + 'x'; b.classList.toggle('on', r !== 1); });
+  $$('[data-ctl="speed"]').forEach(b => {
+    ($('[data-rate]', b) || b).textContent = r + 'x';
+    b.classList.toggle('on', r !== 1);
+  });
 }
 function applyRate(rate, persist = true) {
   const r = SPEED_RATES.includes(rate) ? rate : 1;
@@ -504,6 +517,7 @@ function notifyPresence() {
 
 /* ----------------------------------------------------------- persistence */
 function save(key) {
+  if (key==='likes') indexedLikes=null;
   bliss.store.set(key, state.store[key],accountKey()).catch(() => {});
 }
 function saveSettings() { save('settings'); }
@@ -553,7 +567,7 @@ function toggleLike(track) {
   if (!track) return;
   const idx = state.store.likes.findIndex(t => t.id === track.id);
   if (idx >= 0) {
-    state.store.likes.splice(idx, 1);
+    state.store.likes.splice(idx,1);
     toast('Убрано из любимого');
   } else {
     state.store.likes.unshift(stripTrack(track));
@@ -616,7 +630,7 @@ async function playQueue(tracks, startIdx = 0, { wave = false } = {}) {
     state.queue = [chosen, ...shuffleArr(rest)];
     state.index = 0;
   } else {
-    state.queue = list.slice();
+    state.queue = list;
     state.index = Math.max(0, Math.min(startIdx, list.length - 1));
   }
   await loadAndPlay(state.queue[state.index]);
@@ -650,6 +664,45 @@ function updateDownloadStatusUI() {
 }
 
 
+async function playSoundCloudHls(src,roomStart,token) {
+  const {default:Hls}=await import('../node_modules/hls.js/dist/hls.light.mjs');
+  if(token!==state.loadToken) return;
+  if(!Hls.isSupported()) throw Error('HLS не поддерживается');
+  const player=state.hlsPlayer=new Hls({
+    enableWorker:false,maxBufferLength:24,startPosition:Math.max(0,roomStart?.pos||0),
+    xhrSetup(xhr,target){
+      const u=new URL(target);
+      if(u.protocol!=='https:' || u.username || u.password || u.port ||
+        !(u.hostname==='playback.media-streaming.soundcloud.cloud' || u.hostname.endsWith('.sndcdn.com')))
+        throw Error('Недопустимый источник SoundCloud');
+    }
+  });
+  const current=()=>state.hlsPlayer===player && token===state.loadToken;
+  player.on(Hls.Events.ERROR,(_,error)=>{
+    if(!error.fatal || !current()) return;
+    state.hlsPlayer=null;
+    player.destroy();
+    document.body.classList.remove('loading','playing');
+    toast('Не удалось воспроизвести поток SoundCloud');
+  });
+  try {
+    await new Promise(resolve=>{
+      player.once(Hls.Events.DESTROYING,resolve);
+      player.once(Hls.Events.MEDIA_ATTACHED,resolve);
+      player.attachMedia(audio);
+    });
+    if(!current()) return;
+    player.loadSource(src);
+    if(roomStart?.playing!==false) await audio.play();
+    return current();
+  } catch(e) {
+    if(!current()) return;
+    state.hlsPlayer=null;
+    player.destroy();
+    throw e;
+  }
+}
+
 async function loadAudioSource(src, roomStart) {
   audio.src = src;
   if (roomStart?.playing === false) audio.load();
@@ -657,13 +710,84 @@ async function loadAudioSource(src, roomStart) {
   if (roomStart?.playing !== false) await audio.play();
 }
 
+function prefetchNext(){
+  const next=state.queue?.[state.index+1];
+  if(!next||next.source==='local'||isCached(next.id)||state.repeat==='one') return;
+  if(next.source==='yt'&&state.backend!=='yt') ytEngine.warm?.(String(next.id).replace(/^yt:/,''));
+  bliss.resolve(next).catch(()=>{});
+}
+
+function normKey(s){
+  return String(s||'').toLowerCase().replace(/\(.*?\)|\[.*?\]/g,' ')
+    .replace(/[^\p{L}\p{N} ]+/gu,' ').replace(/\s+/g,' ').trim();
+}
+async function alternateSource(track){
+  if(!track||!['yt','sc'].includes(track.source)) return null;
+  const other=track.source==='yt'?'sc':'yt';
+  const q=[track.artist,track.title].filter(Boolean).join(' ').trim();
+  if(!q) return null;
+  const rows=await bliss.search(q,other).catch(()=>[]);
+  if(!Array.isArray(rows)) return null;
+  const tt=normKey(track.title), ta=normKey(track.artist);
+  let best=null, bestScore=0;
+  for(const r of rows){
+    if(!r?.id||r.id===track.id) continue;
+    const rt=normKey(r.title), ra=normKey(r.artist);
+    let score=0;
+    if(tt&&rt&&(rt===tt||rt.includes(tt)||tt.includes(rt))) score+=3;
+    if(ta&&ra&&(ra===ta||ra.includes(ta)||ta.includes(ra))) score+=2;
+    if(track.duration&&r.duration){
+      const d=Math.abs(track.duration-r.duration);
+      score+=d<=3?3:d<=8?1:-2;
+    }
+    if(score>bestScore){bestScore=score;best=r;}
+  }
+  return bestScore>=5?best:null;
+}
+async function autoFallback(track,token,start){
+  (state.autoSourceTried??=new Set());
+  if(state.autoSourceTried.has(track.id)) return false;
+  state.autoSourceTried.add(track.id);
+  const alt=await alternateSource(track).catch(()=>null);
+  if(!alt||token!==state.loadToken) return false;
+  state.autoSourceTried.add(alt.id);
+  toast('Источник недоступен — включаю версию с другого сервиса');
+  await loadAndPlay(alt,start);
+  return true;
+}
+
+const linkRe=/^https:\/\/(?:[\w-]+\.)?(?:youtube\.com|youtu\.be|soundcloud\.com)\//i;
+function showLinkOffer(url){
+  if(!url||!linkRe.test(url)) return;
+  state.linkOfferUrl=url;
+  const el=$('#link-offer');
+  if(!el) return;
+  $('#link-offer-text').textContent=url.includes('soundcloud')
+    ? 'Ссылка SoundCloud — добавить в Nuk?'
+    : 'Ссылка YouTube — добавить в Nuk?';
+  el.hidden=false;
+}
+function hideLinkOffer(){
+  const el=$('#link-offer');
+  if(el) el.hidden=true;
+}
+async function playLinked(enqueue){
+  const url=state.linkOfferUrl;
+  hideLinkOffer();
+  const t=await bliss.lookupLink(url).catch(()=>null);
+  if(!t){toast('Не удалось распознать ссылку');return;}
+  if(!state.queue.length||!state.current){playQueue([t],0);return;}
+  addToQueue(t,true);
+  if(enqueue) prefetchNext();
+  else await playNext(false);
+}
+
 async function loadAndPlay(track, roomStart = null) {
   if (!track) return;
-  stopMix();
-  tags={};
-  desktopGraph?.level(audio,1);
   const token = ++state.loadToken;
   state.backend='pending';
+  state.hlsPlayer?.destroy();
+  state.hlsPlayer=null;
   ytEngine.stop();
   audio.pause();
   document.body.classList.remove('playing');
@@ -688,7 +812,6 @@ async function loadAndPlay(track, roomStart = null) {
     if (token !== state.loadToken) return;
 
     if (cached && cached.src) {
-      ytEngine.stop();
       state.backend = 'audio';
       ensureAudioGraph();
       if (track.source !== 'local') state.cachedIds.add(track.id);
@@ -698,6 +821,7 @@ async function loadAndPlay(track, roomStart = null) {
       document.body.classList.remove('loading');
       updateDownloadStatusUI();
       highlightCurrentRows();
+      prefetchNext();
       return;
     }
 
@@ -712,46 +836,37 @@ async function loadAndPlay(track, roomStart = null) {
       pushHistory(track);
       updateDownloadStatusUI();
       highlightCurrentRows();
+      prefetchNext();
       return;
     }
 
-    ytEngine.stop();
     const res = await bliss.resolve(track);
     if (token !== state.loadToken) return;
     state.backend = 'audio';
     ensureAudioGraph();
     if (!res || !res.src) throw new Error(res?.error || 'Не удалось получить поток');
-    await loadAudioSource(res.src, roomStart);
+    if(res.hls) {
+      if(!await playSoundCloudHls(res.src,roomStart,token)){
+        if(token===state.loadToken) await autoFallback(track,token,roomStart);
+        return;
+      }
+    } else await loadAudioSource(res.src, roomStart);
     if (token !== state.loadToken) return;
     pushHistory(track);
     document.body.classList.remove('loading');
     updateDownloadStatusUI();
     highlightCurrentRows();
+    prefetchNext();
   } catch (e) {
     if (token !== state.loadToken) return;
     document.body.classList.remove('loading');
     document.body.classList.remove('playing');
     updateDownloadStatusUI();
     if(state.backend==='pending') state.backend='audio';
-    toast(ipcErr(e), 3500);
+    if(!await autoFallback(track,token,roomStart)) toast(ipcErr(e), 3500);
   }
 }
 
-function levelFor(meta){
-  if(!state.store.settings.djLevel || !Number.isFinite(meta.db)) return 1;
-  return Math.min(4,10**(meta.db/20),meta.peak>0?1/meta.peak:1);
-}
-function readLevel(){
-  const track=state.current, token=state.loadToken;
-  if(!track || !desktopGraph) return;
-  desktopGraph.level(audio,levelFor(tags),.08);
-  if(!state.store.settings.djLevel && !state.store.settings.djTempo && state.store.settings.djFade!==-1) return;
-  bliss.djTags(track).then(info=>{
-    if(token!==state.loadToken || mix) return;
-    tags=info;
-    desktopGraph.level(audio,levelFor(tags),.2);
-  }).catch(()=>{});
-}
 function profileKey(){
   return (state.store.settings.eqDevice||'default')+'/all';
 }
@@ -764,76 +879,9 @@ function loadSoundProfile(){
   s.eq=structuredClone(profileFor());
   applyEq();
   syncControlStates();
-  const pop=document.querySelector('#eq-device')?.closest('.pop-eq')?.parentElement;
+  const pop=document.querySelector('.pop-eq')?.parentElement;
   if(pop) renderEqPop(pop);
 }
-function stopMix(){
-  preparing=null;
-  if(!mix) return;
-  mix=null;
-  spareAudio.pause();
-  spareAudio.removeAttribute('src');
-  spareAudio.load();
-  desktopGraph.level(audio,levelFor(tags),.06);
-}
-function mixAllowed(next){
-  return next && state.queue[state.index+1]===next && state.backend==='audio' &&
-    state.repeat!=='one' && !state.store.room && state.sleep.mode!=='track' &&
-    (state.store.settings.djFade>0 || state.store.settings.djFade===-1);
-}
-async function prepareMix(){
-  if(mix){ if(!mixAllowed(mix.next)) stopMix(); return; }
-  const next=state.queue[state.index+1],mode=Number(state.store.settings.djFade);
-  const shorter=Math.min(audio.duration,Number(next?.duration)||audio.duration);
-  // In auto mode blend two bars, capped at one tenth of the shorter track.
-  const fade=mode===-1?Math.min(shorter/10,Math.max(2,Math.min(8,480/(tags.bpm||96)))):mode;
-  if(fade<.25) return;
-  const left=()=> (audio.duration-audio.currentTime)/audio.playbackRate;
-  if(!spareGraph || preparing || audio.paused || !mixAllowed(next) ||
-      !Number.isFinite(left()) || left()>fade || left()<.25 || audio.duration<fade*2) return;
-  const job=preparing={};
-  try{
-    const [hit,meta]=await Promise.all([bliss.cache.lookup(next),bliss.djTags(next).catch(()=>({}))]);
-    if(preparing!==job || !hit?.src || audio.paused || !mixAllowed(next) || left()<.2) return;
-    mix={next,meta,job};
-    spareAudio.src=hit.src;
-    spareAudio.volume=audio.volume;
-    spareGraph.set(state.store.settings.eq);
-    if(!spareGraph.attach(spareAudio)) return stopMix();
-    spareGraph.level(spareAudio,0);
-    const ratio=state.store.settings.djTempo && tags.bpm && meta.bpm ? tags.bpm/meta.bpm : 1;
-    spareAudio.playbackRate=audio.playbackRate*Math.max(.92,Math.min(1.08,ratio));
-    await spareAudio.play();
-    if(mix?.job!==job) return;
-    if(!mixAllowed(next) || spareAudio.duration<fade*2) return stopMix();
-    const seconds=Math.max(.02,left());
-    desktopGraph.level(audio,0,seconds);
-    spareGraph.level(spareAudio,levelFor(meta),seconds);
-  } catch { if(mix?.job===job) stopMix(); }
-  finally { if(preparing===job) preparing=null; }
-}
-function finishMix(){
-  if(!mix || !mixAllowed(mix.next) || spareAudio.paused || spareAudio.readyState<2){
-    stopMix();return false;
-  }
-  const {next,meta}=mix;
-  mix=preparing=null;
-  [audio,spareAudio]=[spareAudio,audio];
-  [desktopGraph,spareGraph]=[spareGraph,desktopGraph];
-  tags=meta;
-  state.current=next;
-  state.index++;
-  state.loadToken++;
-  state.currentTracksMap.set(next.id,next);
-  audio.playbackRate=state.playbackRate||1;
-  ensureAudioGraph();
-  desktopGraph.level(audio,levelFor(tags),.05);
-  updatePlayerChrome();highlightCurrentRows();fetchLyricsFor(next);
-  if(state.panelOpen && state.panelTab!=='lyrics') renderPanel();
-  updateMediaSession(next);notifyPresence();pushHistory(next);captureSessionSoon();
-  return true;
-}
-
 async function togglePlay() {
   if(state.backend==='pending') return;
   if (!state.current) {
@@ -923,43 +971,49 @@ async function playNext(auto = false) {
 
 async function startWave(seedTrack = null) {
   if (state.waveLoading) return;
+  const token = state.loadToken;
   state.waveLoading = true;
   document.body.classList.add('loading');
   try {
+    const enabled=state.store.settings.sources || {};
     let seed = seedTrack;
     if (!seed) {
-      const pool = [...state.store.likes, ...state.store.history].filter(t => t.source === 'sc' || t.source === 'yt');
+      const pool = [...state.store.likes, ...state.store.history].filter(t => (t.source === 'sc' || t.source === 'yt') && enabled[t.source]!==false);
       if (pool.length) seed = pool[Math.floor(Math.random() * Math.min(pool.length, 15))];
     }
-    if (!seed) {
+    if (!seed && enabled.sc!==false) {
       if (!state.trending.length) await loadTrending();
+      if (token !== state.loadToken) return;
       if (state.trending.length) seed = state.trending[Math.floor(Math.random() * state.trending.length)];
     }
     if (!seed) {
       const fallback = state.store.localFiles;
       if (fallback.length) {
         toast('Запускаю поток из локальных файлов');
-        state.waveLoading = false;
         return playQueue(shuffleArr(fallback), 0, { wave: true });
       }
       throw new Error('Добавь треки или проверь подключение');
     }
-    toast(`Волна от «${seed.title}»`);
-    let rel = [];
-    if (seed.source === 'yt' || seed.source === 'sc') {
-      rel = await bliss.related(seed).catch(() => []);
-    } else if (seed.artist) {
-      rel = await bliss.search(seed.artist, 'all').catch(() => []);
-    }
-    const existing = new Set([seed.id]);
-    const list = [seed, ...rel.filter(t => t && !existing.has(t.id) && existing.add(t.id))];
-    state.waveLoading = false;
-    await playQueue(list, 0, { wave: true });
-    updateHeroWaveLabel();
+    // Start the seed immediately; only append suggestions to this queue.
+    const playback = playQueue([seed], 0, { wave: true });
+    const queue = state.queue;
+    const related = seed.source === 'yt' || seed.source === 'sc'
+      ? bliss.related(seed) : seed.artist ? bliss.search(seed.artist, 'all') : Promise.resolve([]);
+    const [, rows] = await Promise.all([playback, related.catch(() => [])]);
+    if (state.queue !== queue || !Array.isArray(rows)) return;
+    const seen = new Set(queue.map(t => t.id));
+    const extra = rows.filter(t => t?.id && !seen.has(t.id) && seen.add(t.id)).map(stripTrack);
+    if (!extra.length) return;
+    queue.push(...extra);
+    state.origQueue.push(...extra);
+    prefetchNext();
+    publishRoomState();
+    if (state.panelOpen && state.panelTab === 'queue') renderPanel();
   } catch (e) {
-    state.waveLoading = false;
     document.body.classList.remove('loading');
     toast(e?.message || 'Не удалось запустить волну');
+  } finally {
+    state.waveLoading = false;
   }
 }
 
@@ -1002,6 +1056,7 @@ function toggleShuffle() {
   syncControlStates();
   if (state.panelOpen && state.panelTab === 'queue') renderPanel();
   toast(state.shuffle ? 'Перемешивание включено' : 'Обычный порядок');
+  captureSessionSoon();
   publishRoomState();
 }
 
@@ -1013,6 +1068,7 @@ function cycleRepeat() {
 }
 
 function syncControlStates() {
+  syncSpeedButtons();
   $$('[data-ctl="shuffle"]').forEach(b => b.classList.toggle('on', state.shuffle));
   $$('[data-ctl="repeat"]').forEach(b => {
     b.classList.toggle('on', state.repeat !== 'off');
@@ -1024,6 +1080,7 @@ function syncControlStates() {
   $$('[data-panel="queue"]').forEach(b => b.classList.toggle('on', state.panelOpen && state.panelTab === 'queue'));
   const volIc = icon(state.muted || audio.volume === 0 ? 'mute' : 'vol');
   if ($('#vol-btn')) $('#vol-btn').innerHTML = volIc;
+  if ($('#np-vol-btn')) $('#np-vol-btn').innerHTML = volIc;
   if ($('#pulse-vol-btn')) $('#pulse-vol-btn').innerHTML = volIc;
 }
 
@@ -1033,6 +1090,32 @@ function removeQueueItem(idx) {
   const original = state.origQueue.indexOf(removed);
   if (original !== -1) state.origQueue.splice(original, 1);
   if (idx < state.index) state.index--;
+  captureSessionSoon();
+  renderPanel();
+  publishRoomState();
+}
+
+function moveUpNext(idx) {
+  const next=state.index+1;
+  if (!Number.isInteger(idx) || idx<=next || idx>=state.queue.length) return;
+  const [track]=state.queue.splice(idx,1);
+  state.queue.splice(next,0,track);
+  if (!state.shuffle) state.origQueue=state.queue.slice();
+  renderPanel();
+  captureSessionSoon();
+  publishRoomState();
+  prefetchNext();
+}
+
+function clearUpcoming() {
+  // Replace the array so a pending recommendation cannot repopulate it.
+  state.queue=state.queue.slice(0,state.index+1);
+  const retained=new Set(state.queue);
+  state.origQueue=state.origQueue.filter(t=>retained.has(t));
+  state.wave=false;
+  document.body.classList.remove('wave');
+  updateHeroWaveLabel();
+  captureSessionSoon();
   renderPanel();
   publishRoomState();
 }
@@ -1046,7 +1129,6 @@ function addToQueue(track, playNextPos = false) {
     return;
   }
   if (playNextPos) {
-    if(typeof stopMix==='function') stopMix();
     state.queue.splice(state.index + 1, 0, ...batch);
     const current = state.origQueue.indexOf(state.current);
     state.origQueue.splice(current < 0 ? state.origQueue.length : current + 1, 0, ...batch);
@@ -1056,6 +1138,7 @@ function addToQueue(track, playNextPos = false) {
     state.origQueue.push(...batch);
     toast('Добавлено в очередь');
   }
+  captureSessionSoon();
   if (state.panelOpen && state.panelTab === 'queue') renderPanel();
   publishRoomState();
 }
@@ -1074,6 +1157,7 @@ function updatePlayerChrome() {
   $('#pulse-artist').textContent = t ? t.artist : 'Выбери трек';
   setCoverEl($('#pulse-cover'), t?.cover || '');
   if (state.route === 'now') {
+    $('.np')?.style.setProperty('--np-art', cssUrl(t?.cover) || 'none');
     const nt = $('.np-title'), na = $('.np-artist'), nc = $('.np-cover'), nl = $('.np-info [data-like-id]');
     if (nt) nt.title = nt.textContent = t ? t.title : 'Ничего не играет';
     if (na) na.textContent = t ? t.artist : 'Выбери трек';
@@ -1161,12 +1245,12 @@ function bindSlider(el, onChange, onEnd, tipFormatter = null) {
 function setVolume(v) {
   v = Math.max(0, Math.min(1, v));
   audio.volume = v;
-  if(mix) spareAudio.volume=v;
   state.muted = v === 0;
   ytEngine.setVolume(v, state.muted);
   state.store.settings.volume = v;
   if (v > 0) state.prevVol = v;
   setSlider($('#vol'), v * 100);
+  if ($('#np-vol')) setSlider($('#np-vol'), v * 100);
   setSlider($('#pulse-vol'), v * 100);
   syncControlStates();
   saveSettings();
@@ -1174,13 +1258,14 @@ function setVolume(v) {
 
 function highlightCurrentRows() {
   const curId = state.current?.id;
-  $$('.trk[data-id]').forEach(el => {
+  $$('.trk[data-id], .card[data-id]').forEach(el => {
     el.classList.toggle('current', !!curId && el.dataset.id === curId);
   });
 }
 
 /* ---------------------------------------------------------------- lyrics */
 async function fetchLyricsFor(track) {
+  if (track?.id===state.lyricsTrackId && state.lyricsLoading) return;
   if (!track || (track.id === state.lyricsTrackId && state.lyricsData &&
       (track.path || Date.now()-state.lyricsData.checkedAt<60000))) return;
   state.lyricsTrackId = track.id;
@@ -1198,6 +1283,7 @@ async function fetchLyricsFor(track) {
     const data = await bliss.lyrics(track);
     if(data) data.checkedAt=Date.now();
     state.lyricsCache.set(track.id, data);
+    if (state.lyricsCache.size>32) state.lyricsCache.delete(state.lyricsCache.keys().next().value);
     if (state.lyricsTrackId !== track.id) return;
     state.lyricsData = data;
   } catch {
@@ -1229,7 +1315,7 @@ function profileBadges() {
   return (isAdmin() ? '<span class="donor-badge admin-badge">Администратор</span>' : '') + donorBadgeHtml();
 }
 function donorBadgeHtml() {
-  return isDonor() ? '<span class="donor-badge" title="Поддерживает разработку Bliss">◆ Донатер</span>' : '';
+  return isDonor() ? '<span class="donor-badge" title="Поддерживает разработку Nuk">◆ Донатер</span>' : '';
 }
 
 /* Автообновление: баннер сверху при появлении новой версии на GitHub Releases */
@@ -1260,7 +1346,7 @@ function wireUpdater() {
     if (ev.type === 'available') {
       rememberRelease(ev);
       latestVersion = ev.version || '';
-      if (title) title.textContent = `Доступно обновление Bliss ${latestVersion}`;
+      if (title) title.textContent = `Доступно обновление Nuk ${latestVersion}`;
       if (sub) sub.textContent = 'Нажми «Обновить» — новая версия скачается и установится после перезапуска';
       btnDl.hidden = false;
       btnDl.disabled = false;
@@ -1274,7 +1360,7 @@ function wireUpdater() {
       if (sub) sub.textContent = `Скачиваю обновление… ${ev.percent || 0}%`;
     } else if (ev.type === 'downloaded') {
       if (title) title.textContent = `Обновление ${ev.version || latestVersion} готово`;
-      if (sub) sub.textContent = 'Перезапусти Bliss, чтобы установить новую версию';
+      if (sub) sub.textContent = 'Перезапусти Nuk, чтобы установить новую версию';
       btnDl.hidden = true;
       btnInst.hidden = false;
       barWrap.hidden = true;
@@ -1346,18 +1432,19 @@ function lyricsHeaderMarkup(d) {
       ${label ? `<span class="ly-canon">${esc(label)}</span>` : ''}
     </div>
     <div class="ly-head-acts">
-      ${d.synced?.length?'<button class="btn btn-ghost sm" data-action="lyrics-ru" title="Отправить текст в Bliss для перевода на русский">'+(d.translating?'Перевожу…':d.showRu?'Скрыть перевод':'Перевести')+'</button>':''}
-      ${isAdmin()
-        ? `<button class="icon-btn sm" data-action="lyrics-ai" title="Проверить текст и тайминги (ИИ)">${icon('sparkle')}</button>
-           <button class="icon-btn sm" data-action="lyrics-pin" title="Подтвердить и закрепить текст для всех">${icon('check')}</button>`
-        : '<button class="icon-btn sm" data-action="lyrics-report" title="Пожаловаться на текст или тайминг">'+icon('flag')+'</button>'}
+      ${d.synced?.length?'<button class="btn btn-ghost sm" data-action="lyrics-ru" title="Отправить текст в Nuk для перевода на русский">'+(d.translating?'Перевожу…':d.showRu?'Скрыть перевод':'Перевести')+'</button>':''}
+      ${!isAdmin() ? '<button class="icon-btn sm" data-action="lyrics-report" title="Пожаловаться на текст или тайминг">'+icon('flag')+'</button>' : ''}
       <button class="icon-btn sm" data-action="lyrics-search" title="Уточнить песню на Genius">${icon('search')}</button>
-      ${isAdmin() ? `<div class="ly-offset">
+      ${isAdmin() ? `<details class="ly-tools">
+        <summary>Редактирование</summary>
+        <div class="ly-offset">
+        <button class="icon-btn sm" data-action="lyrics-ai" title="Проверить текст и тайминги (ИИ)">${icon('sparkle')}</button>
+        <button class="icon-btn sm" data-action="lyrics-pin" title="Подтвердить и закрепить текст для всех">${icon('check')}</button>
         <button class="icon-btn sm xsmall" data-action="offset-minus" title="Сдвинуть текст на -0.5s">-0.5s</button>
         <span class="ly-offset-val" data-offset-val>${curOffset}s</span>
         <button class="icon-btn sm xsmall" data-action="offset-plus" title="Сдвинуть текст на +0.5s">+0.5s</button>
         <button class="icon-btn sm xsmall" data-action="offset-edit" title="Редактировать тайминги строк">${icon('edit')}</button>
-      </div>` : ''}
+      </div></details>` : ''}
     </div>
   </div>`;
 }
@@ -1553,17 +1640,17 @@ function openLyricEditorModal() {
     return `<div class="ly-edit-row ${flagged.has(i)?'ai-flagged':''}" data-seek="${Number(curT || 0)}" title="Нажмите, чтобы перейти к этой строке" style="display:flex;align-items:center;gap:10px;padding:6px 8px;border-bottom:1px solid var(--line);font-size:13px;cursor:pointer;">
       <span style="width:24px;color:var(--dimmer);">${i + 1}</span>
       <div style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text);">${esc(l.text || '')}</div>
-      <input type="text" class="ly-edit-t" data-idx="${i}" value="${Number(curT || 0).toFixed(3)}" style="width:88px;padding:4px 6px;background:var(--surface-2);border:1px solid var(--line);border-radius:6px;color:var(--text);font-size:12px;">
+      <input type="text" inputmode="decimal" class="ly-edit-t" data-idx="${i}" value="${Number(curT || 0).toFixed(3)}" title="Секунды.миллисекунды, шаг 1 мс" style="width:110px;padding:4px 6px;background:var(--surface-2);border:1px solid var(--line);border-radius:6px;color:var(--text);font-size:12px;">
       <button class="icon-btn sm ly-copy-time" data-time="${Number(curT || 0).toFixed(3)}" title="Скопировать время">⧉</button>
       <span class="ly-edit-sec" style="color:var(--dimmer);font-size:11px;">с</span>
     </div>`;
   }).join('');
-  m.innerHTML = `<div class="modal-box">
+  m.innerHTML = `<div class="modal-box modal-wide ly-timing-editor">
     <div class="picker-head">
       <h3>Редактор таймингов текста</h3>
       <button class="icon-btn sm" id="ly-edit-close" title="Закрыть">${icon('x')}</button>
     </div>
-    <div style="padding:12px;color:var(--dim);font-size:12px;">Правильте время старта каждой строки (в секундах). Изменения применяются мгновенно.</div>
+    <div style="padding:12px;color:var(--dim);font-size:12px;">Укажите время старта каждой строки в миллисекундах. Изменение сразу применяется к текущему плееру.</div>
     <div class="ly-edit-player" style="display:flex;align-items:center;gap:8px;margin:0 12px 10px;padding:8px 10px;border:1px solid var(--line);border-radius:10px;background:var(--surface-2);">
       <button class="btn btn-white sm" id="ly-edit-play">${isPaused() ? '▶' : 'Ⅱ'}</button>
       <span id="ly-edit-now" style="font-variant-numeric:tabular-nums;color:var(--text);font-size:12px;min-width:76px;white-space:nowrap">00:00.000</span>
@@ -1587,8 +1674,8 @@ function openLyricEditorModal() {
     const now = curTime(), duration = curDuration() || 0;
     $('#ly-edit-now', m).textContent = fmt(now);
     $('#ly-edit-duration', m).textContent = fmt(duration);
-    seek.max = String(Math.max(1, Math.round(duration * 10)));
-    seek.value = String(Math.min(Number(seek.max), Math.round(now * 10)));
+    seek.max = String(Math.max(1, Math.round(duration * 1000)));
+    seek.value = String(Math.min(Number(seek.max), Math.round(now * 1000)));
     playBtn.textContent = isPaused() ? '▶' : 'Ⅱ';
   };
   let playerFrame = 0;
@@ -1599,7 +1686,7 @@ function openLyricEditorModal() {
   };
   playerFrame = requestAnimationFrame(animatePlayerTime);
   playBtn.onclick = async () => { await togglePlay(); refreshPlayer(); };
-  seek.oninput = () => seekTo(Number(seek.value) / 10);
+  seek.oninput = () => seekTo(Number(seek.value) / 1000);
   refreshPlayer();
   let dirty = draft.length > 0;
   let draftSaveTimer = 0;
@@ -1613,6 +1700,8 @@ function openLyricEditorModal() {
     saveSettings();
   };
   $$('.ly-edit-t', m).forEach(input => input.addEventListener('input', () => {
+    const idx = Number(input.dataset.idx), ms = Number(input.value.replace(',', '.')) * 1000;
+    if (Number.isFinite(ms) && ms >= 0 && d.synced[idx]) { d.synced[idx].t = ms / 1000; syncLyricTime(); renderLyricsTargets(); }
     dirty = true;
     clearTimeout(draftSaveTimer);
     draftSaveTimer = setTimeout(persistDraft, 250);
@@ -1702,7 +1791,7 @@ function openCheckout(premium) {
     '<button class="plan-card" data-plan="'+id+'" aria-pressed="'+(id==='month')+'"><span>'+p.label+
     '</span><strong>$'+p.price.toFixed(2)+'</strong><small>'+(id==='year'?'Экономия $3.89':'Разовый платёж')+'</small></button>').join('') : '';
   m.innerHTML = `<div class="modal-box">
-    <div class="picker-head"><h3>${premium ? 'Bliss Premium' : 'Поддержать Bliss'}</h3><button class="icon-btn sm" id="sup-close" title="Закрыть">${icon('x')}</button></div>
+    <div class="picker-head"><h3>${premium ? 'Nuk Premium' : 'Поддержать Nuk'}</h3><button class="icon-btn sm" id="sup-close" title="Закрыть">${icon('x')}</button></div>
     ${premium ? `<div class="purchase-intro">Скачивай без лимита и слушай в максимальном качестве источника.</div>
     <div class="plan-grid">${planCards}</div>
     <div class="room-note">${isPremium() ? premiumUntil(state.store.premium) + '. Новый срок добавится к текущему. ' : ''}Без автопродления. Оплата в USDT через CryptoBot.</div>` : `
@@ -1751,7 +1840,7 @@ function openCheckout(premium) {
       if (!btn.isConnected || $('#modal').hidden) return;
       await bliss.openExternal(started.url);
       btn.querySelector('span').textContent = 'Ожидаем оплату…';
-      toast('Счёт открыт. Оставь окно оплаты Bliss открытым до подтверждения платежа.', 4500);
+      toast('Счёт открыт. Оставь окно оплаты Nuk открытым до подтверждения платежа.', 4500);
     } catch (e) {
       if (!btn.isConnected) return;
       await bliss.support.payCancel().catch(() => {});
@@ -1867,7 +1956,7 @@ function openReportModal() {
       <button class="chip" data-kind="timing">Сбитый тайминг</button>
     </div>
     <div style="padding:0 12px"><textarea id="rep-comment" class="set-input" rows="3" placeholder="Комментарий (необязательно): что именно не так?" style="width:100%;resize:vertical"></textarea></div>
-    <div class="room-note">Жалоба сначала уходит на автоматическую ИИ-проверку, затем — в очередь ручной модерации (Настройки → Модерация).</div>
+      <div class="room-note">После автоматической проверки жалобу рассмотрит модератор.</div>
     <div style="display:flex;justify-content:flex-end;gap:8px;padding:10px 12px">
       <button class="btn btn-ghost sm" id="rep-cancel">Отмена</button>
       <button class="btn btn-white sm" id="rep-send">${icon('flag')}<span>Отправить</span></button>
@@ -1895,19 +1984,24 @@ function openReportModal() {
   };
 }
 
+function showLyrics(container,html) {
+  container.innerHTML=html;
+  container.scrollTop=0;
+  container.onwheel=container.ontouchmove=()=>{
+    container.dataset.manualUntil=String(performance.now()+3500);
+  };
+  delete container.dataset.manualUntil;
+}
+
 function renderLyricsTargets() {
   const available=!!state.lyricsData?.synced?.some(line=>line.text?.trim());
   for(const el of $$('.pulse-lyric-blur, #pulse-lyric')) el.style.visibility=available?'':'hidden';
-  const html = lyricsMarkup();
-  if (state.panelOpen && state.panelTab === 'lyrics') {
-    const body = $('#panel-body');
-    body.innerHTML = html;
-    body.onscroll = () => { state.lyricUserScrollAt = performance.now(); };
-  }
-  const npLy = $('.np-lyrics');
-  if (npLy) {
-    npLy.innerHTML = html;
-    npLy.onscroll = () => { state.lyricUserScrollAt = performance.now(); };
+  const panel=state.panelOpen && state.panelTab==='lyrics' && $('#panel-body');
+  const npLy=state.npLyricsOpen && $('.np-lyrics');
+  if (panel || npLy) {
+    const html=lyricsMarkup();
+    if (panel) showLyrics(panel,html);
+    if (npLy) showLyrics(npLy,html);
   }
   if (!state.lyricsData || !state.lyricsData.synced?.length) {
     plyLastIdx = null;
@@ -1938,7 +2032,7 @@ function setOffsetSecAbs(val) {
   offs[trackId] = +Number(val).toFixed(1);
   state.store.settings.offsets = offs;
   for(const label of $$('[data-offset-val]')) label.textContent=offs[trackId].toFixed(1)+'s';
-  state.lyricUserScrollAt=0;
+  state.activeLyricIdx=-1;
   saveSettings();
   syncLyricTime();
 }
@@ -2164,6 +2258,7 @@ function realignAutoSynced(d, samples) {
 
 let plyFillRaf = 0, plyFillLast = '';
 function updatePlyFill(idx) {
+  if (!state.pulseOpen) return;
   const fill = document.querySelector('.ply.slot-now .ply-fill');
   const d = state.lyricsData;
   if (!fill || !d || !d.synced || idx < 0 || idx >= d.synced.length) return;
@@ -2186,6 +2281,8 @@ function plyFillLoop() {
 function syncLyricTime() {
   const d = state.lyricsData;
   if (!d || !d.synced || !d.synced.length) return;
+  if (!state.pulseOpen && !(state.panelOpen && state.panelTab==='lyrics') &&
+      !(state.route==='now' && state.npLyricsOpen) && !d.autoSynced) return;
   const fitted = fitAutoSyncedDuration(d);
   // Apply manually edited timings if any (не пересчитываем каждый кадр — только при смене правок или рефите)
   const trackId = lyricKey();
@@ -2223,11 +2320,12 @@ function syncLyricTime() {
     inPause = true;
   }
 
-  updatePulseLyrics(prevText, curText, nextText, idx);
-  updatePlyFill(idx);
-  if (plyEll) plyEll.classList.toggle('show', inPause);
+  if (state.pulseOpen) {
+    updatePulseLyrics(prevText, curText, nextText, idx);
+    updatePlyFill(idx);
+    if (plyEll) plyEll.classList.toggle('show', inPause);
+  }
 
-  const autoScroll = performance.now() - state.lyricUserScrollAt > 3500;
   for (const container of [state.panelOpen && state.panelTab === 'lyrics' ? $('#panel-body') : null, state.npLyricsOpen ? $('.np-lyrics') : null]) {
     if (!container) continue;
     const nodes = $$('.ly', container);
@@ -2235,24 +2333,32 @@ function syncLyricTime() {
       n.classList.toggle('now', i === idx);
       n.classList.toggle('past', i < idx);
     });
-    if (autoScroll && idx >= 0 && nodes[idx]) {
+    if (!(Number(container.dataset.manualUntil)>performance.now()) && idx >= 0 && nodes[idx]) {
       const target = nodes[idx];
       const top = target.offsetTop - container.clientHeight * 0.42 + target.clientHeight / 2;
-      container.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+      container.scrollTo({ top: Math.max(0, top), behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
     }
   }
 }
 
 /* ----------------------------------------------------------------- panel */
-function setPanel(open, tab = state.panelTab) {
+function setPanel(open, tab = state.panelTab, persist = true) {
+  if (state.route==='now' && open && tab==='lyrics') {
+    if (state.panelOpen) setPanel(false,state.panelTab,false);
+    if (!state.npLyricsOpen) $('#np-ly-btn')?.click();
+    return;
+  }
   state.panelOpen = open;
   state.panelTab = tab;
   document.body.classList.toggle('panel-open', open);
   $$('#panel-tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
   syncControlStates();
   if (open) renderPanel();
-  state.store.settings.lyricsOpen = open;
-  saveSettings();
+  else $('#panel-body').replaceChildren();
+  if (persist && tab==='lyrics') {
+    state.store.settings.lyricsOpen = open;
+    saveSettings();
+  }
 }
 
 function publishRoomState() {
@@ -2373,15 +2479,15 @@ function renderRoomPanel(body) {
   });
 }
 
-function renderPanel() {
+function renderPanel(limit=60) {
   const body = $('#panel-body');
+  body.onwheel=body.ontouchmove=null;
   if (state.panelTab === 'room') {
     renderRoomPanel(body);
     return;
   }
   if (state.panelTab === 'lyrics') {
-    body.innerHTML = lyricsMarkup();
-    body.onscroll = () => { state.lyricUserScrollAt = performance.now(); };
+    showLyrics(body,lyricsMarkup());
     state.activeLyricIdx = -1;
     syncLyricTime();
     return;
@@ -2391,16 +2497,20 @@ function renderPanel() {
     body.innerHTML = `<div class="ly-empty"><div class="glyph">${icon('list')}</div><b>Очередь пуста</b><span>Запусти трек или бесконечную волну</span></div>`;
     return;
   }
-  const upcoming = state.queue.slice(state.index + 1);
+  const count = state.queue.length-state.index-1;
+  const upcoming = state.queue.slice(state.index + 1,state.index + 1 + limit);
   let html = '';
   if (state.current) {
     html += `<div class="q-label">сейчас играет</div>`;
     html += queueRowHtml(state.current, state.index, true);
   }
   const canRecommend = ['yt', 'sc'].includes(state.current?.source);
-  html += `<div class="q-label" style="display:flex;align-items:center;justify-content:space-between"><span>далее${upcoming.length ? ` · ${upcoming.length}` : ''}</span>${canRecommend ? `<button class="ly-sync-btn" data-action="fill-related">Похожие</button>` : ''}</div>`;
+  html += `<div class="q-label q-next"><span>Далее${count ? ` · ${count}` : ''}</span>
+    ${count ? `<button class="ly-sync-btn" id="q-clear">Очистить</button>` : ''}
+    ${canRecommend ? `<button class="ly-sync-btn" data-action="fill-related">Похожие</button>` : ''}</div>`;
   if (upcoming.length) {
     html += `<div class="tracks">${upcoming.map((t, k) => queueRowHtml(t, state.index + 1 + k, false)).join('')}</div>`;
+    if (count>limit) html+='<button class="btn btn-ghost sm" id="q-more">Показать ещё</button>';
   } else {
     const next = state.repeat === 'all' ? 'Список начнётся сначала'
       : state.repeat === 'one' ? 'Повтор текущего трека'
@@ -2408,6 +2518,13 @@ function renderPanel() {
     html += `<div class="ly-empty" style="padding:36px 12px"><span>${next}</span></div>`;
   }
   body.innerHTML = html;
+  $('#q-more',body)?.addEventListener('click',()=>renderPanel(limit+60));
+  $('#q-clear',body)?.addEventListener('click',()=>{
+    const queue=state.queue;
+    confirmModal('Очистить очередь?', 'Текущий трек продолжит играть.', 'Очистить', ()=>{
+      if (queue===state.queue) clearUpcoming();
+    });
+  });
 }
 
 function queueRowHtml(t, qIdx, isCur) {
@@ -2418,6 +2535,7 @@ function queueRowHtml(t, qIdx, isCur) {
       <div class="trk-s">${srcBadge(t)}<span>${esc(t.artist)}</span></div>
     </div>
     <div class="q-item-acts">
+      ${qIdx>state.index+1 ? `<button class="icon-btn sm q-up" data-q-next="${qIdx}" title="Сыграть следующим">${icon('down')}</button>` : ''}
       ${isCur ? '' : `<button class="icon-btn sm q-rm" data-q-rm="${qIdx}" title="Убрать">${icon('x')}</button>`}
       <span class="trk-d">${t.duration ? fmtTime(t.duration) : ''}</span>
     </div>
@@ -2582,13 +2700,13 @@ function renderSideLib() {
   const el = $('#side-lib');
   if (!el) return;
   let html = `
-    <div class="lib-item ${state.route === 'playlist' && state.playlistId === 'likes' ? 'active' : ''}" data-open-pl="likes">
+    <div class="lib-item ${state.route === 'playlist' && state.playlistId === 'likes' ? 'active' : ''}" data-open-pl="likes" title="Любимое">
       <div class="lib-thumb white">${icon('heart')}</div>
       <div><div class="lib-name">Любимое</div><div class="lib-sub">${trackWord(state.store.likes.length)}</div></div>
     </div>`;
   if (state.store.localFiles.length) {
     html += `
-      <div class="lib-item ${state.route === 'playlist' && state.playlistId === 'local' ? 'active' : ''}" data-open-pl="local">
+      <div class="lib-item ${state.route === 'playlist' && state.playlistId === 'local' ? 'active' : ''}" data-open-pl="local" title="Мои файлы">
         <div class="lib-thumb">${icon('folder')}</div>
         <div><div class="lib-name">Мои файлы</div><div class="lib-sub">${trackWord(state.store.localFiles.length)}</div></div>
       </div>`;
@@ -2597,7 +2715,7 @@ function renderSideLib() {
   for (const pl of pinnedIds().map(findRemote).filter(Boolean)) {
     const cov = pl.cover || (pl.tracks || []).find(t => t.cover)?.cover || '';
     html += `
-      <div class="lib-item ${state.route === 'playlist' && state.playlistId === pl.id ? 'active' : ''}" data-open-pl="${esc(pl.id)}">
+      <div class="lib-item ${state.route === 'playlist' && state.playlistId === pl.id ? 'active' : ''}" data-open-pl="${esc(pl.id)}" title="${esc(pl.title)}">
         <div class="lib-thumb" ${cov ? `style="background-image:${cssUrl(cov)}"` : ''}>${cov ? '' : icon('stack')}</div>
         <div><div class="lib-name">${esc(pl.title)}</div><div class="lib-sub">${trackWord((pl.tracks || []).length)}</div></div>
         <button class="lib-play" data-play-pl="${esc(pl.id)}" title="Играть">${icon('play')}</button>
@@ -2609,14 +2727,14 @@ function renderSideLib() {
     const inFolder = state.store.playlists.filter(p => (p.folder || '') === folder);
     if (folder) {
       const closed = state.closedFolders?.has(folder);
-      html += `<div class="lib-folder-head" data-folder="${esc(folder)}">${icon('folder')}<span>${esc(folder)}</span><small>${trackWord(inFolder.length)}</small></div>`;
+      html += `<div class="lib-folder-head" data-folder="${esc(folder)}" title="${esc(folder)}">${icon('folder')}<span>${esc(folder)}</span><small>${trackWord(inFolder.length)}</small></div>`;
       if (closed) continue;
     }
     for (const pl of inFolder) {
       const pts = playlistTracks(pl);
       const cov = pts.find(t => t.cover)?.cover || '';
       html += `
-      <div class="lib-item ${state.route === 'playlist' && state.playlistId === pl.id ? 'active' : ''}" data-open-pl="${esc(pl.id)}">
+      <div class="lib-item ${state.route === 'playlist' && state.playlistId === pl.id ? 'active' : ''}" data-open-pl="${esc(pl.id)}" title="${esc(pl.name)}">
         <div class="lib-thumb" ${cov ? `style="background-image:${cssUrl(cov)}"` : ''}>${cov ? '' : icon('stack')}</div>
         <div><div class="lib-name">${esc(pl.name)}</div><div class="lib-sub">${trackWord(pts.length)}</div></div>
       </div>`;
@@ -2626,10 +2744,13 @@ function renderSideLib() {
 }
 
 function syncNavActive() {
-  $$('.side-nav a, .side-bottom a, #tabbar button').forEach(el => {
+  $$('#sidebar button[data-go], #tabbar button').forEach(el => {
     const g = el.dataset.go;
     if (!g) return;
-    el.classList.toggle('active', g === state.route || (g === 'library' && state.route === 'playlist'));
+    const active = g === state.route || (g === 'library' && state.route === 'playlist');
+    el.classList.toggle('active', active);
+    if (active) el.setAttribute('aria-current', 'page');
+    else el.removeAttribute('aria-current');
   });
 }
 
@@ -2657,125 +2778,160 @@ function trackRowHtml(t, i, { big = false, ctx = '' } = {}) {
 
 function cardHtml(t, i, ctx) {
   state.currentTracksMap.set(t.id, t);
-  return `<div class="card" data-card-idx="${i}" data-ctx="${esc(ctx)}">
-    <div class="card-img ${t.cover ? '' : 'cover-ph'}" ${t.cover ? `style="background-image:${cssUrl(t.cover)}"` : ''}>
-      ${t.cover ? '' : icon('disc')}
-      <button class="play-btn" type="button">${icon('play')}</button>
-    </div>
-    <div class="card-t">${esc(t.title)}</div>
-    <div class="card-s">${esc(t.artist)}</div>
-  </div>`;
+  return `<button class="card ${state.current?.id === t.id ? 'current' : ''}" data-id="${esc(t.id)}" data-card-idx="${i}" data-ctx="${esc(ctx)}" title="${esc(t.title)} — ${esc(t.artist)}">
+    ${coverHtml(t.cover, 'card-img')}
+    <span class="card-text"><b>${esc(t.title)}</b><small>${esc(t.artist)}</small></span>
+    <span class="card-control">${icon('play')}${icon('pause')}</span>
+  </button>`;
 }
 
 function registerCtx(name, list) {
   state.listContexts[name] = list;
 }
 
+// Queue the complete collection, but only build the rows the user has requested.
+function trackPage(ctx, offset=0) {
+  const tracks=state.listContexts[ctx];
+  const end=Math.min(offset+80,tracks.length);
+  const rows=tracks.slice(offset,end).map((t,i)=>trackRowHtml(t,offset+i,{ctx})).join('');
+  return rows+(end<tracks.length ? `<button class="btn btn-ghost sm more-tracks" data-more-tracks="${esc(ctx)}" data-offset="${end}">Показать ещё · ${end} из ${tracks.length}</button>` : '');
+}
+
 /* ---------------------------------------------------------- scene cleanup */
 function cleanupViewVisuals() {
-  cancelAnimationFrame(state.homeRaf);
-  state.homeRaf = 0;
-  if (state.homeScene) { state.homeScene.dispose(); state.homeScene = null; }
+  if (state.homeSilk) { state.homeSilk.stop(); state.homeSilk = null; }
   if (state.coverRing) { state.coverRing.stop(); state.coverRing = null; }
 }
 
+function startViewVisuals() {
+  if (state.pulseOpen) return;
+  const silk=$('.home-wave > svg path'), ring=$('#np-ring');
+  if (silk && !state.homeSilk) state.homeSilk=createHomeSilk(silk,()=>isPaused()?0:getFreq().level);
+  if (ring && !state.npLyricsOpen && !state.coverRing) state.coverRing=createCoverRing(ring,getFreq);
+}
+
 function updateHeroWaveLabel() {
-  const b = $('#hero-wave-title'), s = $('#hero-wave-sub');
-  if (!b || !s) return;
-  if (state.wave && !isPaused()) {
-    b.textContent = 'Пауза';
-    s.textContent = state.current ? `Играет: ${state.current.title}` : 'Бесконечный поток активен';
-  } else {
-    b.textContent = state.wave ? 'Продолжить волну' : 'Запустить волну';
-    s.textContent = 'Бесконечный поток по твоему вкусу';
-  }
+  const btn = $('#hero-wave-btn');
+  if (!btn) return;
+  const active = state.wave && state.current;
+  const playing = active && !isPaused();
+  btn.setAttribute('aria-label', playing ? 'Приостановить волну' : active ? 'Продолжить волну' : 'Запустить волну');
+  $('.play-btn', btn).innerHTML = icon(playing ? 'pause' : 'play');
+  $('small', btn).textContent = active ? state.current.title : 'Микс по твоему вкусу';
 }
 
 /* ----------------------------------------------------------------- views */
 function go(route, opts = {}) {
+  if (route==='now' && state.route!=='now') {
+    state.beforeNow={route:state.route, scroll:$('#view').scrollTop, panel:state.panelOpen, tab:state.panelTab};
+    if (state.panelOpen) setPanel(false,state.panelTab,false);
+  }
+  const leavingNow=state.route==='now' && route!=='now';
+  if (leavingNow && state.panelOpen) setPanel(false,state.panelTab,false);
   if (route === 'playlist' && opts.playlistId) state.playlistId = opts.playlistId;
   state.route = route;
   document.body.classList.toggle('np-open', route === 'now');
-  cleanupViewVisuals();
   syncNavActive();
   renderSideLib();
   renderView();
+  if (leavingNow && state.beforeNow?.route===route) {
+    $('#view').scrollTop=state.beforeNow.scroll;
+    if(state.beforeNow.panel) setPanel(true,state.beforeNow.tab,false);
+  }
   if (route === 'search') {
-    setTimeout(() => $('#search-input')?.focus(), 40);
+    $('#search-input')?.focus({ preventScroll: true });
   }
 }
 
 function renderView() {
+  cleanupViewVisuals();
+  resetTrackLists();
   const view = $('#view');
+  const scrollTop = state.route === 'settings' && $('.settings-section', view) ? view.scrollTop : 0;
   if (state.route === 'home') renderHome(view);
   else if (state.route === 'search') renderSearch(view);
   else if (state.route === 'now') renderNow(view);
   else if (state.route === 'library') renderLibrary(view);
   else if (state.route === 'playlist') renderPlaylist(view);
   else if (state.route === 'settings') renderSettings(view);
-  view.scrollTop = 0;
+  view.scrollTop = scrollTop;
 }
 
 /* HOME */
+function resetTrackLists() {
+  state.listContexts = {};
+  for (const id of state.currentTracksMap.keys()) {
+    if (!state.selTracks.has(id) && id !== state.current?.id) state.currentTracksMap.delete(id);
+  }
+}
+
+function personalHtml() {
+  const {favourites, picks} = personalShelves(state.store, state.cachedIds);
+  const mixes = picks.map(({title,icon:mark,tracks},i) => {
+    registerCtx(`pick-${i}`,tracks);
+    return `<button class="pick" data-play-list="pick-${i}" title="Играть: ${esc(title)}">
+      <span class="pick-mark">${icon(mark)}</span>
+      <span class="card-text"><b>${esc(title)}</b><small>${trackWord(tracks.length)}</small></span>
+      ${icon('play')}
+    </button>`;
+  });
+  const artists = favourites.map(({name,cover,tracks},i) => {
+    registerCtx(`artist-${i}`,tracks);
+    return `<button class="artist" data-play-list="artist-${i}" title="Играть: ${esc(name)}">
+      ${coverHtml(cover,'artist-cover','user')}<span>${esc(name)}</span>
+    </button>`;
+  });
+  return `${mixes.length ? `<div class="h2">Для тебя</div><div class="picks">${mixes.join('')}</div>` : ''}
+    ${artists.length ? `<div class="h2">Любимые исполнители<button class="more" data-open-lib="artists">Все</button></div>
+    <div class="favourites">${artists.join('')}</div>` : ''}`;
+}
+
 function renderHome(root) {
-  const hist = state.store.history.slice(0, 12);
-  const locals = state.store.localFiles.slice(0, 12);
-  registerCtx('home-hist', hist);
-  registerCtx('home-trend', state.trending);
-  registerCtx('home-local', locals);
+  const { history, likes, localFiles } = state.store;
+  const pinned = pinnedIds().map(findRemote).filter(Boolean);
+  const [tab, title, tracks] = history.length ? ['history', 'Недавно слушали', history]
+    : likes.length ? ['likes', 'Любимое', likes] : ['local', 'Мои файлы', localFiles];
+  registerCtx('home-picks', tracks);
+  root.innerHTML = `<div class="view home">
+    <button class="home-wave" id="hero-wave-btn">
+      <span class="play-btn"></span>
+      <span><b>Твоя волна</b><small></small></span>
+      <svg viewBox="0 0 420 100" preserveAspectRatio="none" aria-hidden="true"><path/></svg>
+    </button>
 
-  root.innerHTML = `<div class="view">
-    <section class="hero">
-      <canvas id="hero-canvas"></canvas>
-      <div class="hero-txt">
-        <div class="eyebrow">поток дня</div>
-        <h1 class="hero-title">Твоя <em>волна</em></h1>
-        <p class="hero-desc">Бесконечный микс из YouTube, SoundCloud и твоей коллекции. Живой тор дышит в такт каждой частоте.</p>
-        <div class="hero-act">
-          <button class="play-btn" id="hero-wave-btn" title="Волна"><span class="hero-ring"></span>${icon('play').replace('class="i"', 'class="i ic-play"')}${icon('pause').replace('class="i"', 'class="i ic-pause"')}<span class="spinner"></span></button>
-          <div><b id="hero-wave-title">Запустить волну</b><small id="hero-wave-sub">Бесконечный поток по твоему вкусу</small></div>
-        </div>
+    ${tracks.length ? `
+      <div class="h2">${title}<button class="more" data-open-lib="${tab}">${tab === 'history' ? 'Вся история' : 'Открыть все'}</button></div>
+      <div class="cards">${tracks.slice(0, 6).map((t, i) => cardHtml(t, i, 'home-picks')).join('')}</div>
+    ` : `
+      <div class="home-start">
+        <button class="btn btn-white" data-go="search">${icon('search')}Найти музыку</button>
+        <button class="btn btn-ghost" data-action="import">${icon('import')}Добавить файлы</button>
       </div>
-    </section>
+    `}
 
-    ${remotePlaylists().length ? `
+    ${personalHtml()}
+    ${pinned.length ? `
       <div class="h2">Закреплённые</div>
-      <div class="pl-cards">${pinnedIds().map(findRemote).filter(Boolean).map(pl => plCardHtml(pl, true)).join('')}</div>
+      <div class="pl-cards">${pinned.map(pl => plCardHtml(pl, true)).join('')}</div>
     ` : ''}
 
-    ${hist.length ? `
-      <div class="h2">Недавно слушали<button class="more" data-open-lib="history">Вся история</button></div>
-      <div class="cards">${hist.map((t, i) => cardHtml(t, i, 'home-hist')).join('')}</div>
-    ` : ''}
+    ${state.store.settings.sources?.sc !== false ? `
+      <div class="h2">Сейчас популярно<button class="more" id="refresh-trend">Обновить</button></div>
+      <div id="home-trend-box">${trendingHtml()}</div>` : ''}
 
-    <div class="h2">Для тебя<button class="more" id="refresh-trend">Обновить</button></div>
-    <div id="home-trend-box">${trendingHtml()}</div>
-
-    ${locals.length ? `
-      <div class="h2">Локальные файлы<button class="more" data-open-lib="local">Открыть все</button></div>
-      <div class="cards">${locals.map((t, i) => cardHtml(t, i, 'home-local')).join('')}</div>
-    ` : ''}
   </div>`;
 
+  startViewVisuals();
   updateHeroWaveLabel();
-  const canvas = $('#hero-canvas');
-  if (canvas) {
-    state.homeScene = createTorusScene(canvas, { distance: 6.1, tiltX: 1.04, tiltZ: -0.32 });
-    let tickN = 0;
-    const tick = () => {
-      if (!state.homeScene) return;
-      const every = document.body.classList.contains('lowperf') ? 3 : 1;
-      if (!state.pulseOpen && (++tickN % every === 0)) state.homeScene.setLevel(getFreq().level);
-      state.homeRaf = requestAnimationFrame(tick);
-    };
-    state.homeRaf = requestAnimationFrame(tick);
-  }
   $('#hero-wave-btn')?.addEventListener('click', () => {
     if (state.wave && state.current) togglePlay();
     else startWave();
   });
   $('#refresh-trend')?.addEventListener('click', () => loadTrending(true));
-  if (!state.trending.length && !state.trendingLoading && !state.trendingErr) loadTrending();
+  $('#home-trend-box')?.addEventListener('click', e => {
+    if (e.target.closest('#retry-trend')) loadTrending(true);
+  });
+  if ($('#home-trend-box') && !state.trending.length && !state.trendingLoading && !state.trendingErr) loadTrending();
 }
 
 function trendingHtml() {
@@ -2790,9 +2946,15 @@ function trendingHtml() {
   return `<div class="empty"><div class="glyph">${icon('wave')}</div><b>Подбираю треки под твой вайб…</b></div>`;
 }
 
-async function loadTrending(force = false) {
-  if (state.trendingLoading) return;
+let pendingTrending;
+function loadTrending(force = false) {
+  if (pendingTrending) return pendingTrending;
   if (state.trending.length && !force) return;
+  pendingTrending = fetchTrending(force).finally(() => { pendingTrending = null; });
+  return pendingTrending;
+}
+
+async function fetchTrending(force) {
   state.trendingLoading = true;
   state.trendingErr = '';
   const box = $('#home-trend-box');
@@ -2809,7 +2971,6 @@ async function loadTrending(force = false) {
     const b = $('#home-trend-box');
     if (b) {
       b.innerHTML = trendingHtml();
-      $('#retry-trend')?.addEventListener('click', () => loadTrending(true));
     }
   }
 }
@@ -2823,6 +2984,12 @@ function cancelSearch() {
   state.searchLoading = false;
 }
 function renderSearch(root) {
+  const sources = [['all', 'Все'], ['yt', 'YouTube'], ['sc', 'SoundCloud'], ['local', 'Мои файлы']]
+    .filter(([id]) => state.store.settings.sources?.[id] !== false);
+  if (!sources.some(([id])=>id===state.searchSource)) {
+    state.searchSource='all';
+    state.searchResults=[];
+  }
   root.innerHTML = `<div class="view">
     <div class="h1">Поиск</div>
     <div class="search-box">
@@ -2831,7 +2998,7 @@ function renderSearch(root) {
       <button class="search-clear" id="search-clear" ${state.searchQuery ? '' : 'hidden'} title="Очистить">${icon('x')}</button>
     </div>
     <div class="chips" id="search-chips">
-      ${[['all', 'Все'], ['yt', 'YouTube'], ['sc', 'SoundCloud'], ['local', 'Мои файлы']].map(([id, label]) =>
+      ${sources.map(([id, label]) =>
         `<button class="chip ${state.searchSource === id ? 'active' : ''}" data-src="${id}">${label}</button>`
       ).join('')}
     </div>
@@ -2841,6 +3008,7 @@ function renderSearch(root) {
   const input = $('#search-input');
   const clearBtn = $('#search-clear');
   input.addEventListener('input', () => {
+    resetTrackLists();
     state.searchQuery = input.value;
     clearBtn.hidden = !state.searchQuery;
     cancelSearch();
@@ -2883,11 +3051,13 @@ function renderSearch(root) {
 function searchBodyHtml() {
   if (state.searchLoading) return Array(6).fill('<div class="skel"></div>').join('');
   if (!state.searchQuery.trim()) {
-    const recent = state.store.history.slice(0, 8);
+    const recent = state.store.history.filter(t=>state.searchSource==='all'||t.source===state.searchSource).slice(0, 8);
+    const suggestions = [...new Set(recent.map(t=>t.artist).filter(Boolean))].slice(0,5);
+    if (!suggestions.length && state.searchSource!=='local') suggestions.push(...QUICK_SEARCHES);
     registerCtx('search-hist', recent);
     return `
-      <div class="h2" style="margin-top:12px">Попробуй найти</div>
-      <div class="chips">${QUICK_SEARCHES.map(q => `<button class="chip" data-quick-q="${esc(q)}">${esc(q)}</button>`).join('')}</div>
+      ${suggestions.length ? `<div class="chips">${suggestions.map(q => `<button class="chip" data-quick-q="${esc(q)}">${esc(q)}</button>`).join('')}</div>` : ''}
+      ${state.searchSource==='local'&&!state.store.localFiles.length ? '<button class="btn btn-ghost" data-action="import">Добавить файлы</button>' : ''}
       ${recent.length ? `<div class="h2">Недавно слушали</div><div class="tracks">${recent.map((t, i) => trackRowHtml(t, i, { ctx: 'search-hist' })).join('')}</div>` : ''}
     `;
   }
@@ -2898,7 +3068,7 @@ function searchBodyHtml() {
     return `<div class="empty"><div class="glyph">${icon('search')}</div><b>Ничего не найдено</b><span>Попробуй другой запрос или источник</span></div>`;
   }
   registerCtx('search-res', state.searchResults);
-  return `<div class="tracks">${state.searchResults.map((t, i) => trackRowHtml(t, i, { ctx: 'search-res' })).join('')}</div>`;
+  return `<div class="tracks">${trackPage('search-res')}</div>`;
 }
 
 async function searchSources(q,source,preview,scope='main'){
@@ -2931,10 +3101,9 @@ async function runSearch() {
   const body = $('#search-body');
   if (body) body.innerHTML = searchBodyHtml();
 
-  const ql = q.toLowerCase();
-  const localHits = state.store.localFiles.filter(t =>
-    (t.title || '').toLowerCase().includes(ql) || (t.artist || '').toLowerCase().includes(ql)
-  );
+  const localHits = state.searchSource === 'local' || state.searchSource === 'all'
+    ? matchingTracks(state.store.localFiles,q)
+    : [];
 
   if (state.searchSource === 'local') {
     state.searchResults = localHits;
@@ -2984,15 +3153,16 @@ function renderNow(root) {
   const cur = curTime();
   root.innerHTML = `<div class="np ${state.npLyricsOpen ? 'lyrics-open' : ''}">
     <div class="np-top">
-      <button class="icon-btn" data-go="home">${icon('back')}</button>
-      <div class="eyebrow">сейчас играет</div>
-      <button class="icon-btn" id="np-more">${icon('more')}</button>
+      <button class="icon-btn" id="np-close" title="Свернуть (Esc)">${icon('down')}</button>
+      <div class="eyebrow">Сейчас играет</div>
+      <button class="icon-btn" id="np-more" title="Действия с треком">${icon('more')}</button>
     </div>
     <div class="np-stage">
       <canvas id="np-ring"></canvas>
       ${coverHtml(t?.cover || '', 'np-cover')}
-      <div class="np-lyrics">${lyricsMarkup()}</div>
+      <div class="np-lyrics"></div>
     </div>
+    <div class="np-controls">
     <div class="np-info">
       <div>
         <div class="np-title" title="${esc(t?.title)}">${esc(t ? t.title : 'Ничего не играет')}</div>
@@ -3010,19 +3180,37 @@ function renderNow(root) {
       <button class="play-btn" data-ctl="play" title="Играть">${icon('play').replace('class="i"', 'class="i ic-play"')}${icon('pause').replace('class="i"', 'class="i ic-pause"')}<span class="spinner"></span></button>
       <button class="icon-btn" data-ctl="next" title="Далее">${icon('next')}</button>
       <button class="icon-btn" data-ctl="repeat" title="Повтор">${icon('repeat')}<b class="rep1">1</b></button>
-      <button class="icon-btn ctl-speed" data-ctl="speed" title="Скорость воспроизведения">1x</button>
     </div>
     <div class="np-tools">
-      <button class="icon-btn ${state.npLyricsOpen ? 'on' : ''}" id="np-ly-btn" title="Текст">${icon('quote')}</button>
-      <button class="icon-btn" data-pop="sleep" title="Таймер сна">${icon('moon')}</button>
-      <button class="icon-btn" id="np-wave-btn" title="Похожие">${icon('sparkle')}</button>
-      <button class="icon-btn" data-pop="eq" title="Эквалайзер">${icon('eq')}</button>
+      <button class="icon-btn ${state.npLyricsOpen ? 'on' : ''}" id="np-ly-btn" title="Текст" aria-pressed="${state.npLyricsOpen}">${icon('quote')}</button>
+      <button class="icon-btn" data-panel="queue" title="Очередь">${icon('list')}</button>
+      <button class="icon-btn" id="np-wave-btn" title="Волна по треку">${icon('wave')}</button>
       <button class="icon-btn" data-action="pulse" title="Пульс">${icon('pulse')}</button>
+      <button class="icon-btn" data-pop="player" title="Настройки звука" aria-controls="popover" aria-expanded="false">${icon('eq')}</button>
+    </div>
+    <div class="vol"><button class="icon-btn" id="np-vol-btn" title="Выключить звук">${icon('vol')}</button>
+      <div class="slider" id="np-vol"><i class="fill"></i><i class="knob"></i></div>
+    </div>
     </div>
   </div>`;
 
-  const ringCanvas = $('#np-ring');
-  if (ringCanvas) state.coverRing = createCoverRing(ringCanvas, getFreq);
+  $('.np').style.setProperty('--np-art',cssUrl(t?.cover)||'none');
+  $('#np-close').onclick=()=>go(state.beforeNow?.route||'home');
+  $('#np-vol-btn').onclick=()=>$('#vol-btn').click();
+  setSlider($('#np-vol'),audio.volume*100);
+  bindSlider($('#np-vol'),setVolume,setVolume);
+  function syncStage() {
+    if (state.npLyricsOpen) {
+      state.coverRing?.stop();
+      state.coverRing=null;
+      if (state.current) fetchLyricsFor(state.current);
+      renderLyricsTargets();
+    } else {
+      $('.np-lyrics').replaceChildren();
+      startViewVisuals();
+    }
+  }
+  syncStage();
   const npSeek = $('#np-seek');
   bindSlider(npSeek, v => {
     state.seeking = true;
@@ -3035,10 +3223,8 @@ function renderNow(root) {
     state.npLyricsOpen = !state.npLyricsOpen;
     $('.np')?.classList.toggle('lyrics-open', state.npLyricsOpen);
     $('#np-ly-btn')?.classList.toggle('on', state.npLyricsOpen);
-    if (state.npLyricsOpen) {
-      if (state.current) fetchLyricsFor(state.current);
-      renderLyricsTargets();
-    }
+    $('#np-ly-btn').setAttribute('aria-pressed',String(state.npLyricsOpen));
+    syncStage();
   });
   $('#np-wave-btn')?.addEventListener('click', () => state.current ? startWave(state.current) : startWave());
   $('#np-more')?.addEventListener('click', e => state.current && openTrackMenu(state.current, e.currentTarget));
@@ -3063,13 +3249,10 @@ function renderLibrary(root) {
   root.innerHTML = `<div class="view">
     <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
       <div class="h1" style="margin-bottom:8px">Медиатека</div>
-      <div class="set-actions">
-        <button class="btn btn-ghost sm" data-action="import">${icon('import')}<span>Импорт</span></button>
-        <button class="btn btn-white sm" data-action="new-playlist">${icon('plus')}<span>Плейлист</span></button>
-      </div>
+      <button class="btn btn-ghost sm" data-action="import">${icon('import')}<span>Добавить файлы</span></button>
     </div>
     <div class="lib-tabs">
-      ${[['playlists', 'Плейлисты'], ['likes', 'Любимое'], ['local', 'Локальные'], ['history', 'История'], ['artists', 'Артисты']].map(([id, label]) =>
+      ${[['playlists', 'Плейлисты'], ['likes', 'Любимое'], ['local', 'Мои файлы'], ['history', 'История'], ['artists', 'Исполнители']].map(([id, label]) =>
         `<button class="${state.libTab === id ? 'active' : ''}" data-lib-tab="${id}">${label}</button>`
       ).join('')}
     </div>
@@ -3096,12 +3279,14 @@ function libBodyHtml() {
         <button class="icon-btn" data-add-to-pl="likes" title="Добавить треки">${icon('plus')}</button>
         <button class="play-btn" data-play-pl="likes" title="Играть">${icon('play')}</button>
       </div>`,
-      ...state.store.playlists.map(pl => `<div class="pl-card" data-open-pl="${esc(pl.id)}">
-        ${stackImgHtml(playlistTracks(pl), 'stack')}
-        <div class="grow"><b>${esc(pl.name)}</b><small>${trackWord(playlistTracks(pl).length)}</small></div>
+      ...state.store.playlists.map(pl => {
+        const tracks=playlistTracks(pl);
+        return `<div class="pl-card" data-open-pl="${esc(pl.id)}">
+        ${stackImgHtml(tracks, 'stack')}
+        <div class="grow"><b>${esc(pl.name)}</b><small>${trackWord(tracks.length)}</small></div>
         <button class="icon-btn" data-add-to-pl="${esc(pl.id)}" title="Добавить треки">${icon('plus')}</button>
         <button class="play-btn" data-play-pl="${esc(pl.id)}" title="Играть">${icon('play')}</button>
-      </div>`),
+      </div>`; }),
       ...remotePlaylists().map(pl => plCardHtml(pl, true)),
       `<div class="pl-card pl-add-card" data-action="new-playlist">
         <div>${icon('plus')}<div style="font-weight:700;margin-top:6px">Создать плейлист</div></div>
@@ -3112,7 +3297,7 @@ function libBodyHtml() {
   if (state.libTab === 'likes') {
     if (!state.store.likes.length) return `<div class="empty"><div class="glyph">${icon('heart')}</div><b>Пока пусто</b><span>Нажимай на сердце у любимых треков</span></div>`;
     registerCtx('lib-likes', state.store.likes);
-    return `<div class="tracks">${state.store.likes.map((t, i) => trackRowHtml(t, i, { ctx: 'lib-likes' })).join('')}</div>`;
+    return `<div class="tracks">${trackPage('lib-likes')}</div>`;
   }
   if (state.libTab === 'local') {
     if (!state.store.localFiles.length) {
@@ -3120,7 +3305,7 @@ function libBodyHtml() {
     }
     registerCtx('lib-local', state.store.localFiles);
     return `<div class="set-actions" style="margin-bottom:14px"><button class="btn btn-ghost sm" data-action="import-files">Добавить файлы</button><button class="btn btn-ghost sm" data-action="import-folder">Добавить папку</button></div>
-      <div class="tracks">${state.store.localFiles.map((t, i) => trackRowHtml(t, i, { ctx: 'lib-local' })).join('')}</div>`;
+      <div class="tracks">${trackPage('lib-local')}</div>`;
   }
   if (state.libTab === 'history') {
     if (!state.store.history.length) return `<div class="empty"><div class="glyph">${icon('clock')}</div><b>История пуста</b><span>Здесь появятся прослушанные треки</span></div>`;
@@ -3207,7 +3392,7 @@ function renderPlaylist(root) {
       </div>
     </div>
     ${tracks.length
-      ? `<div class="tracks">${tracks.map((t, i) => trackRowHtml(t, i, { ctx: 'pl-' + pl.id })).join('')}</div>`
+      ? `<div class="tracks">${trackPage('pl-'+pl.id)}</div>`
       : `<div class="empty"><div class="glyph">${icon(pl.icon || 'stack')}</div><b>Плейлист пуст</b><span>Найди песни через поиск или перенеси из других плейлистов</span>${!pl.remote && pl.id !== 'local' ? `<button class="btn btn-white sm" id="pl-empty-add" style="margin-top:6px">${icon('plus')}<span>Добавить треки</span></button>` : ''}</div>`}
   </div>`;
 
@@ -3269,9 +3454,13 @@ function accountsHtml() {
   };
 
   const rows = [
-    row('discord', 'Discord', 'Вход в Bliss: аватар, никнейм и сохранённая сессия'),
+    row('discord', 'Discord', 'Вход в Nuk: аватар, никнейм и сохранённая сессия'),
     row('google', 'YouTube', 'Плейлисты и лайкнутые видео из Google-аккаунта')
   ];
+  if (a.discord) rows.push(`<div class="set-row"><b>Защита профиля</b><div class="set-actions">
+    <button class="btn btn-ghost sm" data-action="set-pin">${icon('lock')}PIN профиля</button>
+    ${state.store.accessConfigured?'<button class="btn btn-ghost sm" data-action="logout-all">Выйти на всех устройствах</button>':''}
+  </div></div>`);
   // SoundCloud без ключей в сборке не показываем мёртвой кнопкой — строка появляется, когда сервис подключён или ключи внедрены.
   if (a.soundcloud || keys.soundcloud) rows.push(row('soundcloud', 'SoundCloud', 'Плейлисты и лайкнутые треки SoundCloud'));
 
@@ -3458,25 +3647,27 @@ async function syncLibrary(mode){
 }
 function renderSettings(root) {
   const s = state.store.settings;
+  const expanded = $$('details[open]', root).map(section => section.id);
   root.innerHTML = `<div class="view">
     <div class="h1">Настройки</div>
 
-    <div class="h2" style="margin-top:8px">Аккаунты</div>
+    <details class="settings-section" id="settings-accounts">
+      <summary>${icon('user')}<span>Аккаунты и безопасность</span>${icon('down')}</summary>
     <div class="set-group" id="acct-group">${accountsHtml()}</div>
-
-    <div class="h2">Поддержка и Premium</div>
+    </details>
+    <details class="settings-section" id="settings-updates">
+      <summary>${icon('download')}<span>Версия и обновления</span>${icon('down')}</summary>
     <div class="set-group">
       <div class="set-row">
-        <div><b>Донатер ${donorBadgeHtml()}</b><small id="set-support-info">Загрузка…</small></div>
-        <button class="btn btn-white sm" id="set-support-open">${icon('heart')}<span>Пожертвовать на создание проекта</span></button>
-      </div>
-      <div class="set-row">
-        <div><b>Premium ${isPremium() ? '<span class="donor-badge">★ Активна</span>' : ''}</b><small id="set-premium-info">Загрузка статуса…</small></div>
-        <button class="btn btn-ghost sm" id="set-premium-open">${icon('crown')}<span>${isPremium() ? (state.store.premium.expiresAt ? 'Продлить' : 'Активна') : 'Оформить'}</span></button>
+        <div><b>Nuk <span id="set-version">v${esc(appVersion)}</span></b><small id="update-result" aria-live="polite">Версия для Windows</small></div>
+        <div class="set-actions">
+          <button class="btn btn-ghost sm" id="set-update-check">Проверить обновления</button>
+        </div>
       </div>
     </div>
-
-    <div class="h2">Оформление</div>
+    </details>
+    <details class="settings-section" id="settings-appearance">
+      <summary>${icon('sparkle')}<span>Внешний вид</span>${icon('down')}</summary>
     <div class="set-group">
       <div class="set-row">
         <b>Тема плеера</b>
@@ -3491,32 +3682,10 @@ function renderSettings(root) {
         ${Object.entries(accents).map(([key,[name,dark,light]])=>`<button data-accent-choice="${key}" title="${name}" aria-label="${name}" style="--dark:${dark};--light:${light}"></button>`).join('')}
       </div>
     </div></div>
-    ${controls(s,accountKey(),state.store.cloudEnabled)}
-    <div class="h2">Источники</div>
-    <div class="set-group">
-      <div class="set-row">
-        <div><b>YouTube</b><small>Поиск и стриминг музыки из YouTube</small></div>
-        <button class="toggle ${s.sources?.yt !== false ? 'on' : ''}" data-set-toggle="yt"></button>
-      </div>
-      <div class="set-row">
-        <div><b>SoundCloud</b><small>Поиск, тренды и рекомендации SoundCloud</small></div>
-        <button class="toggle ${s.sources?.sc !== false ? 'on' : ''}" data-set-toggle="sc"></button>
-      </div>
-      <div class="set-row">
-        <div><b>Фоновый плеер YouTube (WebView)</b><small>Мгновенно запускать видео в фоне с передачей управления и параллельно кэшировать для оффлайна</small></div>
-        <button class="toggle ${s.ytWebview !== false ? 'on' : ''}" data-set-toggle="ytWebview"></button>
-      </div>
-      <div class="set-row">
-        <div><b>Автоволна</b><small>Автоматически подбирать похожие треки в конце очереди</small></div>
-        <button class="toggle ${s.autoWave !== false ? 'on' : ''}" data-set-toggle="autoWave"></button>
-      </div>
-      <div class="set-row">
-        <div><b>Статус в Discord</b><small>Показывать слушаемый трек в профиле Discord (Rich Presence)</small></div>
-        <button class="toggle ${s.discordRpc !== false ? 'on' : ''}" data-set-toggle="discordRpc"></button>
-      </div>
-    </div>
-
-    <div class="h2">Звук</div>
+    ${appearanceControls(s)}
+    </details>
+    <details class="settings-section" id="settings-sound">
+      <summary>${icon('eq')}<span>Звук и воспроизведение</span>${icon('down')}</summary>
     <div class="set-group">
       <div class="set-row">
         <div><b>15-полосный эквалайзер</b><small id="eq-summary">${esc(eqSummary(s.eq))}</small></div>
@@ -3529,14 +3698,14 @@ function renderSettings(root) {
         </div>
       </div>
       <div class="set-row">
-        <div><b>Производительность</b><small id="set-perf-note">Авто: оптимизации включаются, только если железо не тянет кадр</small></div>
-        <div class="seg" id="set-performance">
-          <button data-perf="auto" class="${(s.performance || 'auto') === 'auto' ? 'active' : ''}">Авто</button><button data-perf="low" class="${s.performance === 'low' ? 'active' : ''}">Низкая</button><button data-perf="full" class="${s.performance === 'full' ? 'active' : ''}">Полная</button>
-        </div>
+        <div><b>Автоволна</b><small>Автоматически подбирать похожие треки в конце очереди</small></div>
+        <button class="toggle ${s.autoWave !== false ? 'on' : ''}" data-set-toggle="autoWave"></button>
       </div>
     </div>
-
-    <div class="h2">Локальные файлы</div>
+    </details>
+    <details class="settings-section" id="settings-library">
+      <summary>${icon('stack')}<span>Библиотека и хранение</span>${icon('down')}</summary>
+    ${cloudControls(accountKey(),state.store.cloudEnabled)}
     <div class="set-group">
       <div class="set-row">
         <div><b>Медиатека на диске</b><small>Добавлено: ${trackWord(state.store.localFiles.length)}</small></div>
@@ -3546,10 +3715,6 @@ function renderSettings(root) {
           ${state.store.localFiles.length ? `<button class="btn btn-ghost sm" id="clear-local">Очистить</button>` : ''}
         </div>
       </div>
-    </div>
-
-    <div class="h2">Кэш и движок</div>
-    <div class="set-group">
       <div class="set-row">
         <div><b>Кэш аудио</b><small id="set-cache-info">Загрузка информации…</small></div>
         <div class="set-actions">
@@ -3560,12 +3725,34 @@ function renderSettings(root) {
       <div class="set-row">
         <div><b>Скачивания для офлайна</b><small id="set-downloads-info">—</small></div>
       </div>
-      <div class="set-row">
-        <div><b>yt-dlp</b><small id="set-ytdlp-ver">Проверяю версию…</small></div>
-        <button class="btn btn-ghost sm" id="update-ytdlp">Обновить</button>
+      <div class="set-row"><b>Перенос библиотеки</b>
+        <div class="set-actions">
+          <button class="btn btn-ghost sm" id="lib-export">Экспорт библиотеки</button>
+          <button class="btn btn-ghost sm" id="lib-import">Импорт библиотеки</button>
+        </div>
       </div>
     </div>
-
+    </details>
+    <details class="settings-section" id="settings-connections">
+      <summary>${icon('wave')}<span>Подключения и интеграции</span>${icon('down')}</summary>
+    <div class="set-group">
+      <div class="set-row">
+        <div><b>YouTube</b><small>Поиск и стриминг музыки из YouTube</small></div>
+        <button class="toggle ${s.sources?.yt !== false ? 'on' : ''}" data-set-toggle="yt"></button>
+      </div>
+      <div class="set-row">
+        <div><b>SoundCloud</b><small>Поиск, тренды и рекомендации SoundCloud</small></div>
+        <button class="toggle ${s.sources?.sc !== false ? 'on' : ''}" data-set-toggle="sc"></button>
+      </div>
+      <div class="set-row">
+        <div><b>Быстрый запуск YouTube</b><small>Воспроизводить в фоне, пока трек сохраняется в кэш</small></div>
+        <button class="toggle ${s.ytWebview !== false ? 'on' : ''}" data-set-toggle="ytWebview"></button>
+      </div>
+      <div class="set-row">
+        <div><b>Статус в Discord</b><small>Показывать слушаемый трек в профиле Discord (Rich Presence)</small></div>
+        <button class="toggle ${s.discordRpc !== false ? 'on' : ''}" data-set-toggle="discordRpc"></button>
+      </div>
+    </div>
     <div class="h2">Комнаты совместного прослушивания</div>
     <div class="set-group">
       <div class="set-row">
@@ -3576,24 +3763,47 @@ function renderSettings(root) {
         <button class="btn btn-ghost sm" id="room-server-save">Сохранить</button>
       </div>
     </div>
-
-    ${isAdmin() && bliss.access ? '<div class="h2">Администрирование</div><div class="set-group"><div class="set-row"><div><b>Права и блокировки</b><small>Premium, донатеры и баны по Discord ID</small></div><button class="btn btn-white sm" id="manage-access">Управлять</button></div></div>' : ''}
-    <section id="moderation-panel" hidden><div class="h2">Модерация жалоб (ИИ → ручная очередь)</div>
-    <div class="set-group" id="set-moderation"><div class="room-note">Загружаю очередь…</div></div></section>
-
-    <div class="h2">О программе</div>
+    </details>
+    <details class="settings-section" id="settings-support">
+      <summary>${icon('crown')}<span>Premium и поддержка</span>${icon('down')}</summary>
     <div class="set-group">
       <div class="set-row">
-        <div><b>Bliss <span id="set-version">v${esc(appVersion)}</span></b><small>Локальный плеер с YouTube, SoundCloud, текстами LRCLIB и 3D-визуализацией. Обновления приходят с GitHub при выходе новой версии.</small></div>
+        <div><b>Premium ${isPremium() ? '<span class="donor-badge">★ Активна</span>' : ''}</b><small id="set-premium-info">Загрузка статуса…</small></div>
+        <button class="btn btn-ghost sm" id="set-premium-open">${icon('crown')}<span>${isPremium() ? (state.store.premium.expiresAt ? 'Продлить' : 'Активна') : 'Оформить'}</span></button>
+      </div>
+      <div class="set-row">
+        <div><b>Донатер ${donorBadgeHtml()}</b><small id="set-support-info">Загрузка…</small></div>
+        <button class="btn btn-white sm" id="set-support-open">${icon('heart')}<span>Поддержать проект</span></button>
+      </div>
+    </div>
+    </details>
+    <details class="settings-section" id="settings-system">
+      <summary>${icon('gear')}<span>Система и диагностика</span>${icon('down')}</summary>
+    <div class="set-group">
+      <div class="set-row">
+        <div><b>Производительность</b><small id="set-perf-note">Авто: оптимизации включаются, только если железо не тянет кадр</small></div>
+        <div class="seg" id="set-performance">
+          <button data-perf="auto" class="${(s.performance || 'auto') === 'auto' ? 'active' : ''}">Авто</button><button data-perf="low" class="${s.performance === 'low' ? 'active' : ''}">Низкая</button><button data-perf="full" class="${s.performance === 'full' ? 'active' : ''}">Полная</button>
+        </div>
+      </div>
+      <div class="set-row">
+        <div><b>yt-dlp</b><small id="set-ytdlp-ver">Проверяю версию…</small></div>
+        <button class="btn btn-ghost sm" id="update-ytdlp">Обновить</button>
+      </div>
+      <div class="set-row"><b>Устранение неполадок</b>
         <div class="set-actions">
-          <button class="btn btn-ghost sm" id="set-update-check">Проверить обновления</button>
           <button class="btn btn-ghost sm" id="diag-copy">Скопировать диагностику</button>
-          <button class="btn btn-ghost sm" id="lib-export">Экспорт библиотеки</button>
-          <button class="btn btn-ghost sm" id="lib-import">Импорт библиотеки</button>
           <button class="btn btn-ghost sm" id="replay-setup">Экран установки</button>
         </div>
       </div>
     </div>
+    <details class="settings-admin" id="moderation-panel" hidden>
+      <summary>Администрирование</summary>
+      ${bliss.access ? '<div class="set-group"><div class="set-row"><div><b>Права и блокировки</b><small>Premium, донатеры и баны по Discord ID</small></div><button class="btn btn-white sm" id="manage-access">Управлять</button></div></div>' : ''}
+      <div class="h2">Модерация жалоб</div>
+      <div class="set-group" id="set-moderation"></div>
+    </details>
+    </details>
   </div>`;
 
   bindAccounts();
@@ -3602,7 +3812,6 @@ function renderSettings(root) {
   bindExtras(root,{settings:()=>state.store.settings,account:accountKey,save:saveSettings,sync:syncLibrary,
     confirm:confirmModal,notify:toast,refresh:k=>{
       if(k==='coverAccent') artwork(state.store.settings,state.current?.cover,true);
-      else {stopMix();readLevel();}
     }});
   $$('[data-accent-choice]').forEach(btn=>btn.onclick=()=>{
     s.accent=btn.dataset.accentChoice;
@@ -3616,6 +3825,8 @@ function renderSettings(root) {
     saveSettings();
   }));
   $$('[data-set-toggle]').forEach(btn => {
+    btn.setAttribute('aria-label',btn.closest('.set-row').querySelector('b').textContent);
+    btn.setAttribute('aria-pressed',String(btn.classList.contains('on')));
     btn.addEventListener('click', () => {
       const k = btn.dataset.setToggle;
       if (k === 'autoWave') {
@@ -3634,6 +3845,7 @@ function renderSettings(root) {
         s.sources[k] = s.sources[k] === false ? true : false;
         btn.classList.toggle('on', s.sources[k]);
       }
+      btn.setAttribute('aria-pressed',String(btn.classList.contains('on')));
       saveSettings();
     });
   });
@@ -3646,11 +3858,22 @@ function renderSettings(root) {
     toast('Список локальных файлов очищен');
   }));
 
-  bliss.cache.info().then(info => {
-    const el = $('#set-cache-info');
-    if (el) el.textContent = `${trackWord(info.count)} · ${fmtBytes(info.size)}`;
-    $('#open-cache')?.addEventListener('click', () => bliss.openFolder(info.dir));
-  }).catch(() => {});
+  function onFirstOpen(id,fn) {
+    const section=$(id,root);
+    function load() {
+      if (!section.open) return;
+      section.removeEventListener('toggle',load);
+      fn(section);
+    }
+    section.addEventListener('toggle',load);
+  }
+  onFirstOpen('#settings-library',section=>{
+    const label=$('#set-cache-info',section);
+    bliss.cache.info().then(info => {
+      label.textContent = `${trackWord(info.count)} · ${fmtBytes(info.size)}`;
+      $('#open-cache',section).onclick = () => bliss.openFolder(info.dir);
+    }).catch(() => {label.textContent='Кэш недоступен';});
+  });
 
   $('#clear-cache')?.addEventListener('click', () => confirmModal('Очистить кэш?', 'Скачанные аудиофайлы будут удалены и загрузятся заново при прослушивании.', 'Очистить', async () => {
     try { await bliss.cache.clear(); }
@@ -3666,10 +3889,11 @@ function renderSettings(root) {
     renderView();
   }));
 
-  bliss.ytdlp.version().then(v => {
-    const el = $('#set-ytdlp-ver');
-    if (el) el.textContent = v ? `Версия ${v}` : 'Не установлен';
-  }).catch(() => {});
+  onFirstOpen('#settings-system',section=>{
+    const el=$('#set-ytdlp-ver',section);
+    bliss.ytdlp.version().then(v=>{el.textContent=v?`Версия ${v}`:'Не установлен';})
+      .catch(()=>{el.textContent='Не удалось проверить версию';});
+  });
 
   $('#update-ytdlp')?.addEventListener('click', async e => {
     const btn = e.currentTarget;
@@ -3688,7 +3912,6 @@ function renderSettings(root) {
     showSetup();
   });
 
-  bliss.updater.check().then(r => { const el = $('#set-version'); if (el && r?.current) el.textContent = 'v' + r.current; }).catch(() => {});
   $('#diag-copy')?.addEventListener('click', async () => {
     try {
       const txt = await bliss.diag.collect();
@@ -3711,11 +3934,15 @@ function renderSettings(root) {
       toast('Импорт не удался: ' + r.error, 4000);
     }
   });
-  $('#set-update-check')?.addEventListener('click', async () => {
+  $('#set-update-check')?.addEventListener('click', async e => {
+    const btn=e.currentTarget, label=$('#update-result');
+    btn.disabled=true;
+    label.textContent='Проверяю обновления…';
     const r = await bliss.updater.check().catch(() => null);
-    if (!r?.ok) toast(r?.error || 'Не удалось проверить обновления', 3500);
-    else if (r.latest && r.current && r.latest !== r.current) toast(`Доступно обновление ${r.latest} — смотри баннер сверху`, 3500);
-    else toast('У тебя последняя версия Bliss');
+    btn.disabled=false;
+    label.textContent=!r?.ok ? r?.error || 'Не удалось проверить обновления'
+      : r.latest && r.current && r.latest.localeCompare(r.current,undefined,{numeric:true})>0
+        ? `Доступно обновление ${r.latest}` : 'Новых версий нет';
   });
 
   const refreshSupportInfo = async () => {
@@ -3782,7 +4009,7 @@ function renderSettings(root) {
     if (!box) return;
     $('#moderation-panel').hidden = !isAdmin();
     box.replaceChildren();
-    if (!isAdmin()) return;
+    if (!isAdmin() || !$('#moderation-panel').open) return;
     box.textContent = 'Загружаю очередь…';
     let list;
     try { list = await bliss.moderation.list(); }
@@ -3810,7 +4037,12 @@ function renderSettings(root) {
     draw();
   };
   $('#acct-group').addEventListener('accounts-updated', renderModeration);
+  $('#moderation-panel').addEventListener('toggle', renderModeration);
   renderModeration();
+  for (const id of expanded) {
+    const section = document.getElementById(id);
+    if (section && !section.hidden) section.open = true;
+  }
 }
 
 /* --------------------------------------------------------------- import */
@@ -3827,6 +4059,10 @@ async function importAudio(mode) {
     renderSideLib();
     toast(`Добавлено: ${trackWord(count)}`);
     if (state.route === 'library' || state.route === 'playlist' || state.route === 'settings' || state.route === 'home') renderView();
+    if (state.route==='search') {
+      if (state.searchQuery.trim()) runSearch();
+      else $('#search-body').innerHTML=searchBodyHtml();
+    }
   } catch (e) {
     toast(e?.message || 'Ошибка импорта');
   }
@@ -3834,7 +4070,12 @@ async function importAudio(mode) {
 
 /* --------------------------------------------------------- modals / menus */
 function closeMenu() { $('#menu').hidden = true; }
-function closePopover() { $('#popover').hidden = true; state.popType = null; }
+function closePopover() {
+  if (!state.popType) return;
+  $('#popover').hidden = true;
+  state.popType = null;
+  $$('[data-pop="player"]').forEach(b=>b.setAttribute('aria-expanded', 'false'));
+}
 function closeModal() { if ($('#sup-go')) bliss.support.payCancel().catch(() => {}); $('#modal').hidden = true; $('#modal').innerHTML = ''; $('#modal').onclick = null; }
 function dismissModal() {
   const closeEditor = $('#ly-edit-close');
@@ -4419,16 +4660,32 @@ function openTrackMenu(track, anchor, opts = {}) {
   };
 }
 
-/* POPOVERS: EQ & SLEEP */
+/* POPOVERS */
 function openPopover(type, anchor) {
   closeMenu();
   if (state.popType === type && !$('#popover').hidden) return closePopover();
-  state.popType = type;
   const pop = $('#popover');
+  const player = $('[data-pop="player"]');
+  if (pop.contains(anchor)) anchor = player;
+  state.popType = type;
+  player.setAttribute('aria-expanded', String(anchor === player));
+  pop.onclick = null;
   if (type === 'sleep') renderSleepPop(pop);
   else if (type === 'eq') renderEqPop(pop);
   else if (type === 'profile') renderProfilePop(pop);
+  else if (type === 'player') {
+    pop.innerHTML = `<div class="pop-profile player-tools">
+      ${state.route==='now'?'':`<button data-go="now">${icon('disc')}Сейчас играет</button>`}
+      <button data-ctl="speed">${icon('clock')}Скорость <span data-rate></span></button>
+      <button data-pop="sleep">${icon('moon')}Таймер сна</button>
+      <button data-pop="eq">${icon('eq')}Эквалайзер</button>
+      <button data-action="pulse">${icon('pulse')}Пульс</button>
+    </div>`;
+    pop.onclick = e => { if (e.target.closest('[data-action], [data-go]')) closePopover(); };
+    syncControlStates();
+  }
   positionPopup(pop, anchor);
+  if (anchor === player) $('button', pop)?.focus({preventScroll: true});
 }
 
 function renderProfilePop(pop) {
@@ -4443,7 +4700,7 @@ function renderProfilePop(pop) {
       <button data-action="add-profile">${icon('plus')}<span>Добавить аккаунт</span></button>
       <button data-action="set-pin">${icon('lock')}<span>PIN профиля</span></button>
       <button data-action="acct-settings">${icon('gear')}<span>Настройки аккаунта</span></button>
-      ${state.store.accessConfigured?'<button class="danger" data-action="logout-all">Выйти на всех устройствах Bliss</button>':''}
+      ${state.store.accessConfigured?'<button class="danger" data-action="logout-all">Выйти на всех устройствах Nuk</button>':''}
       <button class="danger" data-action="logout-discord">${icon('x')}<span>Выйти</span></button>
     </div>` : `
     <div class="pop-profile">
@@ -4516,7 +4773,6 @@ function renderEqPop(pop) {
   const s=state.store.settings;
   function rememberProfile(){
     (s.eqProfiles??={})[profileKey()]=structuredClone(s.eq);
-    if(mix) spareGraph.set(s.eq);
     saveSettings();
   }
   const eq = state.store.settings.eq || { enabled: false, preset: 'flat', gains: Array(EQ_FREQS.length).fill(0) };
@@ -4527,11 +4783,6 @@ function renderEqPop(pop) {
     <div class="pop-head">
       <b>Эквалайзер</b>
       <button class="toggle ${eq.enabled ? 'on' : ''}" id="eq-toggle"></button>
-    </div>
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin:8px 0;font-size:12px">
-      <select id="eq-device" class="set-input" aria-label="Профиль звука" style="width:100%">
-        <option value="default">Основной</option><option value="phones">Наушники</option><option value="speakers">Колонки</option>
-      </select>
     </div>
     <div class="eq-bands" id="eq-bands">
       <svg class="eq-curve" id="eq-curve" viewBox="0 0 420 148" preserveAspectRatio="none">
@@ -4548,14 +4799,6 @@ function renderEqPop(pop) {
     </div>
   </div>`;
 
-  const device=$('#eq-device',pop);
-  device.value=s.eqDevice||'default';
-  device.onchange=()=>{
-    (s.eqProfiles??={})[profileKey()]=structuredClone(s.eq);
-    s.eqDevice=device.value;
-    loadSoundProfile();
-    rememberProfile();
-  };
   const updateCurve = () => {
     const pathEl = $('#eq-path', pop);
     if (!pathEl) return;
@@ -4660,9 +4903,9 @@ function promptTimeJump() {
 }
 
 function openPulse() {
+  cleanupViewVisuals();
   state.pulseOpen = true;
   $('#pulse').hidden = false;
-  if (state.homeScene) state.homeScene.pause();
   if (!state.pulse) state.pulse = createPulse($('#pulse-canvas'), getFreq, getWave);
   state.pulseMode = state.pulse.setMode(resolveSavedPulseMode());
   renderPulseModes();
@@ -4681,10 +4924,20 @@ function closePulse() {
   state.pulse?.stop();
   cancelAnimationFrame(plyFillRaf);
   plyFillRaf = 0;
-  if (state.homeScene) state.homeScene.resume();
+  startViewVisuals();
 }
 
 /* ------------------------------------------------------------ login gate */
+async function showGateScene(screen) {
+  const key = `${screen}Scene`;
+  try {
+    const {createTorusScene} = await import('./scene.js');
+    if (!$(`#${screen}`).hidden && !state[key]) {
+      state[key] = createTorusScene($(`#${screen}-canvas`), { distance: 5.4, tiltX: 0.96, tiltZ: -0.32 });
+    }
+  } catch { /* The login and setup forms work without WebGL. */ }
+}
+
 function showLogin() {
   $('#app').hidden = true;
   $('#setup').hidden = true;
@@ -4696,9 +4949,7 @@ function showLogin() {
   btn.querySelector('span').textContent = 'Войти через Discord';
   renderLoginProfiles();
   state.route = 'home';
-  if (!state.loginScene) {
-    state.loginScene = createTorusScene($('#login-canvas'), { distance: 5.4, tiltX: 0.96, tiltZ: -0.32 });
-  }
+  showGateScene('login');
 }
 
 function hideLogin() {
@@ -4707,10 +4958,9 @@ function hideLogin() {
 }
 
 let appVersion = "";
-async function enterAfterGate() {
-  let status = { installed: false };
-  try { status = await bliss.setup.status(); } catch {}
-  if (status.installed) { playSplash(); restoreSession(); }
+async function enterAfterGate(status) {
+  if (!status) status=await bliss.setup.status().catch(()=>null);
+  if (status?.installed) { enterApp(); restoreSession(); }
   else showSetup();
 }
 
@@ -4725,9 +4975,7 @@ function showSetup() {
   $('#setup-err-box')?.remove();
   $('#opt-yt').checked = state.store.settings.sources?.yt !== false;
   $('#opt-sc').checked = state.store.settings.sources?.sc !== false;
-  if (!state.setupScene) {
-    state.setupScene = createTorusScene($('#setup-canvas'), { distance: 5.4, tiltX: 0.96, tiltZ: -0.32 });
-  }
+  showGateScene('setup');
 }
 
 function bindSetupEvents() {
@@ -4782,7 +5030,7 @@ function bindSetupEvents() {
         $('#setup-note').textContent = 'Проверяю работу движка…';
       } else if (p.stage === 'done') {
         $('#setup-stage').textContent = 'готово';
-        $('#setup-note').textContent = `Bliss ${appVersion} готов к запуску`;
+        $('#setup-note').textContent = `Nuk ${appVersion} готов к запуску`;
       }
     });
   }
@@ -4845,8 +5093,8 @@ function prepareAppBackground() {
   $('#app').hidden = false;
   $('#app').style.opacity = '0';
   document.body.classList.toggle('no-track', !state.current);
-  const startPanel = window.innerWidth > 1100 && state.store.settings.lyricsOpen;
-  setPanel(startPanel, 'lyrics');
+  const startPanel = window.innerWidth > 1100 && state.store.settings.lyricsOpen && !!state.store.session?.queue?.length;
+  setPanel(startPanel, 'lyrics', false);
   go('home');
   updatePlayerChrome();
   syncControlStates();
@@ -4873,22 +5121,17 @@ function wireEvents() {
     btn.addEventListener('click', () => bliss.win(btn.dataset.win));
   });
 
-  wireAudio(audio);
-  function wireAudio(deck) {
-  const listen=(name,handler)=>deck.addEventListener(name,event=>{
-    if(deck===audio) handler(event);
-  });
+  const listen=(name,handler)=>audio.addEventListener(name,handler);
   listen('playing', () => {
     if (desktopGraph && state.backend === 'audio') ensureAudioGraph();
     publishRoomState();
     notifyPresence();
-    if (deck.paused || state.backend !== 'audio') return;
+    if (audio.paused || state.backend !== 'audio') return;
     document.body.classList.add('playing');
     updateHeroWaveLabel();
     if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
   });
   listen('pause', () => {
-    if(!deck.ended) stopMix();
     publishRoomState();
     notifyPresence();
     captureSession();
@@ -4904,22 +5147,16 @@ function wireEvents() {
   });
   listen('playing', () => { if (state.backend === 'audio') { document.body.classList.remove('loading'); highlightCurrentRows(); } });
   listen('canplay', () => { if (state.backend === 'audio') document.body.classList.remove('loading'); });
-  listen('timeupdate', () => { if (state.backend === 'audio') { updateProgressUI(); syncLyricTime(); prepareMix(); } });
-  listen('loadedmetadata', () => { if (state.backend === 'audio') {readLevel();updateProgressUI();} });
-  listen('ended', () => { if (state.backend === 'audio' && !finishMix()) playNext(true); });
+  listen('timeupdate', () => { if (state.backend === 'audio') { updateProgressUI(); syncLyricTime(); } });
+  listen('loadedmetadata', () => { if (state.backend === 'audio') updateProgressUI(); });
+  listen('ended', () => { if (state.backend === 'audio') playNext(true); });
   listen('error', () => {
-    if (state.backend !== 'audio' || !deck.src) return;
+    if (state.backend !== 'audio' || !audio.src) return;
     document.body.classList.remove('loading');
     document.body.classList.remove('playing');
     toast('Ошибка декодирования аудио');
   });
 
-  }
-  if(winEq){
-    spareAudio=new Audio();
-    spareGraph=makeGraph();
-    wireAudio(spareAudio);
-  }
   // Sliders
   bindSlider($('#seek'), v => {
     state.seeking = true;
@@ -4962,6 +5199,11 @@ function wireEvents() {
       return;
     }
 
+    const shelf = e.target.closest('[data-play-list]');
+    if (shelf) {
+      playQueue(state.listContexts[shelf.dataset.playList]);
+      return;
+    }
     // Artist click in library
     const art = e.target.closest('[data-artist-q]');
     if (art) {
@@ -4986,7 +5228,9 @@ function wireEvents() {
       const sec = Math.max(0,Number(state.lyricsData?.synced?.[Number(ly.dataset.ly)]?.t ?? ly.dataset.t)-getOffsetSec());
       if (isFinite(sec) && curDuration() > 0) {
         seekTo(sec);
-        state.lyricUserScrollAt = 0;
+        const scroller=ly.closest('.np-lyrics, #panel-body');
+        if(scroller) delete scroller.dataset.manualUntil;
+        state.activeLyricIdx=-1;
         syncLyricTime();
       }
       return;
@@ -5070,6 +5314,8 @@ function wireEvents() {
       return;
     }
 
+    const nextUp=e.target.closest('[data-q-next]');
+    if (nextUp) return moveUpNext(Number(nextUp.dataset.qNext));
     // Queue remove button
     const qRm = e.target.closest('[data-q-rm]');
     if (qRm) {
@@ -5082,6 +5328,7 @@ function wireEvents() {
     const qItem = e.target.closest('.q-item[data-q-idx]');
     if (qItem) {
       const idx = Number(qItem.dataset.qIdx);
+      if (idx===state.index) return togglePlay();
       if (idx >= 0 && idx < state.queue.length) {
         state.index = idx;
         loadAndPlay(state.queue[idx]);
@@ -5096,6 +5343,13 @@ function wireEvents() {
       return;
     }
 
+    const moreTracks=e.target.closest('[data-more-tracks]');
+    if (moreTracks) {
+      const {moreTracks:ctx,offset}=moreTracks.dataset;
+      moreTracks.insertAdjacentHTML('beforebegin',trackPage(ctx,Number(offset)));
+      moreTracks.remove();
+      return;
+    }
     // Track row click
     const trk = e.target.closest('.trk[data-ctx]');
     if (trk) {
@@ -5182,7 +5436,10 @@ function wireEvents() {
         else if(state.current?.path || !state.lyricsData?.synced?.length) toast('Для закрепления нужен текст с таймингами YouTube или SoundCloud');
         else confirmLyrics();
       }
-      else if (a === 'acct-settings') go('settings');
+      else if (a === 'acct-settings') {
+        go('settings');
+        $('#settings-accounts').open = true;
+      }
       else if (a === 'login-discord') loginFromUi();
       else if (a === 'switch-profile') {
         const prof = (state.store.profiles || []).find(p => p.id === act.dataset.profile);
@@ -5208,7 +5465,7 @@ function wireEvents() {
       }
       else if (a === 'add-profile') loginFromUi();
       else if (a === 'logout-discord') logoutDiscord();
-      else if (a === 'logout-all') bliss.auth.logoutAll().catch(e=>toast(ipcErr(e),4000));
+      else if (a === 'logout-all') confirmModal('Выйти на всех устройствах?', 'Для доступа к Nuk потребуется войти снова.', 'Выйти', ()=>bliss.auth.logoutAll().catch(e=>toast(ipcErr(e),4000)));
       else if (a === 'fill-related' && state.current) {
         toast('Подбираю похожие…');
         extendWave(state.current).then(ok => toast(ok ? 'Добавлено в очередь' : 'Новых рекомендаций не найдено'));
@@ -5251,10 +5508,16 @@ function wireEvents() {
       return;
     }
     if (e.key === 'Escape') {
+      if (!$('#modal').hidden && $('#modal #ly-edit-save')) { e.preventDefault(); return; }
       if (!$('#modal').hidden) dismissModal();
       else if (!$('#menu').hidden) closeMenu();
-      else if (!$('#popover').hidden) closePopover();
+      else if (!$('#popover').hidden) {
+        $('[data-pop="player"][aria-expanded="true"]')?.focus();
+        closePopover();
+      }
       else if (state.pulseOpen) closePulse();
+      else if (state.panelOpen) setPanel(false);
+      else if (state.route==='now') $('#np-close')?.click();
       return;
     }
     if (typing || $('#app').hidden || !$('#modal').hidden) return;
@@ -5305,6 +5568,7 @@ function applyTheme(value) {
 let wasInstalled = false;
 async function init() {
   wireEvents();
+  const setupRequest=bliss.setup.status();
   try {
     const loaded = await bliss.store.get();
     if (loaded && typeof loaded === 'object') state.store = Object.assign(state.store, loaded);
@@ -5323,6 +5587,7 @@ async function init() {
     state.store.settings.eqProfiles[key]=winEq.normalize(profile,EQ_PRESETS);
   const vol = typeof state.store.settings.volume === 'number' ? state.store.settings.volume : 0.8;
   audio.volume = vol;
+  applyRate(state.store.settings.playbackRate, false);
   state.prevVol = vol || 0.8;
   ytEngine.setVolume(vol, vol === 0);
   ytEngine.setEq(state.store.settings.eq);
@@ -5330,13 +5595,13 @@ async function init() {
   setSlider($('#pulse-vol'), vol * 100);
   state.pulseMode = resolveSavedPulseMode();
   renderPulseModes();
-  refreshCachedIds();
+  const cacheReady=refreshCachedIds();
   renderProfile();
   if (!state.roomBound) {
     state.roomBound = true;
     bliss.room.onState(snap => applyRemoteRoomState(snap));
   }
-  const setup = await bliss.setup.status();
+  const [setup] = await Promise.all([setupRequest,cacheReady]);
   appVersion = setup.version;
   wasInstalled = !!setup.installed;
   $('#setup-version').textContent = appVersion;
@@ -5344,6 +5609,15 @@ async function init() {
   wireUpdater();
   setInterval(()=>syncLibrary('auto'),60000);
   setTimeout(()=>syncLibrary('auto'),4000);
+  bliss.onLinkOffer?.(offer => showLinkOffer(offer?.url));
+  document.addEventListener('paste', e => {
+    if (e.target?.closest?.('input,textarea,[contenteditable="true"]')) return;
+    const txt=(e.clipboardData?.getData('text')||'').trim().split(/\s+/)[0];
+    if (txt) showLinkOffer(txt);
+  });
+  $('#link-offer-play').onclick=()=>playLinked(false);
+  $('#link-offer-queue').onclick=()=>playLinked(true);
+  $('#link-offer-close').onclick=hideLinkOffer;
   bliss.access?.onChange(async () => {
     await reloadStore();
     if (!isAdmin() && $('#ac-id')) closeModal();
@@ -5356,7 +5630,7 @@ async function init() {
     if (state.route === 'settings') renderView();
     if (res?.ok) {
       if (!$('#modal').hidden) closeModal();
-      toast(res.premium ? 'Premium · ' + premiumUntil(state.store.premium) : 'Спасибо за поддержку Bliss!', 4000);
+      toast(res.premium ? 'Premium · ' + premiumUntil(state.store.premium) : 'Спасибо за поддержку Nuk!', 4000);
     } else if (res?.error) {
       if ($('#sup-go')) openCheckout(!!$('.plan-card', $('#modal')));
       toast(res.error, 4000);
@@ -5369,7 +5643,7 @@ async function init() {
     showLogin();
     return;
   }
-  await enterAfterGate();
+  await enterAfterGate(setup);
 }
 
 init();

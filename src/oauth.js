@@ -7,7 +7,7 @@ const { shell } = require('electron');
    вход выполняется в системном браузере. */
 
 function authPage(title, note) {
-  return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Bliss</title><style>
+  return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Nuk</title><style>
   html,body{height:100%;margin:0;background:#000;color:#fff;font:500 15px/1.5 system-ui,sans-serif;display:grid;place-items:center}
   .w{text-align:center;padding:24px}
   b{font:700 26px/1.1 system-ui;letter-spacing:-.02em}
@@ -77,7 +77,7 @@ function loopbackAuth({ authorizeUrl, port, pathName = '/callback', timeoutMs = 
       const code = u.searchParams.get('code');
       if (!code) { send(authPage('Не пришёл код', 'Попробуй ещё раз.')); fail(new Error('Провайдер не вернул код авторизации')); return; }
 
-      send(authPage('Готово', 'Можешь закрыть это окно — Bliss продолжит сам.'));
+      send(authPage('Готово', 'Можешь закрыть это окно — Nuk продолжит сам.'));
       if (settled) return;
       settled = true;
       cleanup();

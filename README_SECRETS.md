@@ -6,6 +6,7 @@
 | --- | --- |
 | DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET | Discord OAuth |
 | GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET | Google OAuth и YouTube |
+| GOOGLE_API_KEY | Необязательный Google API key для локальной разработки |
 | SOUNDCLOUD_CLIENT_ID | Идентификатор приложения SoundCloud |
 | SOUNDCLOUD_CLIENT_SECRET | Необязательный секрет для входа и синхронизации SoundCloud. Без него поиск и воспроизведение публичных треков остаются доступны. |
 | BLISS_LOCAL_AI_KEY | Необязательный ключ резервного API Groq |

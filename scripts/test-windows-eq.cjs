@@ -70,7 +70,8 @@ async function test() {
     await ctx.suspend();
     devices.dispatchEvent(new Event('devicechange'));
     const recovered=await peak();
-    check(ctx.state==='running' && Math.abs(recovered-wet)<0.005,'device recovery');
+    check(ctx.state==='running' && Math.abs(recovered-wet)<0.005,
+      `device recovery: ${media.tagName}, ${ctx.state}, expected ${wet}, got ${recovered}, ${errors.join()}`);
     media.pause();
   }
   await ctx.close();

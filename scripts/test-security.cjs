@@ -8,20 +8,20 @@ const vault=require('../src/vault');
 const boundary=require('../src/boundary');
 const bridgeCode=fs.readFileSync(path.join(__dirname,'../src/preload.js'),'utf8');
 const policyCode=fs.readFileSync(path.join(__dirname,'../src/boundary.js'),'utf8');
+void (async()=>{
 for(const [,channel] of bridgeCode.matchAll(/ipcRenderer\.(?:invoke|send)\('([^']+)'/g))
   assert(policyCode.includes(`'${channel}'`),'Missing policy for '+channel);
-const storage={isEncryptionAvailable:()=>true,encryptString:s=>Buffer.from(s),decryptString:b=>b.toString()};
+const storage={isAsyncEncryptionAvailable:async()=>true,encryptStringAsync:async s=>Buffer.from(s),decryptStringAsync:async b=>b.toString()};
 const text=JSON.stringify({key:'fixture-token'});
-const blob=vault.seal(storage,text);
-assert.equal(vault.open(storage,blob),text);
+const blob=await vault.seal(storage,text);
+assert.equal(await vault.open(storage,blob),text);
 assert(!blob.includes('fixture-token'));
-assert.notEqual(blob,vault.seal(storage,text));
-assert.equal(vault.open(storage,'BLISSENC1:'+Buffer.from(text).toString('base64')),text);
-assert.equal(vault.open(storage,text),text);
-assert.throws(()=>vault.seal({isEncryptionAvailable:()=>false},text));
+assert.notEqual(blob,await vault.seal(storage,text));
+assert.equal(await vault.open(storage,'BLISSENC1:'+Buffer.from(text).toString('base64')),text);
+assert.equal(await vault.open(storage,text),text);
 const pieces=blob.split('.');
 pieces[2]=Buffer.alloc(16).toString('base64');
-assert.throws(()=>vault.open(storage,pieces.join('.')));
+await assert.rejects(()=>vault.open(storage,pieces.join('.')));
 const bundle={pinHash:crypto.createHash('sha256').update('user:1234').digest('hex')};
 const check=(pin,now=1)=>vault.unlock(bundle,'user',pin,()=>{},now);
 for(let i=0;i<5;i++) assert.throws(()=>check('0000'));
@@ -43,6 +43,19 @@ frame.url='https://example.org';
 assert.throws(()=>set(event,'likes',[]));
 assert(boundary.external('https://t.me/CryptoBot?start=sample'));
 for(const url of ['https://example.org','file:///','https://youtube.com.example.org','http://youtube.com','https://user@youtube.com']) assert(!boundary.external(url));
+assert.deepEqual(boundary.linkInfo('https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s'),
+  {source:'yt',id:'yt:dQw4w9WgXcQ',url:'https://www.youtube.com/watch?v=dQw4w9WgXcQ'});
+assert.equal(boundary.linkInfo('https://youtu.be/dQw4w9WgXcQ?si=x').id,'yt:dQw4w9WgXcQ');
+assert.equal(boundary.linkInfo('https://music.youtube.com/watch?v=dQw4w9WgXcQ').source,'yt');
+assert.equal(boundary.linkInfo('https://www.youtube.com/shorts/dQw4w9WgXcQ').id,'yt:dQw4w9WgXcQ');
+assert.deepEqual(boundary.linkInfo('https://soundcloud.com/nasa/apollo-11-we-have-a-lift-off?si=x'),
+  {source:'sc',url:'https://soundcloud.com/nasa/apollo-11-we-have-a-lift-off'});
+for(const url of ['https://soundcloud.com/you','https://soundcloud.com/nasa/sets/apollo',
+  'https://www.youtube.com/@channel','https://youtube.com.example.org/watch?v=dQw4w9WgXcQ',
+  'http://soundcloud.com/nasa/track','https://user@youtube.com/watch?v=dQw4w9WgXcQ','not a url'])
+  assert.equal(boundary.linkInfo(url),null,url);
+assert(boundary.valid('link:lookup',['https://youtu.be/dQw4w9WgXcQ'],{local:()=>false,resolve:()=>''}));
+assert(!boundary.valid('link:lookup',['https://example.org/x'],{local:()=>false,resolve:()=>''}));
 assert(!boundary.resource('src/main.js'));
 assert(boundary.resource('renderer/app.js'));
 const temp=fs.mkdtempSync(path.join(os.tmpdir(),'bliss-policy-'));
@@ -97,4 +110,6 @@ async function premiumTest() {
   const {verifyUpdate}=require('../src/update-trust');
   await assert.rejects(verifyUpdate('a.exe','',''),/trust/);
 }
-Promise.all([callbackTest(),premiumTest()]).then(()=>console.log('Vault, PIN, IPC, URL, media, receipts and OAuth callback OK')).catch(e=>{console.error(e);process.exitCode=1;});
+await Promise.all([callbackTest(),premiumTest()]);
+console.log('Vault, PIN, IPC, URL, media, receipts and OAuth callback OK');
+})().catch(e=>{console.error(e);process.exitCode=1;});

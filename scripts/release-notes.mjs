@@ -6,7 +6,7 @@ const {version}=JSON.parse(fs.readFileSync('package.json','utf8'));
 const entry=fs.readFileSync('CHANGELOG.md','utf8').replaceAll('\r\n','\n').split('\n# ')[0];
 const [heading,...lines]=entry.trim().split('\n');
 const title=releaseTitles[version];
-assert(title?.startsWith(`Bliss ${version} — `),'Give this release a name');
+assert(title?.startsWith(`Nuk ${version} — `),'Give this release a name');
 assert.equal(heading,`# ${title}`);
 const body=lines.join('\n').trim();
 const plain=body.replace(/^### (.+)\n\n/gm,'$1\n').replace(/^- /gm,'• ')

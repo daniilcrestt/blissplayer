@@ -6,15 +6,15 @@ using System.Reflection;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-class BlissSetup {
-    static readonly string Root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "BlissDesktop");
+class NukSetup {
+    static readonly string Root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "NukDesktop");
     static readonly string Target = Path.Combine(Root, "app");
-    const string Key = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\BlissDesktop";
+    const string Key = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\NukDesktop";
     static string Link(Environment.SpecialFolder folder) {
-        return Path.Combine(Environment.GetFolderPath(folder), "Bliss.lnk");
+        return Path.Combine(Environment.GetFolderPath(folder), "Nuk.lnk");
     }
     static void Register() {
-        var exe = Path.Combine(Target, "Bliss.exe");
+        var exe = Path.Combine(Target, "Nuk.exe");
         dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
         foreach (var folder in new[]{Environment.SpecialFolder.Programs, Environment.SpecialFolder.DesktopDirectory}) {
             dynamic shortcut = shell.CreateShortcut(Link(folder));
@@ -24,7 +24,7 @@ class BlissSetup {
             shortcut.Save();
         }
         using (var key = Registry.CurrentUser.CreateSubKey(Key)) {
-            key.SetValue("DisplayName", "Bliss");
+            key.SetValue("DisplayName", "Nuk");
             key.SetValue("DisplayVersion", FileVersionInfo.GetVersionInfo(exe).ProductVersion);
             key.SetValue("DisplayIcon", exe);
             key.SetValue("InstallLocation", Target);
@@ -41,23 +41,23 @@ class BlissSetup {
             }
         }
     }
-    static bool IsBlissFromRoot(Process p) {
+    static bool IsNukFromRoot(Process p) {
         try {
             string path = p.MainModule.FileName;
             return path != null && path.StartsWith(Root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
         } catch { return false; }
     }
-    static Process[] RunningBliss() {
-        return Array.FindAll(Process.GetProcessesByName("Bliss"), IsBlissFromRoot);
+    static Process[] RunningNuk() {
+        return Array.FindAll(Process.GetProcessesByName("Nuk"), IsNukFromRoot);
     }
-    static void StopRunningBliss() {
+    static void StopRunningNuk() {
         // Даём приложению завершиться самому (обновление через quitAndInstall), затем останавливаем силой:
         // иначе Directory.Move/Delete папки установки падает с «файл занят другим процессом».
-        for (int i = 0; i < 20 && RunningBliss().Length > 0; i++) System.Threading.Thread.Sleep(500);
-        foreach (var p in RunningBliss()) { try { p.Kill(); } catch { } }
-        for (int i = 0; i < 40 && RunningBliss().Length > 0; i++) System.Threading.Thread.Sleep(250);
-        if (RunningBliss().Length != 0)
-            throw new IOException("Bliss ещё работает. Закройте плеер и повторите установку.");
+        for (int i = 0; i < 20 && RunningNuk().Length > 0; i++) System.Threading.Thread.Sleep(500);
+        foreach (var p in RunningNuk()) { try { p.Kill(); } catch { } }
+        for (int i = 0; i < 40 && RunningNuk().Length > 0; i++) System.Threading.Thread.Sleep(250);
+        if (RunningNuk().Length != 0)
+            throw new IOException("Nuk ещё работает. Закройте плеер и повторите установку.");
     }
     static void MoveDir(string from, string to) {
         for (int i = 0; ; i++) {
@@ -98,19 +98,19 @@ class BlissSetup {
 #elif REMOVE
             var self = Assembly.GetExecutingAssembly().Location;
             if (Path.GetDirectoryName(self) == Target) {
-                if (MessageBox.Show("Удалить Bliss? Личные данные останутся на компьютере.", "Bliss", MessageBoxButtons.YesNo) != DialogResult.Yes) return 0;
+                if (MessageBox.Show("Удалить Nuk? Личные данные останутся на компьютере.", "Nuk", MessageBoxButtons.YesNo) != DialogResult.Yes) return 0;
                 var copy = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".exe");
                 File.Copy(self,copy);
                 Process.Start(new ProcessStartInfo(copy, "--remove") { WorkingDirectory = Path.GetTempPath() });
                 return 0;
             }
             if (Array.IndexOf(args,"--remove") < 0) return 1;
-            StopRunningBliss();
+            StopRunningNuk();
             RemoveApp(Target);
             foreach (var folder in new[]{Environment.SpecialFolder.Programs, Environment.SpecialFolder.DesktopDirectory}) {
                 var link = Link(folder);
                 dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
-                if (File.Exists(link) && shell.CreateShortcut(link).TargetPath == Path.Combine(Target,"Bliss.exe")) File.Delete(link);
+                if (File.Exists(link) && shell.CreateShortcut(link).TargetPath == Path.Combine(Target,"Nuk.exe")) File.Delete(link);
             }
             Registry.CurrentUser.DeleteSubKeyTree(Key,false);
 #else
@@ -133,17 +133,17 @@ class BlissSetup {
             }
             Directory.CreateDirectory(stage);
             try {
-                using (var data = Assembly.GetExecutingAssembly().GetManifestResourceStream("Bliss.zip"))
+                using (var data = Assembly.GetExecutingAssembly().GetManifestResourceStream("Nuk.zip"))
                 using (var zip = new ZipArchive(data, ZipArchiveMode.Read)) ExtractWithRetry(zip, stage);
                 File.WriteAllText(Path.Combine(stage,".bliss-install"), "Bliss");
                 if (!update) {
-                    var start = new ProcessStartInfo(Path.Combine(stage,"Bliss.exe"), "--bliss-setup") { WorkingDirectory = stage, UseShellExecute = false };
+                    var start = new ProcessStartInfo(Path.Combine(stage,"Nuk.exe"), "--bliss-setup") { WorkingDirectory = stage, UseShellExecute = false };
                     using (var ui = Process.Start(start)) {
                         ui.WaitForExit();
                         if (ui.ExitCode != 42) return ui.ExitCode;
                     }
                 }
-                StopRunningBliss();
+                StopRunningNuk();
                 if (Directory.Exists(Target)) {
                     if (!File.Exists(Path.Combine(Target,".bliss-install"))) throw new IOException("Папка установки занята.");
                     MoveDir(Target, backup);
@@ -151,7 +151,7 @@ class BlissSetup {
                 try {
                     MoveDir(stage,Target);
                     Register();
-                    Process.Start(new ProcessStartInfo(Path.Combine(Target,"Bliss.exe")) { WorkingDirectory = Target });
+                    Process.Start(new ProcessStartInfo(Path.Combine(Target,"Nuk.exe")) { WorkingDirectory = Target });
                 } catch {
                     if (Directory.Exists(Target) && !Directory.Exists(stage)) MoveDir(Target,stage);
                     if (Directory.Exists(backup)) MoveDir(backup,Target);
@@ -168,7 +168,7 @@ class BlissSetup {
 #if PACK
             Console.Error.WriteLine(e);
 #else
-            MessageBox.Show(e.Message, "Bliss", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(e.Message, "Nuk", MessageBoxButtons.OK, MessageBoxIcon.Error);
 #endif
             return 1;
         }
