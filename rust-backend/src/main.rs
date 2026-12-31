@@ -20,6 +20,6 @@ fn handle(mut stream: TcpStream) {
 
 fn main() {
     let address = std::env::var("BLISS_BACKEND_ADDR").unwrap_or_else(|_| "127.0.0.1:47821".into());
-    let listener = TcpListener::bind(address).expect("bind Bliss Rust backend");
+    let listener = TcpListener::bind(address).expect("bind Nuk Rust backend");
     for stream in listener.incoming().flatten() { thread::spawn(|| handle(stream)); }
 }

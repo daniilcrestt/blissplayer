@@ -2,7 +2,7 @@
 
 ### 🪪 New identity
 
-- Bliss is now Nuk across the desktop interface, installer and Windows executable.
+- The player is now Nuk across the desktop interface, installer and Windows executable.
 - Existing profiles, service contracts and update storage remain compatible.
 
 ### 🪟 Windows
@@ -35,18 +35,18 @@
 
 **Windows x64** · `Home` `Playback` `Search`
 
-# Bliss 1.5.5 — Instant
+# Nuk 1.5.5 — Instant
 
 ### ⚡ Instant Playback
 
 - SoundCloud tracks now start in about a second instead of five.
 - The next track is prepared in the background for seamless transitions.
-- If a source fails, Bliss automatically switches to the same song on the other service.
+- If a source fails, Nuk automatically switches to the same song on the other service.
 
 ### 🔗 Paste & Play
 
-- Copy a YouTube or SoundCloud link anywhere — Bliss offers to play it or add it to the queue.
-- Pasting a link inside Bliss works too.
+- Copy a YouTube or SoundCloud link anywhere — Nuk offers to play it or add it to the queue.
+- Pasting a link inside Nuk works too.
 
 ### ✦ Playback Fixes
 
@@ -58,11 +58,11 @@
 
 **Windows x64** · `Streaming` `Playback` `Stability`
 
-# Bliss 1.5.4 — Behind the Silence
+# Nuk 1.5.4 — Behind the Silence
 
 ### 🔐 Security & Privacy
 
-- Bliss encrypts your local profile and library with AES-256-GCM.
+- Nuk encrypts your local profile and library with AES-256-GCM.
 - Repeated incorrect PINs trigger progressively longer lockouts.
 - PIN-protected profiles lock after 15 minutes of inactivity when playback is silent.
 
@@ -70,9 +70,9 @@
 
 - Sign in through your system browser. Google sign-in now uses PKCE.
 - Switching profiles keeps linked accounts separate.
-- With the updated access service, connected Bliss devices sign out at their next session check.
+- With the updated access service, connected Nuk devices sign out at their next session check.
 
-### ✦ Bliss Premium
+### ✦ Nuk Premium
 
 - New Premium purchases support digitally signed receipts for offline verification.
 - The payment service checks the invoice amount, currency and order before issuing a receipt.
@@ -81,7 +81,7 @@
 ### ⚙️ Under the Hood
 
 - The player interface and YouTube run in separate sandboxes.
-- Bliss limits local media access to approved files and checks Windows updates before installation.
+- Nuk limits local media access to approved files and checks Windows updates before installation.
 - Updated dependencies and added automated security checks.
 
 ---

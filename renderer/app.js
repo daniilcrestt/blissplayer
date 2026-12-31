@@ -5074,7 +5074,7 @@ function playSplash() {
   const word = $('#splash-word');
   sp.classList.remove('out');
   sp.hidden = false;
-  word.innerHTML = 'bliss'.split('').map((ch, i) => `<span style="animation-delay:${(0.15 + i * 0.08).toFixed(2)}s">${ch}</span>`).join('');
+  word.innerHTML = 'nuk'.split('').map((ch, i) => `<span style="animation-delay:${(0.15 + i * 0.08).toFixed(2)}s">${ch}</span>`).join('');
 
   // Предзагружаем интерфейс приложения в фоне заранее, пока крутится анимация логотипа
   prepareAppBackground();

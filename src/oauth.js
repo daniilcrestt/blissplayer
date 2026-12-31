@@ -15,7 +15,7 @@ function authPage(title, note) {
   i{display:block;width:54px;height:54px;margin:0 auto 18px;border:1.5px solid #fff;border-radius:50%;animation:sp 1.2s linear infinite;border-top-color:transparent}
   .done i{animation:none;border-top-color:#fff;transform:rotate(45deg);border-radius:6px;height:34px;width:34px;margin-bottom:22px}
   @keyframes sp{to{transform:rotate(360deg)}}
-</style></head><body><div class="w"><i></i><b>bliss</b><p>${title}</p>${note ? `<p>${note}</p>` : ''}</div></body></html>`;
+</style></head><body><div class="w"><i></i><b>nuk</b><p>${title}</p>${note ? `<p>${note}</p>` : ''}</div></body></html>`;
 }
 
 function loopbackAuth({ authorizeUrl, port, pathName = '/callback', timeoutMs = 180000, parent }) {

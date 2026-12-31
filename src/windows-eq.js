@@ -1,6 +1,6 @@
 ﻿'use strict';
 
-// Loaded in the Bliss renderer and in YouTube's isolated preload world.
+// Loaded in the Nuk renderer and in YouTube's isolated preload world.
 (() => {
   const bands = Object.freeze([31,44,62,88,125,180,250,350,500,710,1000,2000,4000,8000,16000]);
   // Additional filters at zero preserve the response of legacy presets.
@@ -69,7 +69,7 @@
     const sources=new WeakMap();
     function report(err) {
       if (onError) onError(err);
-      else console.warn('Bliss EQ',err);
+      else console.warn('Nuk EQ',err);
     }
     function resume() {
       if (!context || context.state==='running' || resuming) return;

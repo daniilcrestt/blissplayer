@@ -5,7 +5,7 @@ const {execFileSync,spawnSync,spawn}=require('node:child_process');
 const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'bliss-lock-'));
 const csc=path.join(process.env.SystemRoot,'Microsoft.NET','Framework64','v4.0.30319','csc.exe');
 const options={windowsHide:true,timeout:30000,encoding:'utf8'};
-const source=fs.readFileSync(path.join(__dirname,'BlissSetup.cs'),'utf8');
+const source=fs.readFileSync(path.join(__dirname,'NukSetup.cs'),'utf8');
 function compile(name,src,flags=[]){
   const file=path.join(tmp,name+'.cs'),exe=path.join(tmp,name+'.exe');
   fs.writeFileSync(file,src);
@@ -15,12 +15,12 @@ function compile(name,src,flags=[]){
 const root=path.join(tmp,'install'),target=path.join(root,'app'),payload=path.join(tmp,'payload');
 fs.mkdirSync(target,{recursive:true});
 fs.mkdirSync(payload);
-fs.writeFileSync(path.join(target,'.bliss-install'),'Bliss');
+fs.writeFileSync(path.join(target,'.bliss-install'),'Nuk');
 fs.writeFileSync(path.join(target,'version'),'old');
 fs.writeFileSync(path.join(payload,'version'),'new');
 const zip=path.join(tmp,'payload.zip');
 execFileSync(compile('pack',source,['/define:PACK']),[payload,zip],options);
-const flags=['/resource:'+zip+',Bliss.zip'];
+const flags=['/resource:'+zip+',Nuk.zip'];
 compile('production',source,flags);
 compile('uninstall',source,['/define:REMOVE']);
 const fixture=source.replace(/static readonly string Root = .*;/,'static readonly string Root = @"'+root+'";')
@@ -38,8 +38,8 @@ for(const fail of [true,false]){
 }
 async function concurrentUpdate(){
   const ready=path.join(tmp,'ready');
-  const app=compile('Bliss','class Dummy { static void Main(string[] args) { System.IO.File.WriteAllText(args[0],"ready"); System.Threading.Thread.Sleep(3000); } }');
-  const running=path.join(target,'Bliss.exe');
+const app=compile('Nuk','class Dummy { static void Main(string[] args) { System.IO.File.WriteAllText(args[0],"ready"); System.Threading.Thread.Sleep(3000); } }');
+const running=path.join(target,'Nuk.exe');
   fs.copyFileSync(app,running);
   const old=spawn(running,[ready],{cwd:target,windowsHide:true});
   const waitFor=async file=>{

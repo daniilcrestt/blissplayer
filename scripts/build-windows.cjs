@@ -25,7 +25,7 @@ fs.writeFileSync(app + '/resources/app-update.yml',
 function compile(output, ...options) {
   run(csc, ['/nologo','/optimize+','/platform:x64','/codepage:65001',
     '/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll',
-    '/out:' + path.resolve(output), ...options, path.resolve('scripts/BlissSetup.cs')]);
+    '/out:' + path.resolve(output), ...options, path.resolve('scripts/NukSetup.cs')]);
 }
 compile(app + '/Uninstall.exe', '/target:winexe','/define:REMOVE','/win32icon:' + icon);
 sign(app+'/Nuk.exe');

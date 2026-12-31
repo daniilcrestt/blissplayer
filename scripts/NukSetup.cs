@@ -135,7 +135,7 @@ class NukSetup {
             try {
                 using (var data = Assembly.GetExecutingAssembly().GetManifestResourceStream("Nuk.zip"))
                 using (var zip = new ZipArchive(data, ZipArchiveMode.Read)) ExtractWithRetry(zip, stage);
-                File.WriteAllText(Path.Combine(stage,".bliss-install"), "Bliss");
+                File.WriteAllText(Path.Combine(stage,".bliss-install"), "Nuk");
                 if (!update) {
                     var start = new ProcessStartInfo(Path.Combine(stage,"Nuk.exe"), "--bliss-setup") { WorkingDirectory = stage, UseShellExecute = false };
                     using (var ui = Process.Start(start)) {

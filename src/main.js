@@ -2198,7 +2198,7 @@ function setupYoutubeWebviewSession() {
   }
   const cleanUA = (ytSes.getUserAgent() || '')
     .replace(/\s*Electron\/\S+/gi, '')
-    .replace(/\s*Bliss\/\S+/gi, '')
+    .replace(/\s*Nuk\/\S+/gi, '')
     .replace(/\s{2,}/g, ' ')
     .trim();
   if (cleanUA) ytSes.setUserAgent(cleanUA);

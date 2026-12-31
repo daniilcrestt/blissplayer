@@ -599,7 +599,7 @@ async function findVerifiedSyncedLrc(ident, geniusRes) {
 
   const batches = await Promise.all(
     urls.slice(0, 3).map(url =>
-      net.fetch(url, { headers: { 'User-Agent': 'Bliss/1.0' }, signal: AbortSignal.timeout(4500) })
+      net.fetch(url, { headers: { 'User-Agent': 'Nuk/2.0' }, signal: AbortSignal.timeout(4500) })
         .then(r => (r.ok ? r.json() : []))
         .catch(() => [])
     )

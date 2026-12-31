@@ -79,7 +79,7 @@ async function deploy(env) {
     }
     await new Promise(resolve=>setTimeout(resolve,5000));
   }
-  throw Error('Bliss OAuth/AI service did not confirm release configuration');
+  throw Error('Nuk OAuth/AI service did not confirm release configuration');
 }
 module.exports={settings};
 if(require.main===module) deploy(process.env).catch(e=>{console.error(e.message);process.exitCode=1;});

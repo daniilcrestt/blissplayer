@@ -10,6 +10,6 @@ async function configure() {
   if (status.service!=='bliss-access' || status.version!==1 || status.ready!==true)
     throw Error('Unexpected access service');
   fs.writeFileSync(require.resolve('../src/access-endpoint.json'),JSON.stringify({url:url.href})+'\n');
-  console.log('Bliss access endpoint verified');
+  console.log('Nuk access endpoint verified');
 }
 configure().catch(e=>{console.error(e.message);process.exitCode=1;});
